@@ -266,6 +266,19 @@ start_session_registry() {
   fi
 }
 
+# Compare only mtime seconds, size and mode when git checks whether a file
+# changed. On a virtualised bind mount (Docker Desktop on macOS) the other stat
+# fields can differ between two reads of an untouched file, so git sees files
+# it has just written as locally modified, and rebase and cherry-pick abort on
+# a clean tree (#229). System scope, like trust_workspaces: a GIT_CONFIG_*
+# export or a cleaned environment doesn't remove it, and the repo's own
+# .git/config, which the host's git shares, is left alone. Not fatal: without
+# it git still works, only less reliably.
+relax_git_stat() {
+  git -C / config --file "$GIT_SYSTEM_CONFIG" core.checkStat minimal \
+    || printf 'entrypoint: WARN could not set core.checkStat=minimal for git\n' >&2
+}
+
 main() {
   set -euo pipefail
   local uid="${HOST_UID:-0}" gid="${HOST_GID:-0}"
@@ -276,6 +289,7 @@ main() {
   install_cas || return
   trust_workspaces || return
   set_git_identity
+  relax_git_stat
   approve_api_key || return
   resume_guard || return
   # A root host user: claude runs as root, so run.sh grants this container no

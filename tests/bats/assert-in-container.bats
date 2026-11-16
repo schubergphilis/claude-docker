@@ -193,6 +193,17 @@ status_fixture() {
   [[ "$output" == *done* ]]
 }
 
+# --- check_git_stat ----------------------------------------------------------
+
+@test "check_git_stat: passes on minimal and fails on anything else" {
+  git() { echo minimal; }
+  run check_git_stat
+  [[ "$output" == *"PASS: git-check-stat-system: got 'minimal'"* ]]
+  git() { :; }
+  run check_git_stat
+  [[ "$output" == *"FAIL: git-check-stat-system: expected 'minimal', got ''"* ]]
+}
+
 # --- check_git_trust ---------------------------------------------------------
 
 # git stands in for the system config and `git init`; git_opens answers per
@@ -572,6 +583,7 @@ stub_checks() {
   check_git_trust() { pass c4b; }
   check_git_config_ro() { pass c4c; }
   check_git_hooks_ro() { pass c4d; }
+  check_git_stat() { pass c4e; }
   check_workspace_write() { pass c5; }
   check_credentials() { pass c6; }
   check_aws_state_masking() { pass c7; }
