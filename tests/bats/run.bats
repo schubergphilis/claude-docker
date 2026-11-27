@@ -1008,13 +1008,25 @@ EOF
   gitdir_mounts | grep -qxF "$MAIN_GIT/worktrees/other:$MAIN/.git/worktrees/other:ro"
 }
 
-@test "build_worktree_gitdirs: n at the question mounts nothing and warns" {
+@test "build_worktree_gitdirs: n at the question mounts nothing and warns for each worktree" {
   make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
-  setup_worktree_gitdirs "$WS"
+  make_worktree "$BATS_TEST_TMPDIR/other" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$WS" "$BATS_TEST_TMPDIR/other"
   can_ask() { return 0; }
   worktree_gitdirs <<<n 2>"$BATS_TEST_TMPDIR/err"
   [ -z "$(gitdir_mounts)" ]
-  grep -q "git won't work in" "$BATS_TEST_TMPDIR/err"
+  [ "$(grep -c '\[Y/n\]' "$BATS_TEST_TMPDIR/err")" -eq 1 ]
+  grep -q "git won't work in '$WS'" "$BATS_TEST_TMPDIR/err"
+  grep -q "git won't work in '$BATS_TEST_TMPDIR/other'" "$BATS_TEST_TMPDIR/err"
+}
+
+@test "build_worktree_gitdirs: =off warns for each worktree of the repository" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  make_worktree "$BATS_TEST_TMPDIR/other" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$WS" "$BATS_TEST_TMPDIR/other"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=off worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
+  [ -z "$(gitdir_mounts)" ]
+  [ "$(grep -c "git won't work in" "$BATS_TEST_TMPDIR/err")" -eq 2 ]
 }
 
 @test "build_worktree_gitdirs: the repository passed as a workspace is not offered" {
