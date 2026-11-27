@@ -898,7 +898,8 @@ $MAIN_GIT/packed-refs:$MAIN/.git/packed-refs:ro
 $stage/worktree-config-0:$MAIN/.git/config:ro
 EOF
 )" ]
-  grep -q "mounting '$MAIN/.git' read-only for /workspaces/repo" "$BATS_TEST_TMPDIR/err"
+  grep -q "mounting '$MAIN/.git' read-only for /workspaces/repo: git status, log and diff work there; commit on the host" "$BATS_TEST_TMPDIR/err"
+  [ "${WT_RO_PATHS[*]}" = /workspaces/repo ]
 }
 
 @test "stage_worktree_gitdirs: the config copy keeps only the repository format" {
@@ -965,6 +966,7 @@ EOF
   stage_worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
   [ -z "$(gitdir_mounts)" ]
   grep -q "changed since startup" "$BATS_TEST_TMPDIR/err"
+  [ "${#WT_RO_PATHS[@]}" -eq 0 ]
 }
 
 @test "stage_worktree_gitdirs: a repository replaced in place after the question mounts nothing" {
@@ -2645,6 +2647,35 @@ append_values() {
   [[ "$output" == "# Host paths (claude-docker)"$'\n'* ]]
   [[ "$output" == *"give its host path."$'\n\n'"# Repository config (claude-docker)"$'\n'* ]]
   [[ "$output" == *"on the host."$'\n\n'"mine"$'\n--' ]]
+}
+
+@test "worktree note: a read-only worktree mount tells claude, in the one flag" {
+  WT_RO_PATHS=(/workspaces/wt-a /workspaces/wt-b)
+  CONTAINER_PATHS=(/workspaces/wt-a /workspaces/wt-b) SEEN_SHOWN=(/home/me/wt-a /home/me/wt-b) SEEN_RO=("" "")
+  CLAUDE_FLAGS=(--append-system-prompt "mine")
+  build_cmd
+  [ "$(grep -c -- '^--append-system-prompt$' < <(printf '%s\n' "${CMD[@]}"))" = 1 ]
+  run append_values
+  [[ "$output" == "# Read-only worktrees (claude-docker)"$'\n'* ]]
+  [[ "$output" == *$'\n- /workspaces/wt-a\n- /workspaces/wt-b\n'* ]]
+  [[ "$output" == *'"Read-only file system"'* ]]
+  [[ "$output" == *"on the host."$'\n\n'"mine"$'\n--' ]]
+}
+
+@test "worktree note: follows the repo config note" {
+  GIT_CONFIG_RO=1 WT_RO_PATHS=(/workspaces/wt)
+  CONTAINER_PATHS=(/workspaces/repo /workspaces/wt) SEEN_SHOWN=(/home/me/repo /home/me/wt) SEEN_RO=("" "")
+  build_cmd
+  [ "$(grep -c -- '^--append-system-prompt$' < <(printf '%s\n' "${CMD[@]}"))" = 1 ]
+  run append_values
+  [[ "$output" == "# Repository config (claude-docker)"$'\n'* ]]
+  [[ "$output" == *"on the host."$'\n\n'"# Read-only worktrees (claude-docker)"$'\n'* ]]
+}
+
+@test "worktree note: none without a worktree mount" {
+  CONTAINER_PATHS=(/workspaces/a) SEEN_SHOWN=(/home/me/a) SEEN_RO=("")
+  build_cmd
+  [[ "${CMD[*]}" != *"Read-only worktrees"* ]]
 }
 
 @test "host paths: --help lists the flag, its env var, and that paths go to the model" {

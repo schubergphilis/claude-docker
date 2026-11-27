@@ -253,6 +253,9 @@ MOUNT_ARGS=()
 # 1 once stage_git_overlays mounts a read-only .git/config; add_claude_flags
 # then tells the agent.
 GIT_CONFIG_RO=0
+# The container paths of the worktrees stage_worktree_gitdirs mounts their
+# repository read-only for; add_claude_flags tells the agent.
+WT_RO_PATHS=()
 # COLORTERM next to TERM: without it Claude Code falls back to 256 colours in
 # the container and custom theme colours render rounded (host-config-parity).
 ENV_ARGS=(-e TERM -e COLORTERM)
@@ -1784,7 +1787,12 @@ stage_worktree_gitdirs() {
     fi
     if [ "${#args[@]}" -gt 0 ]; then
       MOUNT_ARGS+=("${args[@]}")
-      echo "claude-docker: mounting '$common' read-only for ${CONTAINER_PATHS[$i]}" >&2
+      # A path with a control character stays out of the note for claude.
+      case "${CONTAINER_PATHS[$i]}" in
+        *[[:cntrl:]]*) ;;
+        *) WT_RO_PATHS+=("${CONTAINER_PATHS[$i]}") ;;
+      esac
+      echo "claude-docker: mounting '$common' read-only for ${CONTAINER_PATHS[$i]}: git status, log and diff work there; commit on the host" >&2
     else
       echo "claude-docker: warning: not mounting '$common': it changed since startup or holds a symlink, so git won't work in ${CONTAINER_PATHS[$i]}" >&2
     fi
@@ -3237,9 +3245,12 @@ stage_glab_config() {
 # A read-only .git/config overlay (GIT_CONFIG_RO, #1): tell claude, so it
 # doesn't spend turns on the failed config writes. The text quotes git's
 # message (tests/smoke/assert-in-container.sh checks git still prints it).
-# Both notes, when present, share the one flag in the same way.
+# A worktree whose repository stage_worktree_gitdirs mounts read-only
+# (WT_RO_PATHS): tell claude git only reads there, so it doesn't spend turns
+# on failed commits.
+# All notes, when present, share the one flag in the same way.
 add_claude_flags() {
-  local n i a map="" notes="" user_text="" have_user=0 flags=()
+  local n i a p map="" notes="" user_text="" have_user=0 flags=()
   if [ "$WITH_HOST_PATHS" = "1" ] || [ "${CLAUDE_DOCKER_HOST_PATHS:-0}" = "1" ]; then
     map=$(host_path_map) || return 1
   fi
@@ -3257,6 +3268,18 @@ Each repository's .git/config under /workspaces is read-only in this session, so
 - Push with \`git push origin HEAD\`, not \`git push -u\`: -u pushes but can't record the upstream branch, and git's advice to run \`git branch --set-upstream-to\` fails the same way.
 - New branches don't track a remote branch; name the remote and branch when you push or pull.
 - Leave changes to remotes and other repository settings to the user, on the host."
+  fi
+  if [ "${#WT_RO_PATHS[@]}" -gt 0 ]; then
+    [ -z "$notes" ] || notes+=$'\n\n'
+    notes+="# Read-only worktrees (claude-docker)
+These workspaces are git worktrees whose repository is mounted read-only in this session:"
+    for p in "${WT_RO_PATHS[@]}"; do
+      notes+=$'\n'"- $p"
+    done
+    notes+="
+Reading git works there: status, log, diff, show, blame. Anything that writes to the repository (add, commit, switch, checkout -b, stash, fetch, pull) fails with \"Read-only file system\". That is expected and needs no fixing.
+- Editing the files in these worktrees works as usual.
+- Leave staging, commits and branch changes there to the user, on the host."
   fi
   if [ -z "$notes" ]; then
     [ "${#CLAUDE_FLAGS[@]}" -eq 0 ] || CMD+=("${CLAUDE_FLAGS[@]}")

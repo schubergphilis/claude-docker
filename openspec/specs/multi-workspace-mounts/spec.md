@@ -459,6 +459,22 @@ Just before starting the container, after the question, `run.sh` SHALL check tha
 - **WHEN** the user runs `claude-docker ~/wt`
 - **THEN** no question is asked and nothing is mounted for it
 
+### Requirement: The session is told a mounted worktree is read-only
+
+For each worktree whose repository it mounts, `run.sh` SHALL say on stderr at start that git status, log and diff work there and that commits are made on the host. It SHALL give `claude` a note under its own heading, listing those worktrees' container paths. The note SHALL say that git commands writing to the repository fail with "Read-only file system", that this needs no fixing, that the files themselves can still be edited, and that staging, commits and branch changes are left to the user on the host. The note SHALL share the one `--append-system-prompt` with the host-path map and the repo config note, after them. With no worktree mounted, neither SHALL appear.
+
+#### Scenario: A mounted worktree
+
+- **GIVEN** the user accepted the offer for `~/wt`
+- **WHEN** the session starts
+- **THEN** stderr says git status, log and diff work in `/workspaces/wt` and to commit on the host
+- **AND** the `claude` command carries the read-only worktree note naming `/workspaces/wt`
+
+#### Scenario: A declined worktree
+
+- **WHEN** the user declines the offer for `~/wt`
+- **THEN** `claude` gets no read-only worktree note
+
 ### Requirement: CLAUDE_DOCKER_WORKTREE_GITDIR decides the worktree mount offer
 
 `CLAUDE_DOCKER_WORKTREE_GITDIR` SHALL decide the offer: `ask` (the default, also when unset or empty) asks on the terminal, `ro` mounts without asking, `off` never mounts. Any other value SHALL stop `claude-docker` before any container starts. Asked, an empty answer or `y`/`yes` in any case accepts, anything else declines. Without a terminal on stdin and stderr, `ask` declines without reading. A decline SHALL print a warning naming the workspace.
