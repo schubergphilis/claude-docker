@@ -407,6 +407,19 @@ For an accepted offer `run.sh` SHALL mount read-only, each from its physical hos
 - **THEN** git in the session no longer sees the refs in that file until the session restarts
 - **AND** nothing on the host changes
 
+#### Scenario: A checkout in the main repository leaves the worktree working
+
+- **GIVEN** the user accepted the offer for `~/wt`
+- **WHEN** git on the host checks out another branch in `~/repo`, replacing `~/repo/.git/HEAD`
+- **THEN** `git status`, `git log` and `git diff` in `/workspaces/wt` still work, since the worktree has its own `HEAD`
+- **AND** only what reads the main checkout's `HEAD` (`git worktree list`, the mark `git branch` puts on its branch) misses it until the session restarts
+
+#### Scenario: A shallow clone deepened on the host stops history at the old boundary
+
+- **GIVEN** `~/repo` is a shallow clone and the user accepted the offer for `~/wt`
+- **WHEN** git on the host deepens it (`git fetch --deepen`), replacing `~/repo/.git/shallow`
+- **THEN** `git log` in the session fails at the old boundary until the session restarts
+
 ### Requirement: A worktree's repository config is mounted as a format-only copy
 
 In place of the repository's `config`, `run.sh` SHALL mount a copy holding only the `core.repositoryformatversion` and `extensions.*` entries that have no subsection and a plain-word value, read without following a symlink or an `include`. A `config.worktree` in the worktree's entry SHALL be replaced the same way, keeping only `core.sparseCheckout` and `core.sparseCheckoutCone`.
