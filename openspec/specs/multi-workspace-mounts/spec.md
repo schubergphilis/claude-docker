@@ -470,6 +470,13 @@ Just before starting the container, after the question, `run.sh` SHALL check tha
 - **AND** a warning names `~/wt` and says git won't work there
 - **AND** the session starts
 
+#### Scenario: Declining warns for every worktree of the repository
+
+- **GIVEN** `~/wt-a` and `~/wt-b` are both worktrees of `~/repo`
+- **WHEN** the user runs `claude-docker ~/wt-a ~/wt-b` and answers `n`, or `CLAUDE_DOCKER_WORKTREE_GITDIR=off` is set
+- **THEN** one question is asked at most
+- **AND** a warning names `~/wt-a` and another names `~/wt-b`
+
 #### Scenario: Pre-approved without a question
 
 - **GIVEN** `CLAUDE_DOCKER_WORKTREE_GITDIR=ro`

@@ -1663,8 +1663,11 @@ build_worktree_gitdirs() {
       elif [ "$k" -lt "${#WT_COMMON[@]}" ]; then
         WT_WS+=("$i"); WT_REPO+=("$k")
       else
+        # A repository asked about before and not in WT_COMMON was declined:
+        # warn for this worktree of it too.
         case "$asked" in
-          *"|$common|"*) ;;
+          *"|$common|"*)
+            echo "claude-docker: warning: git won't work in '${SEEN_SHOWN[$i]}': its repository isn't mounted (pass it too, or set CLAUDE_DOCKER_WORKTREE_GITDIR=ro)" >&2 ;;
           *)
             asked="$asked|$common|"
             answer=""
