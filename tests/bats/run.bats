@@ -2534,6 +2534,34 @@ YML
   run ! grep -q -- "--cap-add" "$CALLS"
 }
 
+@test "run_container: rootless podman on Linux keeps the host UID" {
+  MOUNT_ARGS=() ENV_ARGS=() CWD=/workspaces/repo CMD=(claude) HOST_UID=1000 HOST_GID=1000
+  RUNTIME=podman
+  uname() { echo Linux; }
+  podman() { echo "podman $*" >>"$CALLS"; [ "$1" = info ] && echo true; return 0; }
+  run_container
+  grep -q -- "^podman run .*--cap-add DAC_READ_SEARCH --userns=keep-id --user 0:0 -e HOST_UID=1000 " "$CALLS"
+}
+
+@test "run_container: rootful podman, docker, macOS and a root host user get no userns" {
+  MOUNT_ARGS=() ENV_ARGS=() CWD=/workspaces/repo CMD=(claude) HOST_UID=1000 HOST_GID=1000
+  uname() { echo Linux; }
+  RUNTIME=podman
+  podman() { echo "podman $*" >>"$CALLS"; [ "$1" = info ] && echo false; return 0; }
+  run_container
+  RUNTIME=docker
+  run_container
+  RUNTIME=podman
+  podman() { echo "podman $*" >>"$CALLS"; [ "$1" = info ] && echo true; return 0; }
+  uname() { echo Darwin; }
+  run_container
+  uname() { echo Linux; }
+  HOST_UID=0
+  run_container
+  [ "$(grep -c " run " "$CALLS")" -eq 4 ]
+  run ! grep -q -- "--userns" "$CALLS"
+}
+
 @test "main: end to end with stubs" {
   run_script --ephemeral --aws "$WS" -- --resume
   [ "$status" -eq 0 ]
