@@ -65,3 +65,14 @@ CVE-2026-87018 exp:2026-11-25
 # go.mod for x/net >= 0.62.0 and, if fixed, touch the gh RUN in the Dockerfile
 # to rebuild that layer, then drop this entry.
 CVE-2026-78661 exp:2026-11-25
+# cross-spawn CVE-2026-137199 (command injection on Windows when spawning batch
+# files), fixed in 7.1.0 / 6.0.7. In the image it is carried only by
+# @fission-ai/openspec's nested copy (7.0.6, an exact pin; openspec 2.2.0, the
+# latest, still pins it), so per-ID suppression hides nothing fixable elsewhere.
+# Not reachable here: the image is Linux and the bug is Windows-only. The fixed
+# releases (7.1.0-7.1.2, 2026-11-28/29) sit inside the 7-day soak, which 7.1.2
+# clears on 12-06. Then either openspec releases a build with a fixed pin
+# (re-check `npm view @fission-ai/openspec dependencies.cross-spawn`) or the
+# Dockerfile has to overwrite the nested copy; drop this entry once either lands.
+# The 12-08 expiry bounds that wait.
+CVE-2026-137199 exp:2026-12-08
