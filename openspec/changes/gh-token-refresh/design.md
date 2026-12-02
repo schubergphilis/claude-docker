@@ -25,7 +25,9 @@ A test on the pinned image (`caddy:2.11.4@sha256:844f…`, with the sidecar's `-
 - The sidecar gets `--tmpfs /run/claude-docker-gh:mode=0700,size=64k`.
 - The gh sites read `{file./run/claude-docker-gh/bearer}` and `{file./run/claude-docker-gh/basic}`, which hold the complete header values (`Bearer …`, `Basic …`).
 - The values are computed on the host, as today, and written with `$RUNTIME exec -i <sidecar> sh -c 'umask 077; cat > f.new && mv f.new f'`, the secret on stdin.
-- At start the write happens right after `run -d` and before the readiness wait ends. A failed write is a startup failure (teardown, actionable error), like a missing CA.
+- At start the write happens once the readiness wait has succeeded, so a Caddy that exits on a bad config is still reported as itself, and before the agent container starts. A failed write is a startup failure (teardown, actionable error), like a missing CA.
+- On Git Bash, `--gh-refresh` turns off MSYS argv conversion as a session launch does (`detect_msys`), so the sidecar-side path in the `exec` argv stays verbatim.
+- A narrow session started with an exported token but without an org (no `github.com` origin, no `--gh=ORG`) gets a note at start that `--gh-refresh` can't reach it.
 
 Alternatives considered:
 - `{env.…}` (today): frozen.

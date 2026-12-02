@@ -66,11 +66,21 @@ Wrapper flags:
                       it — GH_TOKEN / `gh auth token` return a placeholder.
                       In-container gh login state stays masked while the
                       sidecar is active. Requires a host GitHub token (env
-                      or `gh auth token`); silently behaves like today's
-                      --gh with no sidecar if none is found. Mutually
+                      or `gh auth token`, which it announces); without one
+                      it says so and runs with no sidecar. An exported but
+                      empty GH_TOKEN / GITHUB_TOKEN is an error. Mutually
                       exclusive with --gh-direct. Env overrides:
                       CLAUDE_DOCKER_PROXY_IMAGE (sidecar image),
                       CLAUDE_DOCKER_GH_POLICY (Caddyfile policy snippet).
+  --gh=ORG            --gh, naming the session's GitHub org (default: the
+                      owner of the first workspace's github.com origin).
+                      --gh-refresh ORG reaches the session by it.
+  --gh=any            --gh for a token that reaches several orgs; such a
+                      session is never refreshed with a one-org token.
+  --gh-refresh ORG    Read a new GitHub token from stdin and put it into
+                      every running --gh session of ORG, without a restart;
+                      starts no session. E.g.:
+                        my-token-command | claude-docker --gh-refresh acme
   --gh-direct         Legacy GitHub opt-in: forward GH_TOKEN / GITHUB_TOKEN
                       straight into the agent container (no sidecar, no
                       token isolation) and unmask in-container gh login
@@ -272,9 +282,18 @@ AUTH_PROXY_NETWORK=""
 AUTH_PROXY_SIDECAR=""
 GH_HOST_TOKEN=""
 # Where the --gh token came from (env, gh-cli, none), and whether the session
-# is narrow (one org) or broad (the gh CLI's token): discover_tokens.
+# is narrow (one org) or broad (the gh CLI's token, or --gh=any): set by
+# discover_tokens and resolve_gh_session. GH_ORG_ARG is --gh=<org>'s value.
 GH_TOKEN_SOURCE=none
 GH_SESSION_KIND=narrow
+GH_SESSION_ORG=""
+GH_ORG_ARG=""
+# The sidecar's token files live on a tmpfs here (gh_write_token); the labels
+# record a session's org and kind, so --gh-refresh can find it.
+GH_TOKEN_DIR=/run/claude-docker-gh
+GH_LABEL_ORG=io.github.schubergphilis.claude-docker.gh-org
+GH_LABEL_KIND=io.github.schubergphilis.claude-docker.gh-kind
+GH_LABEL_WORKSPACE=io.github.schubergphilis.claude-docker.gh-workspace
 GH_SIDECAR_ACTIVE=0
 GLAB_HOST_TOKEN=""
 GLAB_PROXY_HOST=""
@@ -347,6 +366,16 @@ parse_args() {
       --host-paths)   WITH_HOST_PATHS=1 ;;
       --aws)          WITH_AWS=1 ;;
       --gh)           WITH_GH=1 ;;
+      --gh=*)
+        # GitHub owner names are case-insensitive; labels compare lowercase.
+        GH_ORG_ARG=$(printf '%s' "${arg#--gh=}" | tr '[:upper:]' '[:lower:]')
+        case "$GH_ORG_ARG" in
+          "") echo "claude-docker: --gh= needs an org (--gh=ORG) or 'any'; plain --gh takes the org from the first workspace" >&2; exit 1 ;;
+          *[!a-z0-9-]*) echo "claude-docker: --gh=$GH_ORG_ARG is not a GitHub org name (letters, digits and '-')" >&2; exit 1 ;;
+        esac
+        WITH_GH=1 ;;
+      --gh-refresh|--gh-refresh=*)
+        echo "claude-docker: --gh-refresh starts no session and takes nothing but the org: claude-docker --gh-refresh ORG" >&2; exit 1 ;;
       --gh-direct)    WITH_GH_DIRECT=1 ;;
       --glab)         WITH_GLAB=1 ;;
       --glab-direct)  WITH_GLAB_DIRECT=1 ;;
@@ -1722,7 +1751,6 @@ discover_tokens() {
   else
     GH_TOKEN_SOURCE="none"
   fi
-  [ "$GH_TOKEN_SOURCE" != "gh-cli" ] || GH_SESSION_KIND=broad
   if [ "$WITH_GH_DIRECT" = "1" ] && [ -n "$GH_DISCOVERED_TOKEN" ]; then
     GH_TOKEN="$GH_DISCOVERED_TOKEN"
     export GH_TOKEN
@@ -1927,29 +1955,147 @@ github_owner_of_url() {
   printf '%s' "$path" | tr '[:upper:]' '[:lower:]'
 }
 
+# --gh: the session's kind and org, and the GitHub owners of its workspaces.
+# Broad for --gh=any and for the gh CLI's token, which reaches every org;
+# narrow otherwise. The org is --gh=<org>, else the first workspace's GitHub
+# owner, else empty; never guessed from the token.
+GH_WS_OWNERS=""
+resolve_gh_session() {
+  local ws owner first=1
+  [ "$WITH_GH" = "1" ] || return 0
+  # Checked here, before any container, rather than when the sidecar refuses it.
+  if [ -n "$GH_HOST_TOKEN" ] && ! gh_token_ok "$GH_HOST_TOKEN"; then
+    echo "claude-docker: the GitHub token contains spaces, line breaks or non-ASCII characters; check the command or variable that sets it" >&2
+    exit 1
+  fi
+  if [ "$GH_ORG_ARG" = "any" ] || [ "$GH_TOKEN_SOURCE" = "gh-cli" ]; then
+    GH_SESSION_KIND=broad
+  else
+    GH_SESSION_KIND=narrow
+  fi
+  GH_WS_OWNERS=""
+  for ws in ${SEEN_PATHS[@]+"${SEEN_PATHS[@]}"}; do
+    owner=$(github_owner_of_url "$(origin_url_of "$ws")")
+    if [ "$first" = "1" ]; then
+      first=0
+      [ -n "$GH_ORG_ARG" ] || GH_SESSION_ORG="$owner"
+    fi
+    [ -n "$owner" ] || continue
+    case " $GH_WS_OWNERS " in *" $owner "*) continue ;; esac
+    GH_WS_OWNERS="${GH_WS_OWNERS:+$GH_WS_OWNERS }$owner"
+  done
+  case "$GH_ORG_ARG" in
+    ""|any) ;;
+    *) GH_SESSION_ORG="$GH_ORG_ARG" ;;
+  esac
+}
+
 # --gh: say on stderr, before the session starts, which token it got when that
 # isn't one the user exported (the gh CLI fallback, or none at all), and warn
 # when its workspaces belong to different GitHub owners: one narrow token
 # serves one org. Printed before `docker run -it`, so the TUI is untouched.
 announce_gh_session() {
-  local ws owner owners="" n=0
+  local owners
   [ "$WITH_GH" = "1" ] || return 0
   case "$GH_TOKEN_SOURCE" in
     gh-cli) echo "claude-docker: --gh uses the GitHub CLI's token (gh auth token), which reaches every org you belong to and does not expire. Export GH_TOKEN to use another." >&2 ;;
     none) echo "claude-docker: --gh found no GitHub token (GH_TOKEN, GITHUB_TOKEN, gh auth token); this session starts without GitHub access." >&2 ;;
   esac
-  for ws in ${SEEN_PATHS[@]+"${SEEN_PATHS[@]}"}; do
-    owner=$(github_owner_of_url "$(origin_url_of "$ws")")
-    [ -n "$owner" ] || continue
-    case " $owners " in *" $owner "*) continue ;; esac
-    owners="${owners:+$owners }$owner"
-    n=$((n + 1))
-  done
-  [ "$n" -gt 1 ] || return 0
+  if [ "$GH_TOKEN_SOURCE" = "env" ] && [ "$GH_SESSION_KIND" = "narrow" ] && [ -z "$GH_SESSION_ORG" ]; then
+    echo "claude-docker: note: --gh has no GitHub org for this session (the first workspace has no github.com origin), so --gh-refresh can't reach it. Pass --gh=<org> to set one." >&2
+  fi
+  case "$GH_WS_OWNERS" in *" "*) ;; *) return 0 ;; esac
+  owners="${GH_WS_OWNERS// /, }"
   if [ "$GH_SESSION_KIND" = "broad" ]; then
-    echo "claude-docker: note: the --gh workspaces belong to different GitHub owners (${owners// /, })." >&2
+    echo "claude-docker: note: the --gh workspaces belong to different GitHub owners ($owners)." >&2
   else
-    echo "claude-docker: warning: the --gh workspaces belong to different GitHub owners (${owners// /, }); a token for one org can't serve the others. Use one session per org." >&2
+    echo "claude-docker: warning: the --gh workspaces belong to different GitHub owners ($owners); a token for one org can't serve the others. Use one session per org, or --gh=any with a token that reaches them all." >&2
+  fi
+}
+
+# Whether $1 can go into a header file: printable ASCII, no spaces, non-empty.
+# Keeps a pasted multi-line or otherwise mangled value out of the sidecar.
+gh_token_ok() {
+  local LC_ALL=C
+  case "$1" in ""|*[!!-~]*) return 1 ;; esac
+  return 0
+}
+
+# Write a GitHub token into a running sidecar's tmpfs, as the two complete
+# header values its sites read on every request. The secrets travel on stdin
+# (printf is a builtin, so no argv carries them) and are swapped in with a
+# rename, so a request never reads half a file. tr -d '\n' is required: GNU
+# base64 wraps at 76 columns, BSD base64 does not.
+gh_write_token() {
+  local sidecar="$1" tok="$2" basic
+  gh_token_ok "$tok" || return 1
+  basic="Basic $(printf '%s' "x-access-token:$tok" | base64 | tr -d '\n')" || return 1
+  # shellcheck disable=SC2016  # $1 expands in the sidecar's sh, not here
+  printf '%s' "$basic" | "$RUNTIME" exec -i "$sidecar" sh -c 'umask 077 && cat >"$1.new" && mv "$1.new" "$1"' _ "$GH_TOKEN_DIR/basic" || return 1
+  # shellcheck disable=SC2016
+  printf 'Bearer %s' "$tok" | "$RUNTIME" exec -i "$sidecar" sh -c 'umask 077 && cat >"$1.new" && mv "$1.new" "$1"' _ "$GH_TOKEN_DIR/bearer" || return 1
+}
+
+# claude-docker --gh-refresh ORG: put a new token, read from stdin, into every
+# running narrow --gh session of that org, without a restart (the sidecar
+# reads its token files on every request). Starts nothing and stages nothing.
+# Broad sessions are skipped: a one-org token would quietly narrow them.
+# Exits 0 only when at least one session was updated and none failed.
+gh_refresh() {
+  local org tok name kind ws updated=0 failed=0 skipped=0 names
+  case "$1" in
+    --gh-refresh=*) org="${1#--gh-refresh=}"; shift ;;
+    *) shift; org="${1:-}"; [ "$#" -eq 0 ] || shift ;;
+  esac
+  if [ -z "$org" ] || [ "$#" -gt 0 ]; then
+    echo "claude-docker: usage: my-token-command | claude-docker --gh-refresh ORG (nothing else on the command line)" >&2
+    exit 1
+  fi
+  org=$(printf '%s' "$org" | tr '[:upper:]' '[:lower:]')
+  case "$org" in
+    -*|any|*[!a-z0-9-]*) echo "claude-docker: --gh-refresh needs a GitHub org name, got '$org' (broad sessions aren't refreshed)" >&2; exit 1 ;;
+  esac
+  select_runtime
+  # Under Git Bash, keeps the sidecar-side path in the exec argv verbatim.
+  detect_msys
+  if [ -t 0 ]; then
+    printf 'claude-docker: paste the new GitHub token for %s (input hidden): ' "$org" >&2
+    IFS= read -r -s tok || true
+    echo >&2
+  else
+    # $(cat) drops trailing newlines; PowerShell pipes CRLF, so drop CRs too.
+    tok=$(cat)
+    tok=${tok//$'\r'/}
+  fi
+  if [ -z "$tok" ]; then
+    echo "claude-docker: --gh-refresh got an empty token; no session was changed (did the command that prints it fail?)" >&2
+    exit 1
+  fi
+  if ! gh_token_ok "$tok"; then
+    echo "claude-docker: --gh-refresh got a token with spaces, line breaks or non-ASCII characters; no session was changed" >&2
+    exit 1
+  fi
+  names=$("$RUNTIME" ps --filter "label=$GH_LABEL_ORG=$org" --format '{{.Names}}' 2>/dev/null) || names=""
+  if [ -z "$names" ]; then
+    echo "claude-docker: no running --gh session for org '$org'; nothing was changed" >&2
+    exit 1
+  fi
+  for name in $names; do
+    kind=$("$RUNTIME" inspect -f "{{index .Config.Labels \"$GH_LABEL_KIND\"}}" "$name" 2>/dev/null) || kind=""
+    ws=$("$RUNTIME" inspect -f "{{index .Config.Labels \"$GH_LABEL_WORKSPACE\"}}" "$name" 2>/dev/null) || ws=""
+    if [ "$kind" != "narrow" ]; then
+      echo "claude-docker: skipped $name (${ws:-?}): a broad session, not refreshed with a one-org token" >&2
+      skipped=$((skipped + 1))
+    elif gh_write_token "$name" "$tok"; then
+      echo "claude-docker: updated $name (${ws:-?})" >&2
+      updated=$((updated + 1))
+    else
+      echo "claude-docker: FAILED to update $name (${ws:-?}); it keeps its previous token" >&2
+      failed=$((failed + 1))
+    fi
+  done
+  if [ "$updated" -eq 0 ] || [ "$failed" -gt 0 ]; then
+    exit 1
   fi
 }
 
@@ -2232,7 +2378,7 @@ github.com {
 	handle {
 		reverse_proxy {$GH_PROXY_UPSTREAM_GITHUB} {
 			header_up User-Agent "{http.request.header.User-Agent} claude-docker/{env.GH_PROXY_VERSION}"
-			header_up Authorization "{env.GH_PROXY_BASIC}"
+			header_up Authorization "{file./run/claude-docker-gh/basic}"
 		}
 	}
 }
@@ -2279,7 +2425,7 @@ api.github.com {
 
 	reverse_proxy {$GH_PROXY_UPSTREAM_API} {
 		header_up User-Agent "{http.request.header.User-Agent} claude-docker/{env.GH_PROXY_VERSION}"
-		header_up Authorization "{env.GH_PROXY_BEARER}"
+		header_up Authorization "{file./run/claude-docker-gh/bearer}"
 	}
 }
 
@@ -2291,7 +2437,7 @@ uploads.github.com {
 	}
 	reverse_proxy {$GH_PROXY_UPSTREAM_UPLOADS} {
 		header_up User-Agent "{http.request.header.User-Agent} claude-docker/{env.GH_PROXY_VERSION}"
-		header_up Authorization "{env.GH_PROXY_BEARER}"
+		header_up Authorization "{file./run/claude-docker-gh/bearer}"
 	}
 }
 CADDY
@@ -2465,7 +2611,7 @@ CADDY
 
 start_auth_sidecar() {
   local proxy_dir caddy_dir cfg_loaded ca_ready proxy_exited proxy_logs i entry agent_network
-  local tls_active=0 services="" direct_hint="" sidecar_env sidecar_hosts
+  local tls_active=0 services="" direct_hint="" sidecar_env sidecar_hosts gh_sidecar_args
   # One sidecar per session serves every proxied opt-in that has a credential.
   # --gh / --glab without a host token keep their no-token fallback and add no
   # site; --api always has one (validate_opts). --*-direct never reach here.
@@ -2487,6 +2633,7 @@ start_auth_sidecar() {
   caddy_dir="$proxy_dir/caddy"
   stage_proxy_root "$caddy_dir"
   sidecar_env=()
+  gh_sidecar_args=()
   if [ "$GH_SIDECAR_ACTIVE" = "1" ]; then
     # Real GitHub by default; the test-only CLAUDE_DOCKER_GH_UPSTREAM hook
     # repoints all three at a single mock upstream (undocumented — for the
@@ -2494,17 +2641,19 @@ start_auth_sidecar() {
     GH_PROXY_UPSTREAM_GITHUB="${CLAUDE_DOCKER_GH_UPSTREAM:-https://github.com}"
     GH_PROXY_UPSTREAM_API="${CLAUDE_DOCKER_GH_UPSTREAM:-https://api.github.com}"
     GH_PROXY_UPSTREAM_UPLOADS="${CLAUDE_DOCKER_GH_UPSTREAM:-https://uploads.github.com}"
-    # Complete header values, scheme prefix included, computed host-side. tr -d
-    # '\n' is required: GNU base64 wraps at 76 columns (the encoded credential
-    # exceeds that), BSD base64 does not.
-    GH_PROXY_BASIC="Basic $(printf '%s' "x-access-token:$GH_HOST_TOKEN" | base64 | tr -d '\n')" || exit 1
-    GH_PROXY_BEARER="Bearer $GH_HOST_TOKEN"
     # The release in the User-Agent marker the sidecar appends, so GitHub's
     # audit log can tell agent traffic from the engineer's own.
     GH_PROXY_VERSION=$(claude_docker_version "$IMAGE")
-    export GH_PROXY_UPSTREAM_GITHUB GH_PROXY_UPSTREAM_API GH_PROXY_UPSTREAM_UPLOADS GH_PROXY_BASIC GH_PROXY_BEARER GH_PROXY_VERSION
+    export GH_PROXY_UPSTREAM_GITHUB GH_PROXY_UPSTREAM_API GH_PROXY_UPSTREAM_UPLOADS GH_PROXY_VERSION
     stage_gh_proxy_site "$caddy_dir"
-    sidecar_env+=(-e GH_PROXY_BEARER -e GH_PROXY_BASIC -e GH_PROXY_UPSTREAM_GITHUB -e GH_PROXY_UPSTREAM_API -e GH_PROXY_UPSTREAM_UPLOADS -e GH_PROXY_VERSION)
+    sidecar_env+=(-e GH_PROXY_UPSTREAM_GITHUB -e GH_PROXY_UPSTREAM_API -e GH_PROXY_UPSTREAM_UPLOADS -e GH_PROXY_VERSION)
+    # The token itself never enters the sidecar's env: it goes onto this
+    # tmpfs (gh_write_token, below and on --gh-refresh), which Caddy reads on
+    # every request. The labels let --gh-refresh find the session later.
+    gh_sidecar_args+=(--tmpfs "$GH_TOKEN_DIR:mode=0700,size=64k"
+      --label "$GH_LABEL_ORG=$GH_SESSION_ORG"
+      --label "$GH_LABEL_KIND=$GH_SESSION_KIND"
+      --label "$GH_LABEL_WORKSPACE=$(basename "${SEEN_PATHS[0]:-}")")
   fi
   if [ "$GLAB_SIDECAR_ACTIVE" = "1" ]; then
     # Caddy can't serve TLS and plain HTTP on one port.
@@ -2554,7 +2703,8 @@ start_auth_sidecar() {
       --network "$AUTH_PROXY_NETWORK" \
       --cap-drop ALL --cap-add NET_BIND_SERVICE \
       --security-opt no-new-privileges \
-      "${sidecar_env[@]}" \
+      ${sidecar_env[@]+"${sidecar_env[@]}"} \
+      ${gh_sidecar_args[@]+"${gh_sidecar_args[@]}"} \
       ${sidecar_hosts[@]+"${sidecar_hosts[@]}"} \
       -v "$(hostpath "$caddy_dir"):/etc/caddy:ro" \
       "$PROXY_IMAGE" >/dev/null; then
@@ -2606,6 +2756,13 @@ start_auth_sidecar() {
     else
       echo "claude-docker: auth-proxy sidecar did not load its config within 15s — aborting; no credential was forwarded into any container. The sidecar is still running; inspect it with '$RUNTIME logs $AUTH_PROXY_SIDECAR' (it is removed when this command exits)." >&2
     fi
+    exit 1
+  fi
+
+  # Caddy is up, so `exec` works: put the token on the sidecar's tmpfs. Until
+  # then its GitHub sites send an empty Authorization, which GitHub refuses.
+  if [ "$GH_SIDECAR_ACTIVE" = "1" ] && ! gh_write_token "$AUTH_PROXY_SIDECAR" "$GH_HOST_TOKEN"; then
+    echo "claude-docker: could not write the GitHub token into the auth-proxy sidecar — aborting; no credential was forwarded into any container. The proxy image needs sh, cat and mv (a custom CLAUDE_DOCKER_PROXY_IMAGE may lack them), or bypass the proxy with --gh-direct." >&2
     exit 1
   fi
 
@@ -3260,6 +3417,9 @@ run_container() {
 main() {
   set -euo pipefail
   init_shell
+  case "${1:-}" in
+    --gh-refresh|--gh-refresh=*) gh_refresh "$@"; exit 0 ;;
+  esac
   parse_args "$@"
   validate_opts
   select_runtime
@@ -3270,6 +3430,7 @@ main() {
   build_cred_mounts
   build_env_args
   discover_tokens
+  resolve_gh_session
   announce_gh_session
   check_allowlist_session
   build_git_config

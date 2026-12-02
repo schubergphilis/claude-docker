@@ -67,9 +67,16 @@ STUBS = {
         printf '%s\\0' "$@" >"$RECORD/call.$n"
         unwin() { printf '%s' "${1#W:}"; }
         case "$1" in
-          ps)      [ "$2" = "-q" ] && echo running ;;
+          ps)      [ "$2" = "-q" ] && echo running
+                   case "$*" in *gh-org=acme*) echo claude-auth-proxy-p1 ;; esac ;;
           logs)    echo '{"msg":"serving initial configuration"}' ;;
-          inspect) echo 10.0.0.2 ;;
+          inspect) case "$*" in
+                     *gh-kind*) echo narrow ;;
+                     *gh-workspace*) echo repo ;;
+                     *) echo 10.0.0.2 ;;
+                   esac ;;
+          exec)    cat >/dev/null
+                   printf '%s\\n' "${MSYS2_ARG_CONV_EXCL:-unset}" >>"$RECORD/exec-conv" ;;
           cp)      dest=$(unwin "$3"); [ -d "$(dirname "$dest")" ] && echo CA >"$dest" ;;
           run)
             prev=""
@@ -190,6 +197,23 @@ class GitBashTest(unittest.TestCase):
         self.assertTrue(cps[0][2].startswith("W:"), cps[0])
         self.assertTrue(cps[0][2].endswith("/auth-proxy/root.crt"), cps[0])
 
+    def test_gh_token_tmpfs_and_exec_paths_stay_verbatim(self):
+        self.start("--gh", GH_TOKEN="ghp_fake")
+        calls = self.h.calls()
+        sidecar = [c for c in calls if c[:2] == ["run", "-d"]][0]
+        self.assertIn("/run/claude-docker-gh:mode=0700,size=64k", pairs(sidecar, "--tmpfs"))
+        execs = [c for c in calls if c[0] == "exec"]
+        self.assertEqual([c[-1] for c in execs], ["/run/claude-docker-gh/basic", "/run/claude-docker-gh/bearer"])
+        self.assertEqual((self.h.record / "exec-conv").read_text().split(), ["*", "*"])
+        self.assertNotIn("ghp_fake", "\0".join("\0".join(c) for c in calls))
+
+    def test_gh_refresh_turns_off_path_conversion(self):
+        r = subprocess.run(["bash", str(RUN_SH), "--gh-refresh", "acme"], env=self.h.env,
+                           input="ghu_new\r\n", capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("updated claude-auth-proxy-p1 (repo)", r.stderr)
+        self.assertEqual((self.h.record / "exec-conv").read_text().split(), ["*", "*"])
+
     def test_auth_proxy_config_mount_is_windows_form(self):
         self.start("--gh", GH_TOKEN="ghp_fake")
         sidecar = [c for c in self.h.calls() if c[:2] == ["run", "-d"]]
@@ -268,6 +292,10 @@ class PowerShellLauncherTest(unittest.TestCase):
     def test_hands_all_arguments_to_run_sh_and_propagates_exit_code(self):
         self.assertIn("& $bash $runSh @args", self.code)
         self.assertIn("exit $code", self.code)
+
+    def test_forwards_piped_input_only_when_there_is_some(self):
+        """--gh-refresh reads the token from stdin; a session needs the console."""
+        self.assertRegex(self.code, r"if \(\$MyInvocation\.ExpectingInput\) \{\s*\$input \| & \$bash \$runSh @args\s*\} else \{\s*& \$bash \$runSh @args\s*\}")
 
 
 class GitattributesTest(unittest.TestCase):

@@ -46,7 +46,14 @@ $saved = @{ HOME = $env:HOME; TERM = $env:TERM }
 try {
   if (-not $env:HOME) { $env:HOME = $env:USERPROFILE }
   if (-not $env:TERM) { $env:TERM = 'xterm-256color' }
-  & $bash $runSh @args
+  # Piped input (`my-token-command | claude-docker --gh-refresh ORG`) reaches
+  # a script as $input, not as the native child's stdin, so hand it on. Only
+  # when something is piped: an interactive session needs the console as stdin.
+  if ($MyInvocation.ExpectingInput) {
+    $input | & $bash $runSh @args
+  } else {
+    & $bash $runSh @args
+  }
   $code = $LASTEXITCODE
 } finally {
   $env:HOME = $saved.HOME

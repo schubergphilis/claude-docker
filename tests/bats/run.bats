@@ -35,6 +35,8 @@ setup() {
   # the squid config the proxy is started with.
   STUB_PROBE_CONTROL="ADDR 93.184.215.14" STUB_PROBE_CHECK="ERR ENOTFOUND"
   STUB_SQUID_CONF="$BATS_TEST_TMPDIR/squid-mounted.conf"
+  STUB_EXEC_IN="$BATS_TEST_TMPDIR/exec-stdin"
+  : >"$STUB_EXEC_IN"
   docker() {
     echo "docker $*" >>"$CALLS"
     case " $STUB_FAIL " in *" $1 "*|*" $1:${2:-} "*) return 1 ;; esac
@@ -57,6 +59,8 @@ setup() {
       logs)
         printf '%s\n' "$STUB_LOGS"
         [ -z "$STUB_LOGS_ERR" ] || printf '%s\n' "$STUB_LOGS_ERR" >&2 ;;
+      # What `exec -i` gets on stdin (the token writes), one record per call.
+      exec) { cat; echo; } >>"$STUB_EXEC_IN" ;;
     esac
     return 0
   }
@@ -90,7 +94,7 @@ lines_of() { printf '%s\n' "$@"; }
 export_stubs() {
   export -f docker podman gh glab git sleep
   export CALLS STUB_FAIL STUB_PS STUB_ALIVE STUB_IP STUB_LOGS STUB_LOGS_ERR \
-    STUB_PROBE_CONTROL STUB_PROBE_CHECK STUB_SQUID_CONF
+    STUB_PROBE_CONTROL STUB_PROBE_CHECK STUB_SQUID_CONF STUB_EXEC_IN
 }
 run_script() {
   export_stubs
@@ -957,7 +961,7 @@ TABLE
 }
 
 @test "announce_gh_session: an exported token prints nothing; no --gh prints nothing" {
-  WITH_GH=1 GH_TOKEN_SOURCE=env SEEN_PATHS=()
+  WITH_GH=1 GH_TOKEN_SOURCE=env GH_SESSION_ORG=acme SEEN_PATHS=()
   run announce_gh_session
   [ -z "$output" ]
   WITH_GH=0 GH_TOKEN_SOURCE=none
@@ -974,14 +978,18 @@ TABLE
       */gl) echo "git@gitlab.com:third/gl.git" ;;
     esac
   }
-  WITH_GH=1 GH_TOKEN_SOURCE=env GH_SESSION_KIND=narrow
+  WITH_GH=1 GH_TOKEN_SOURCE=env GH_HOST_TOKEN=ghu_x
   SEEN_PATHS=(/w/a /w/a2 /w/gl /w/none)
+  resolve_gh_session
   run announce_gh_session
   [ -z "$output" ]
   SEEN_PATHS=(/w/a /w/b /w/gl)
+  resolve_gh_session
   run announce_gh_session
   [[ "$output" == *"warning: the --gh workspaces belong to different GitHub owners (acme, other)"* ]]
-  GH_SESSION_KIND=broad
+  [[ "$output" == *"--gh=any"* ]]
+  GH_ORG_ARG=any
+  resolve_gh_session
   run announce_gh_session
   [[ "$output" == *"note: the --gh workspaces belong to different GitHub owners (acme, other)."* ]]
   [[ "$output" != *warning* ]]
@@ -990,10 +998,10 @@ TABLE
 @test "discover_tokens: records where the gh token came from" {
   WITH_GH=1
   discover_tokens
-  [ "$GH_TOKEN_SOURCE" = gh-cli ] && [ "$GH_SESSION_KIND" = broad ]
-  GH_SESSION_KIND=narrow GH_TOKEN=ghu_x
+  [ "$GH_TOKEN_SOURCE" = gh-cli ]
+  GH_TOKEN=ghu_x
   discover_tokens
-  [ "$GH_TOKEN_SOURCE" = env ] && [ "$GH_SESSION_KIND" = narrow ]
+  [ "$GH_TOKEN_SOURCE" = env ]
   unset GH_TOKEN
   gh() { return 1; }
   discover_tokens
@@ -1501,6 +1509,194 @@ sidecar_setup() {
   stage="$BATS_TEST_TMPDIR/stage"
   mkdir -p "$stage"
   AUTH_PROXY_NETWORK=claude-auth-x AUTH_PROXY_SIDECAR=claude-auth-proxy-x
+}
+
+@test "start_auth_sidecar: the gh token goes onto the sidecar's tmpfs via exec stdin, never env or argv" {
+  sidecar_setup
+  GH_SESSION_ORG=acme GH_SESSION_KIND=narrow SEEN_PATHS=("$WS")
+  start_auth_sidecar 2>/dev/null
+  grep -q -- "--tmpfs /run/claude-docker-gh:mode=0700,size=64k" "$CALLS"
+  grep -q -- "--label io.github.schubergphilis.claude-docker.gh-org=acme --label io.github.schubergphilis.claude-docker.gh-kind=narrow --label io.github.schubergphilis.claude-docker.gh-workspace=repo" "$CALLS"
+  run ! grep -q -- "-e GH_PROXY_BEARER\|-e GH_PROXY_BASIC" "$CALLS"
+  grep -q "^docker exec -i claude-auth-proxy-x sh -c .* _ /run/claude-docker-gh/basic$" "$CALLS"
+  grep -q "^docker exec -i claude-auth-proxy-x sh -c .* _ /run/claude-docker-gh/bearer$" "$CALLS"
+  grep -qx "Bearer gho_secret" "$STUB_EXEC_IN"
+  grep -qx "Basic $(printf '%s' x-access-token:gho_secret | base64 | tr -d '\n')" "$STUB_EXEC_IN"
+  run ! grep -q gho_secret "$CALLS"
+  run ! grep -rq gho_secret "$stage"
+}
+
+@test "start_auth_sidecar: a failed token write aborts and names the image requirement" {
+  sidecar_setup
+  SEEN_PATHS=("$WS")
+  STUB_FAIL="exec"
+  run start_auth_sidecar
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not write the GitHub token into the auth-proxy sidecar"*"sh, cat and mv"* ]]
+}
+
+@test "start_auth_sidecar: no tmpfs, labels or exec without the gh site" {
+  sidecar_setup
+  WITH_GH=0 WITH_API=1 ANTHROPIC_API_KEY=k
+  start_auth_sidecar 2>/dev/null
+  run ! grep -q -- "--tmpfs\|gh-org\|^docker exec" "$CALLS"
+}
+
+@test "parse_args: --gh=ORG enables --gh with a lowercased org; --gh=any too" {
+  parse_args --gh=Acme-Corp "$WS"
+  [ "$WITH_GH" = 1 ] && [ "$GH_ORG_ARG" = acme-corp ]
+  WITH_GH=0
+  parse_args --gh=any
+  [ "$WITH_GH" = 1 ] && [ "$GH_ORG_ARG" = any ]
+}
+
+@test "parse_args: --gh= without an org, or with a bad name, is rejected" {
+  run parse_args --gh=
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--gh= needs an org"* ]]
+  run parse_args --gh=a/b
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"is not a GitHub org name"* ]]
+}
+
+@test "parse_args: --gh-refresh mixed with anything is rejected" {
+  run parse_args --gh --gh-refresh acme
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--gh-refresh starts no session"* ]]
+}
+
+@test "validate_opts: --gh=ORG with --gh-direct is rejected" {
+  parse_args --gh=acme --gh-direct
+  run validate_opts
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--gh and --gh-direct are mutually exclusive"* ]]
+}
+
+@test "resolve_gh_session: org and kind" {
+  origin_url_of() {
+    case "$1" in
+      */a) echo "git@github.com:Acme/a.git" ;;
+      */b) echo "https://github.com/other/b" ;;
+    esac
+  }
+  WITH_GH=1 GH_HOST_TOKEN=ghu_x GH_TOKEN_SOURCE=env
+  SEEN_PATHS=(/w/a /w/b)
+  resolve_gh_session
+  [ "$GH_SESSION_ORG" = acme ] && [ "$GH_SESSION_KIND" = narrow ] && [ "$GH_WS_OWNERS" = "acme other" ]
+  GH_ORG_ARG=other
+  resolve_gh_session
+  [ "$GH_SESSION_ORG" = other ] && [ "$GH_SESSION_KIND" = narrow ]
+  GH_ORG_ARG=any GH_SESSION_ORG=""
+  resolve_gh_session
+  [ -z "$GH_SESSION_ORG" ] && [ "$GH_SESSION_KIND" = broad ]
+  GH_ORG_ARG="" GH_TOKEN_SOURCE=gh-cli
+  resolve_gh_session
+  [ "$GH_SESSION_ORG" = acme ] && [ "$GH_SESSION_KIND" = broad ]
+  GH_TOKEN_SOURCE=env SEEN_PATHS=(/w/none /w/a) GH_SESSION_ORG=""
+  resolve_gh_session
+  [ -z "$GH_SESSION_ORG" ]
+}
+
+@test "resolve_gh_session: a token with spaces or line breaks is refused" {
+  WITH_GH=1 SEEN_PATHS=()
+  for bad in "gh u" $'ghu\nx' $'ghu\tx'; do
+    GH_HOST_TOKEN="$bad"
+    run resolve_gh_session
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"contains spaces, line breaks or non-ASCII"* ]]
+  done
+}
+
+@test "announce_gh_session: a narrow session without an org says --gh-refresh can't reach it" {
+  WITH_GH=1 GH_TOKEN_SOURCE=env GH_SESSION_KIND=narrow GH_SESSION_ORG="" GH_WS_OWNERS=""
+  run announce_gh_session
+  [[ "$output" == *"no GitHub org for this session"*"--gh=<org>"* ]]
+  GH_SESSION_ORG=acme
+  run announce_gh_session
+  [ -z "$output" ]
+}
+
+# A runtime with three running --gh sidecars: two narrow acme sessions and a
+# broad one labelled acme too.
+refresh_stub() {
+  docker() {
+    echo "docker $*" >>"$CALLS"
+    case " $STUB_FAIL " in *" $1 "*) cat >/dev/null; return 1 ;; esac
+    case "$1" in
+      ps) case "$*" in *gh-org=acme*) printf '%s\n' p1 p2 p3 ;; esac ;;
+      inspect)
+        case "$*" in
+          *gh-kind*p3) echo broad ;;
+          *gh-kind*) echo narrow ;;
+          *gh-workspace*) echo "ws-${*: -1}" ;;
+        esac ;;
+      exec) { cat; echo; } >>"$STUB_EXEC_IN" ;;
+    esac
+  }
+  export -f docker
+  export CLAUDE_DOCKER_RUNTIME=docker CALLS STUB_FAIL STUB_EXEC_IN
+}
+
+@test "--gh-refresh: writes the narrow sessions of the org, skips broad ones" {
+  refresh_stub
+  run bash -c 'printf "ghu_new\n" | "$1" --gh-refresh ACME' _ "${BATS_TEST_DIRNAME}/../../run.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"updated p1 (ws-p1)"* ]] && [[ "$output" == *"updated p2 (ws-p2)"* ]]
+  [[ "$output" == *"skipped p3 (ws-p3): a broad session"* ]]
+  grep -q "^docker ps --filter label=io.github.schubergphilis.claude-docker.gh-org=acme" "$CALLS"
+  [ "$(grep -c "^docker exec -i p[12] " "$CALLS")" -eq 4 ]
+  run ! grep -q "^docker exec -i p3" "$CALLS"
+  [ "$(grep -cx "Bearer ghu_new" "$STUB_EXEC_IN")" -eq 2 ]
+  run ! grep -q ghu_new "$CALLS"
+}
+
+@test "--gh-refresh=ORG form works too" {
+  refresh_stub
+  run bash -c 'printf "ghu_new" | "$1" --gh-refresh=acme' _ "${BATS_TEST_DIRNAME}/../../run.sh"
+  [ "$status" -eq 0 ]
+}
+
+@test "--gh-refresh: CRLF input from PowerShell is accepted" {
+  refresh_stub
+  run bash -c 'printf "ghu_new\r\n" | "$1" --gh-refresh acme' _ "${BATS_TEST_DIRNAME}/../../run.sh"
+  [ "$status" -eq 0 ]
+  [ "$(grep -cx "Bearer ghu_new" "$STUB_EXEC_IN")" -eq 2 ]
+}
+
+@test "--gh-refresh: empty or mangled input changes nothing" {
+  refresh_stub
+  for input in "" "two words" $'line1\nline2'; do
+    : >"$CALLS"
+    run bash -c 'printf "%s" "$2" | "$1" --gh-refresh acme' _ "${BATS_TEST_DIRNAME}/../../run.sh" "$input"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no session was changed"* ]]
+    run ! grep -q "^docker" "$CALLS"
+  done
+}
+
+@test "--gh-refresh: no matching session exits 1" {
+  refresh_stub
+  run bash -c 'printf "ghu_new" | "$1" --gh-refresh other' _ "${BATS_TEST_DIRNAME}/../../run.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no running --gh session for org 'other'"* ]]
+}
+
+@test "--gh-refresh: a failed write is reported and exits 1" {
+  refresh_stub
+  export STUB_FAIL="exec"
+  run bash -c 'printf "ghu_new" | "$1" --gh-refresh acme' _ "${BATS_TEST_DIRNAME}/../../run.sh"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAILED to update p1"* ]]
+}
+
+@test "--gh-refresh: needs an org and nothing else, and refuses 'any'" {
+  refresh_stub
+  for args in "" "acme extra" "any" "--help"; do
+    # shellcheck disable=SC2086  # word splitting is the point
+    run bash -c 'printf "ghu_new" | "$1" --gh-refresh ${2}' _ "${BATS_TEST_DIRNAME}/../../run.sh" "$args"
+    [ "$status" -eq 1 ]
+    run ! grep -q "^docker exec" "$CALLS"
+  done
 }
 
 @test "start_auth_sidecar: no-op without a proxied credential" {
@@ -3310,6 +3506,15 @@ allowlist_main() {
   env=$(print_help | sed -n '/^  CLAUDE_DOCKER_EGRESS_ALLOWLIST$/,/^  XDG_STATE_HOME/p')
   [[ "$env" == *"--egress-allowlist"* ]]
   [[ "$(print_help)" == *"--egress-lock       With --api or --api-direct"* ]]
+}
+
+@test "--help: documents --gh=ORG, --gh=any and --gh-refresh" {
+  local flag
+  [[ "$(print_help)" == *"  --gh=ORG "* ]]
+  [[ "$(print_help)" == *"  --gh=any "* ]]
+  flag=$(print_help | sed -n '/^  --gh-refresh ORG/,/^  --gh-direct/p' | sed '$d')
+  [[ "$flag" == *"stdin"* ]]
+  [[ "$flag" == *"starts no session"* ]]
 }
 
 @test "the squid harness's expected config list matches what these tests write" {

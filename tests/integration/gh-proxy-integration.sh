@@ -128,6 +128,8 @@ FAKE_B="ghp_fakeConcurrentSessionTokenB00000002"
 FAKE_DIRECT="ghp_fakeGhDirectToken000000000000000001"
 FAKE_GLAB="glpat-fakeGlabProxyToken00000000000001"
 FAKE_API="sk-ant-fakeApiProxyKey000000000000000001"
+FAKE_REFRESH_OLD="ghu_fakeRefreshOldToken0000000000000001"
+FAKE_REFRESH_NEW="ghu_fakeRefreshNewToken0000000000000002"
 
 # ---------------------------------------------------------------------------
 # Result bookkeeping
@@ -449,6 +451,7 @@ gen_assert_script() {
     printf 'FAKE_TOKEN=%q\n' "$fake"
     printf 'FAKE_API=%q\n' "$FAKE_API"
     printf 'FAKE_GH=%q\n' "$FAKE1"
+    printf 'FAKE_REFRESH_NEW=%q\n' "$FAKE_REFRESH_NEW"
     printf 'POLICY_EXT=%q\n' "$policy_ext"
     printf 'RESULTS=%q\n' "$results"
     printf 'DONE_MARKER=%q\n' "$done_marker"
@@ -732,7 +735,40 @@ run_glabapi_checks() {
   esac
 }
 
+# Phase 7: the same container sees the old token, then, after the harness has
+# run `claude-docker --gh-refresh acme` on the host, the new one.
+gh_bearer_now() {
+  local i=0 out=""
+  while [ "$i" -lt 40 ]; do
+    out=$(curl -sS --max-time 5 https://api.github.com/user 2>/dev/null) && break
+    i=$((i + 1)); sleep 1
+  done
+  printf '%s' "$out"
+}
+run_refresh_checks() {
+  local out i=0
+  out=$(gh_bearer_now)
+  case "$out" in
+    *"\"authorization\":\"Bearer $FAKE_TOKEN\""*) pass "refresh: before, the sidecar injects the token the session started with" ;;
+    *) fail "refresh: before, unexpected echo: ${out:-<no response>}" ;;
+  esac
+  touch "${DONE_MARKER%/*}/before-done"
+  while [ ! -f "${DONE_MARKER%/*}/refreshed" ] && [ "$i" -lt 300 ]; do
+    sleep 0.2; i=$((i + 1))
+  done
+  out=$(gh_bearer_now)
+  case "$out" in
+    *"\"authorization\":\"Bearer $FAKE_REFRESH_NEW\""*) pass "refresh: after --gh-refresh, the same session sends the new token" ;;
+    *) fail "refresh: after --gh-refresh, unexpected echo: ${out:-<no response>}" ;;
+  esac
+}
+
 case "$MODE" in
+  refresh)
+    run_refresh_checks
+    touch "$DONE_MARKER"
+    wait_for_release
+    ;;
   glabapi)
     run_glabapi_checks
     touch "$DONE_MARKER"
@@ -1437,6 +1473,89 @@ summary() {
   echo "RESULT: PASS"
 }
 
+# ===========================================================================
+# Phase 7: --gh=ORG labels the sidecar, the token lives on its tmpfs (never in
+# its env), and `--gh-refresh ORG` swaps it in a running session: the same
+# container sees the new token, with no sidecar restart.
+# ===========================================================================
+phase7_refresh() {
+  echo
+  echo "=== Phase 7: --gh=ORG and --gh-refresh in a running session ==="
+  local ws="$SCRATCH/ghtest-refresh" log="$SCRATCH/run7.log" rlog="$SCRATCH/refresh7.log"
+  local pre net sidecar="" pid rc=0 started_before started_after restarts env_dump labels
+  mkdir -p "$ws"
+  gen_assert_script "$ws/assert.sh" refresh "$FAKE_REFRESH_OLD" ""
+
+  pre=$(snapshot_claude_auth_nets)
+  run_wrapped "$log" env \
+    GH_TOKEN="$FAKE_REFRESH_OLD" \
+    CLAUDE_DOCKER_RUNTIME=docker \
+    CLAUDE_DOCKER_IMAGE="$TARGET_IMAGE" \
+    CLAUDE_DOCKER_GH_UPSTREAM="http://ghmock:8080" \
+    CLAUDE_DOCKER_TEST_ENTRY="exec bash /workspaces/ghtest-refresh/assert.sh" \
+    bash "$RUN_SH" --gh=Acme "$ws" &
+  pid=$!
+  BG_PIDS+=("$pid")
+
+  net=$(poll_new_network 30 "$pre") || net=""
+  if [ -z "$net" ]; then
+    record_fail "refresh: session network never appeared within 30s"
+    wait "$pid" || true
+    return 0
+  fi
+  docker network connect --alias ghmock "$net" "$MOCK_CID" 2>/dev/null \
+    || record_fail "refresh: could not attach mock to $net"
+  sidecar="claude-auth-proxy-${net#claude-auth-}"
+  wait_for_container_running "$sidecar" 15 || record_fail "refresh: sidecar '$sidecar' never ran"
+
+  labels=$(docker inspect -f '{{index .Config.Labels "io.github.schubergphilis.claude-docker.gh-org"}}/{{index .Config.Labels "io.github.schubergphilis.claude-docker.gh-kind"}}' "$sidecar" 2>/dev/null || true)
+  if [ "$labels" = "acme/narrow" ]; then
+    record_pass "refresh: sidecar labelled org=acme (lowercased), kind=narrow"
+  else
+    record_fail "refresh: sidecar labels were '$labels', want 'acme/narrow'"
+  fi
+  env_dump=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}{{range .Args}}{{println .}}{{end}}' "$sidecar" 2>/dev/null || true)
+  if printf '%s' "$env_dump" | grep -qF "$FAKE_REFRESH_OLD"; then
+    record_fail "refresh: the token is in the sidecar's env or args"
+  else
+    record_pass "refresh: the token is in neither the sidecar's env nor its args"
+  fi
+
+  if wait_for_file "$ws/before-done" 90; then
+    started_before=$(docker inspect -f '{{.State.StartedAt}}' "$sidecar" 2>/dev/null || true)
+    rc=0
+    printf '%s\n' "$FAKE_REFRESH_NEW" | env CLAUDE_DOCKER_RUNTIME=docker bash "$RUN_SH" --gh-refresh acme >"$rlog" 2>&1 || rc=$?
+    record_rc_zero "$rc" "refresh: claude-docker --gh-refresh acme" "$rlog"
+    if grep -qF "updated $sidecar" "$rlog"; then
+      record_pass "refresh: --gh-refresh reported updating '$sidecar'"
+    else
+      record_fail "refresh: --gh-refresh didn't report '$sidecar' (see $rlog)"
+    fi
+    touch "$ws/refreshed"
+  else
+    record_fail "refresh: the in-container check never reached its first request"
+    touch "$ws/refreshed"
+  fi
+
+  if wait_for_file "$ws/checks-done" 90; then
+    started_after=$(docker inspect -f '{{.State.StartedAt}}' "$sidecar" 2>/dev/null || true)
+    restarts=$(docker inspect -f '{{.RestartCount}}' "$sidecar" 2>/dev/null || true)
+    if [ -n "$started_before" ] && [ "$started_before" = "$started_after" ] && [ "$restarts" = "0" ]; then
+      record_pass "refresh: the sidecar was not restarted"
+    else
+      record_fail "refresh: sidecar StartedAt '$started_before' -> '$started_after', RestartCount '$restarts'"
+    fi
+  else
+    record_fail "refresh: the in-container check never finished"
+  fi
+  docker network disconnect "$net" "$MOCK_CID" >/dev/null 2>&1 || true
+  touch "$ws/release" || true
+  rc=0
+  wait "$pid" || rc=$?
+  record_rc_zero "$rc" "refresh: the session's run.sh" "$log"
+  ingest_results_file "$ws/results.txt" "refresh-session"
+}
+
 main() {
   set -euo pipefail
   preflight
@@ -1452,6 +1571,7 @@ main() {
   phase3_flags
   phase5_glab_api
   phase6_glab_api_fail_closed
+  phase7_refresh
   summary
 }
 
