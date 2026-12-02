@@ -615,6 +615,21 @@ validate_opts() {
     echo "claude-docker: --gh and --gh-direct are mutually exclusive — pick the auth-proxy sidecar (--gh) or legacy token forwarding (--gh-direct)" >&2
     exit 1
   fi
+  # A GitHub token that is set but empty almost always comes from
+  # `export GH_TOKEN=$(cmd)` with a failing cmd: export succeeds either way.
+  # Discovery tests ${VAR:-}, so it would fall through to the other variable or
+  # to `gh auth token` and hand the session a token the user didn't pick, often
+  # the gh CLI's broad, non-expiring one. Refuse instead; unset means fallback.
+  if [ "$WITH_GH" = "1" ] || [ "$WITH_GH_DIRECT" = "1" ]; then
+    if [ -n "${GH_TOKEN+set}" ] && [ -z "$GH_TOKEN" ]; then
+      echo "claude-docker: GH_TOKEN is set but empty; did the command that sets it fail? Unset it to use 'gh auth token' instead" >&2
+      exit 1
+    fi
+    if [ -n "${GITHUB_TOKEN+set}" ] && [ -z "$GITHUB_TOKEN" ]; then
+      echo "claude-docker: GITHUB_TOKEN is set but empty; did the command that sets it fail? Unset it to use 'gh auth token' instead" >&2
+      exit 1
+    fi
+  fi
   if [ "$WITH_GLAB" = "1" ] && [ "$WITH_GLAB_DIRECT" = "1" ]; then
     echo "claude-docker: --glab and --glab-direct are mutually exclusive — pick the auth-proxy sidecar (--glab) or direct token forwarding (--glab-direct)" >&2
     exit 1

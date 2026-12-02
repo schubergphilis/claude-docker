@@ -190,6 +190,46 @@ run_script_fn() {
   [[ "$output" == *"--gh and --gh-direct are mutually exclusive"* ]]
 }
 
+@test "validate_opts: an empty GH_TOKEN is fatal under --gh and --gh-direct" {
+  for flag in WITH_GH WITH_GH_DIRECT; do
+    WITH_GH=0 WITH_GH_DIRECT=0
+    printf -v "$flag" 1
+    GH_TOKEN=""
+    run validate_opts
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"GH_TOKEN is set but empty"* ]]
+  done
+}
+
+@test "validate_opts: an empty GITHUB_TOKEN is fatal even with GH_TOKEN set" {
+  WITH_GH=1 GH_TOKEN=ghu_x GITHUB_TOKEN=""
+  run validate_opts
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"GITHUB_TOKEN is set but empty"* ]]
+}
+
+@test "validate_opts: an empty GH_TOKEN is ignored without a gh flag" {
+  GH_TOKEN=""
+  run validate_opts
+  [ "$status" -eq 0 ]
+}
+
+@test "run.sh: an empty GH_TOKEN stops before gh auth token or any container" {
+  export GH_TOKEN=""
+  run_script --gh "$WS"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"GH_TOKEN is set but empty"* ]]
+  run ! grep -q -E "^(gh|docker) " "$CALLS"
+}
+
+@test "discover_tokens: an unset token pair still falls back to gh auth token" {
+  WITH_GH=1
+  validate_opts
+  discover_tokens
+  [ "$GH_HOST_TOKEN" = gho_stub ]
+  grep -q "^gh auth token" "$CALLS"
+}
+
 @test "validate_opts: --glab with --glab-direct is rejected" {
   WITH_GLAB=1 WITH_GLAB_DIRECT=1
   run validate_opts

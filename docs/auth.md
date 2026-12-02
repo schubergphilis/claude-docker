@@ -43,6 +43,14 @@ Container then uses `AWS_ACCESS_KEY_ID`/`SECRET`/`SESSION_TOKEN` and the SSO cac
 
 `--gh` starts a per-session **auth proxy sidecar** (pinned Caddy image `caddy:2.11.4@sha256:844f60b64e4724a5aa8245e019dace0d3f199f7433ce6c57676cb30a920dbad9`, override via `CLAUDE_DOCKER_PROXY_IMAGE`) that holds the real GitHub token so the agent container never sees it. Token discovery is unchanged: `GH_TOKEN` / `GITHUB_TOKEN`, else host `gh auth token`, else a silent skip — no token found means no sidecar, and the session behaves like the legacy no-token fallback (empty `GH_TOKEN`, in-container `gh auth login` still works and persists as before).
 
+A `GH_TOKEN` or `GITHUB_TOKEN` that is exported but **empty** stops `--gh` and `--gh-direct` with an error instead of falling back. That is what `export GH_TOKEN=$(my-token-command)` leaves behind when the command fails, since `export` succeeds either way, and the fallback would quietly hand the session a token you didn't pick. Set it so a failure stops there:
+
+```bash
+GH_TOKEN=$(my-token-command) && export GH_TOKEN
+```
+
+To use `gh auth token` on purpose, unset the variable (`unset GH_TOKEN`).
+
 When a token is found:
 
 - The agent container gets a placeholder `GH_TOKEN=claude-docker-proxy` — enough for `gh` to consider itself authenticated. `gh auth token` inside the container returns this placeholder, not your real token, and it doesn't appear anywhere in the container's environment or filesystem.
