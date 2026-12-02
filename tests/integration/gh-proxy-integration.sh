@@ -509,6 +509,11 @@ run_main_checks() {
       *'"method":"GET"'*) pass "4.2 mock echo confirms method GET arrived" ;;
       *) fail "4.2 mock echo missing method GET: $curl_out" ;;
     esac
+    # The agent image here is a local tag, so the marker's version is "dev".
+    case "$curl_out" in
+      *'"user_agent":"curl/'*' claude-docker/dev"'*) pass "4.2 sidecar appended the claude-docker marker to the client's User-Agent" ;;
+      *) fail "4.2 mock echo missing the claude-docker User-Agent marker: $curl_out" ;;
+    esac
   else
     fail "4.2 curl never reached api.github.com within the retry budget: $curl_err"
   fi
@@ -809,7 +814,7 @@ start_mock() {
 		format json
 	}
 
-	respond "{\"method\":\"{http.request.method}\",\"host\":\"{http.request.host}\",\"path\":\"{http.request.uri.path}\",\"query\":\"{http.request.uri.query}\",\"authorization\":\"{http.request.header.Authorization}\",\"private_token\":\"{http.request.header.PRIVATE-TOKEN}\",\"x_api_key\":\"{http.request.header.X-Api-Key}\"}" 200
+	respond "{\"method\":\"{http.request.method}\",\"host\":\"{http.request.host}\",\"path\":\"{http.request.uri.path}\",\"query\":\"{http.request.uri.query}\",\"authorization\":\"{http.request.header.Authorization}\",\"private_token\":\"{http.request.header.PRIVATE-TOKEN}\",\"x_api_key\":\"{http.request.header.X-Api-Key}\",\"user_agent\":\"{http.request.header.User-Agent}\"}" 200
 }
 CADDYFILE
 

@@ -893,6 +893,24 @@ trusted_value() {
 
 # --- discover_tokens ---
 
+@test "claude_docker_version: release from the image tag, else dev" {
+  local in want
+  while IFS='|' read -r in want; do
+    [ "$(claude_docker_version "$in")" = "$want" ] || { echo "claude_docker_version '$in' = '$(claude_docker_version "$in")', want '$want'"; return 1; }
+  done <<'TABLE'
+ghcr.io/schubergphilis/claude-docker:v1.6.0|1.6.0
+ghcr.io/schubergphilis/claude-docker:v1.6.0@sha256:0123abcd|1.6.0
+ghcr.io/schubergphilis/claude-docker:v2.0.0-rc.1|2.0.0-rc.1
+registry.example:5000/claude-docker:v1.2.3|1.2.3
+registry.example:5000/claude-docker|dev
+claude-code:local|dev
+claude-code|dev
+ghcr.io/schubergphilis/claude-docker:latest|dev
+ghcr.io/schubergphilis/claude-docker@sha256:0123abcd|dev
+ghcr.io/x/claude-docker:v1.0;rm|dev
+TABLE
+}
+
 @test "github_owner_of_url: lowercased owner of a github.com remote, else nothing" {
   local in want
   while IFS='|' read -r in want; do

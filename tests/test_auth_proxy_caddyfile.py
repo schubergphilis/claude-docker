@@ -248,6 +248,7 @@ class SidecarBehaviourTest(unittest.TestCase):
             "GH_PROXY_UPSTREAM_GITHUB": self.glab_up, "GH_PROXY_UPSTREAM_API": self.glab_up,
             "GH_PROXY_UPSTREAM_UPLOADS": self.glab_up,
             "GH_PROXY_BEARER": "Bearer ghp-real", "GH_PROXY_BASIC": "Basic eC1hY2Nlc3MtdG9rZW46Z2hwLXJlYWw=",
+            "GH_PROXY_VERSION": "9.9.9",
         }
         if key:
             self.caddy_env["API_PROXY_KEY"] = key
@@ -260,6 +261,7 @@ class SidecarBehaviourTest(unittest.TestCase):
                                 env=self.caddy_env, stdout=logf, stderr=subprocess.STDOUT)
         self.addCleanup(proc.wait)
         self.addCleanup(proc.terminate)
+        self.caddy_proc = proc
         deadline = time.time() + 15
         root = work / "data" / "caddy" / "pki" / "authorities" / "local" / "root.crt"
         while time.time() < deadline:
@@ -364,6 +366,31 @@ class SidecarBehaviourTest(unittest.TestCase):
         for method, path in allowed:
             with self.subTest(method=method, path=path):
                 self.assertEqual(self.gh(method, path)[0], 200)
+
+    def test_gh_marks_agent_traffic_in_the_user_agent(self):
+        self._start()
+        for host in ("github.com", "uploads.github.com"):
+            self._await_handshake(self.caddy_proc, host, self.gh_ports[host], time.time() + 15)
+        ua = {"User-Agent": "GitHub CLI 2.80.0"}
+        for host, method, path in (
+            ("api.github.com", "GET", "/user"),
+            ("github.com", "GET", "/o/r/info/refs?service=git-upload-pack"),
+            ("uploads.github.com", "POST", "/repos/o/r/releases/1/assets"),
+        ):
+            with self.subTest(host=host):
+                st, echo = self._site(host, self.gh_ports[host], method, path, ua)
+                self.assertEqual(st, 200)
+                self.assertEqual(echo["headers"].get("user-agent"), "GitHub CLI 2.80.0 claude-docker/9.9.9")
+
+    def test_every_gh_reverse_proxy_carries_the_marker(self):
+        src = RUN_SH.read_text()
+        gh = src[src.index("stage_gh_proxy_site() {"):]
+        gh = gh[:gh.index("\nCADDY\n")]
+        blocks = re.findall(r"reverse_proxy \{\$GH_PROXY_UPSTREAM_\w+\} \{\n(.*?)\n\t*\}", gh, re.S)
+        self.assertEqual(len(blocks), 4)
+        for b in blocks:
+            self.assertIn(
+                'header_up User-Agent "{http.request.header.User-Agent} claude-docker/{env.GH_PROXY_VERSION}"', b)
 
     def test_gh_default_policy_blocks_repository_deletion(self):
         self._start()

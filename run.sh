@@ -1876,6 +1876,21 @@ discover_tokens() {
 
 # host[:port] from https://user@host:port/path or a bare host[:port]. Path
 # first, so an @ in the path or password can't move the cut.
+# The release version in an image reference's tag (ghcr.io/…/claude-docker:v1.6.0,
+# with or without an @sha256: digest), else "dev". The Homebrew wrapper pins
+# CLAUDE_DOCKER_IMAGE to the release tag, so that is where a release's run.sh
+# learns its own version; a local or child image has none.
+claude_docker_version() {
+  local ref="${1%@*}" tag
+  tag=${ref##*/}
+  case "$tag" in *:*) tag=${tag##*:} ;; *) echo dev; return 0 ;; esac
+  case "$tag" in
+    v[0-9]*) tag=${tag#v} ;;
+    *) echo dev; return 0 ;;
+  esac
+  case "$tag" in *[!0-9A-Za-z.-]*) echo dev ;; *) echo "$tag" ;; esac
+}
+
 # The `origin` URL of a workspace, or nothing. Read from the repository's
 # common git dir (so a worktree or submodule workspace uses its main
 # repository's or module's config) through cat_nofollow, so a config swapped
@@ -2209,12 +2224,14 @@ github.com {
 	}
 	handle @gh_release_asset_head {
 		reverse_proxy {$GH_PROXY_UPSTREAM_GITHUB} {
+			header_up User-Agent "{http.request.header.User-Agent} claude-docker/{env.GH_PROXY_VERSION}"
 			header_up -Authorization
 		}
 	}
 
 	handle {
 		reverse_proxy {$GH_PROXY_UPSTREAM_GITHUB} {
+			header_up User-Agent "{http.request.header.User-Agent} claude-docker/{env.GH_PROXY_VERSION}"
 			header_up Authorization "{env.GH_PROXY_BASIC}"
 		}
 	}
@@ -2261,6 +2278,7 @@ api.github.com {
 	import /etc/caddy/policy.caddy
 
 	reverse_proxy {$GH_PROXY_UPSTREAM_API} {
+		header_up User-Agent "{http.request.header.User-Agent} claude-docker/{env.GH_PROXY_VERSION}"
 		header_up Authorization "{env.GH_PROXY_BEARER}"
 	}
 }
@@ -2272,6 +2290,7 @@ uploads.github.com {
 		format json
 	}
 	reverse_proxy {$GH_PROXY_UPSTREAM_UPLOADS} {
+		header_up User-Agent "{http.request.header.User-Agent} claude-docker/{env.GH_PROXY_VERSION}"
 		header_up Authorization "{env.GH_PROXY_BEARER}"
 	}
 }
@@ -2480,9 +2499,12 @@ start_auth_sidecar() {
     # exceeds that), BSD base64 does not.
     GH_PROXY_BASIC="Basic $(printf '%s' "x-access-token:$GH_HOST_TOKEN" | base64 | tr -d '\n')" || exit 1
     GH_PROXY_BEARER="Bearer $GH_HOST_TOKEN"
-    export GH_PROXY_UPSTREAM_GITHUB GH_PROXY_UPSTREAM_API GH_PROXY_UPSTREAM_UPLOADS GH_PROXY_BASIC GH_PROXY_BEARER
+    # The release in the User-Agent marker the sidecar appends, so GitHub's
+    # audit log can tell agent traffic from the engineer's own.
+    GH_PROXY_VERSION=$(claude_docker_version "$IMAGE")
+    export GH_PROXY_UPSTREAM_GITHUB GH_PROXY_UPSTREAM_API GH_PROXY_UPSTREAM_UPLOADS GH_PROXY_BASIC GH_PROXY_BEARER GH_PROXY_VERSION
     stage_gh_proxy_site "$caddy_dir"
-    sidecar_env+=(-e GH_PROXY_BEARER -e GH_PROXY_BASIC -e GH_PROXY_UPSTREAM_GITHUB -e GH_PROXY_UPSTREAM_API -e GH_PROXY_UPSTREAM_UPLOADS)
+    sidecar_env+=(-e GH_PROXY_BEARER -e GH_PROXY_BASIC -e GH_PROXY_UPSTREAM_GITHUB -e GH_PROXY_UPSTREAM_API -e GH_PROXY_UPSTREAM_UPLOADS -e GH_PROXY_VERSION)
   fi
   if [ "$GLAB_SIDECAR_ACTIVE" = "1" ]; then
     # Caddy can't serve TLS and plain HTTP on one port.

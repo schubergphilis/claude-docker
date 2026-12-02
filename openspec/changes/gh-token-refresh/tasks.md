@@ -16,9 +16,9 @@ Commits follow the groups: 1 → 2 → 3 → 4. Each group carries its own tests
 
 ## 3. User-Agent marker
 
-- [ ] 3.1 Derive `CLAUDE_DOCKER_UA_VERSION` from the `vX.Y.Z` tag of `CLAUDE_DOCKER_IMAGE` (with or without `@sha256:`), else `dev`. Add `header_up User-Agent "{http.request.header.User-Agent} claude-docker/{$CLAUDE_DOCKER_UA_VERSION}"` to every gh `reverse_proxy`, the release-asset `HEAD` handle included. Verify with `tests/test_auth_proxy_caddyfile.py`: every gh `reverse_proxy` carries the line. Add a unit check of the version derivation for a tag, a tag plus digest, and a local tag.
-- [ ] 3.2 Verify in `tests/integration/gh-proxy-integration.sh` that the mock upstream sees `User-Agent` ending in ` claude-docker/dev` on an api, a git and an uploads request.
-- [ ] 3.3 Document the marker in `docs/auth.md` (what it's for: telling agent traffic apart in the audit log). Verify with `lychee`.
+- [x] 3.1 Derive `CLAUDE_DOCKER_UA_VERSION` from the `vX.Y.Z` tag of `CLAUDE_DOCKER_IMAGE` (with or without `@sha256:`), else `dev`. Add `header_up User-Agent "{http.request.header.User-Agent} claude-docker/{$CLAUDE_DOCKER_UA_VERSION}"` to every gh `reverse_proxy`, the release-asset `HEAD` handle included. Verify with `tests/test_auth_proxy_caddyfile.py`: every gh `reverse_proxy` carries the line. Add a unit check of the version derivation for a tag, a tag plus digest, and a local tag.
+- [x] 3.2 Verify in `tests/integration/gh-proxy-integration.sh` that the mock upstream sees `User-Agent` ending in ` claude-docker/dev` on an api, a git and an uploads request.
+- [x] 3.3 Document the marker in `docs/auth.md` (what it's for: telling agent traffic apart in the audit log). Verify with `lychee`.
 
 ## 4. Token from tmpfs, org and kind, `--gh-refresh`
 
