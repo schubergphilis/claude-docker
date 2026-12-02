@@ -29,7 +29,7 @@ Let users discover every `claude-docker` wrapper flag directly from the terminal
 
 The help output SHALL include a one-line description for each of the following, grouped so wrapper flags are visually distinct from the `--` passthrough contract:
 
-- Wrapper flags: `--yolo`, `--ephemeral`, `--ro`, `--ro=PATH`, `--aws`, `--gh`, `--glab`, `--api`, `--egress-lock`, `--egress-allowlist`, `--az`, `--iterm`, `--tmux`, `--host-paths`, `--claude-dir`, `-h`/`--help`. The `--egress-lock` description SHALL state that it requires `--api` or `--api-direct` and `ANTHROPIC_BASE_URL`, locks model traffic to that endpoint and logs every connection its proxy carries. The `--egress-allowlist` description SHALL state that it requires `--egress-lock`, takes `=FILE` or `CLAUDE_DOCKER_EGRESS_ALLOWLIST`, and refuses every host except the model endpoint and the hosts in the file. The `--host-paths` description SHALL state that the host paths are sent to the model.
+- Wrapper flags: `--yolo`, `--ephemeral`, `--ro`, `--ro=PATH`, `--aws`, `--gh`, `--gh=ORG`, `--gh=any`, `--gh-refresh`, `--glab`, `--api`, `--egress-lock`, `--egress-allowlist`, `--az`, `--iterm`, `--tmux`, `--host-paths`, `--claude-dir`, `-h`/`--help`. The `--egress-lock` description SHALL state that it requires `--api` or `--api-direct` and `ANTHROPIC_BASE_URL`, locks model traffic to that endpoint and logs every connection its proxy carries. The `--egress-allowlist` description SHALL state that it requires `--egress-lock`, takes `=FILE` or `CLAUDE_DOCKER_EGRESS_ALLOWLIST`, and refuses every host except the model endpoint and the hosts in the file. The `--host-paths` description SHALL state that the host paths are sent to the model. The `--gh-refresh` description SHALL state that it reads a token from stdin, updates the running sessions of that org without a restart, and starts no session.
 - The `--` separator and its passthrough semantics for `claude` flags.
 - Positional workspace arguments and the default-to-`$PWD` behaviour.
 - The `CLAUDE_DOCKER_TMUX` environment variable and its accepted values (`1`, `cc`).
@@ -45,7 +45,7 @@ The help output SHALL include a one-line description for each of the following, 
 #### Scenario: All wrapper flags documented
 
 - **WHEN** user runs `claude-docker --help`
-- **THEN** the output contains each of `--yolo`, `--ephemeral`, `--ro`, `--ro=PATH`, `--aws`, `--gh`, `--glab`, `--api`, `--egress-lock`, `--egress-allowlist`, `--az`, `--iterm`, `--tmux`, `--host-paths`, `--claude-dir`, `-h`, `--help`, `--`, `CLAUDE_DOCKER_TMUX`, `CLAUDE_DOCKER_CONFIG_DIR`, `CLAUDE_DOCKER_HOST_PATHS`, `CLAUDE_DOCKER_API_CA`, `CLAUDE_DOCKER_AZ_CA`, `CLAUDE_DOCKER_ADD_HOSTS`, `CLAUDE_DOCKER_EGRESS_ALLOWLIST`, `XDG_STATE_HOME`, and `settings.docker.json`
+- **THEN** the output contains each of `--yolo`, `--ephemeral`, `--ro`, `--ro=PATH`, `--aws`, `--gh`, `--gh=ORG`, `--gh=any`, `--gh-refresh`, `--glab`, `--api`, `--egress-lock`, `--egress-allowlist`, `--az`, `--iterm`, `--tmux`, `--host-paths`, `--claude-dir`, `-h`, `--help`, `--`, `CLAUDE_DOCKER_TMUX`, `CLAUDE_DOCKER_CONFIG_DIR`, `CLAUDE_DOCKER_HOST_PATHS`, `CLAUDE_DOCKER_API_CA`, `CLAUDE_DOCKER_AZ_CA`, `CLAUDE_DOCKER_ADD_HOSTS`, `CLAUDE_DOCKER_EGRESS_ALLOWLIST`, `XDG_STATE_HOME`, and `settings.docker.json`
 
 #### Scenario: Each wrapper flag has an explanation
 
@@ -56,6 +56,11 @@ The help output SHALL include a one-line description for each of the following, 
 
 - **WHEN** user runs `claude-docker --help`
 - **THEN** the `--egress-allowlist` description mentions `--egress-lock`, `=FILE` and `CLAUDE_DOCKER_EGRESS_ALLOWLIST`
+
+#### Scenario: Refresh flag states its input
+
+- **WHEN** user runs `claude-docker --help`
+- **THEN** the `--gh-refresh` description mentions stdin and that it starts no session
 
 ### Requirement: Flags after `--` are not intercepted
 

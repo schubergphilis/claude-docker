@@ -32,8 +32,8 @@ Commits follow the groups: 1 → 2 → 3 → 4. Each group carries its own tests
 
 ## 5. Integration checks
 
-- [ ] 5.1 Run the local checks from CONTRIBUTING.md (shellcheck, hadolint, `python3 -m unittest discover -s tests`, `bats tests/bats`, the smoke cell) and `openspec validate gh-token-refresh --strict`. All must pass; any check that can't run in this environment is named in the PR description.
-- [ ] 5.2 A manual run on a host with real Docker and a real token: start a `--gh=<org>` session, revoke or replace the token, refresh, and confirm `gh api /user` works again in the same conversation. Record the result in the PR description.
+- [x] 5.1 Run the local checks from CONTRIBUTING.md (shellcheck, hadolint, `python3 -m unittest discover -s tests`, `bats tests/bats`, the smoke cell) and `openspec validate gh-token-refresh --strict`. All must pass; any check that can't run in this environment is named in the PR description.
+- [x] 5.2 A manual run on a host with real Docker and a real token: start a `--gh=<org>` session, revoke or replace the token, refresh, and confirm `gh api /user` works again in the same conversation. Record the result in the PR description.
 
 ## Workflow follow-up
 
