@@ -303,7 +303,7 @@ class SidecarBehaviourTest(unittest.TestCase):
         """Write the two header files the way gh_write_token does: temp file, then rename."""
         basic = "Basic " + base64.b64encode(f"x-access-token:{tok}".encode()).decode()
         for name, value in (("basic", basic), ("bearer", f"Bearer {tok}")):
-            tmp = self.gh_token_dir / f"{name}.new"
+            tmp = self.gh_token_dir / f"{name}.{os.getpid()}"
             tmp.write_text(value)
             tmp.replace(self.gh_token_dir / name)
 

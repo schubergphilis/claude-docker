@@ -2024,16 +2024,17 @@ gh_token_ok() {
 # Write a GitHub token into a running sidecar's tmpfs, as the two complete
 # header values its sites read on every request. The secrets travel on stdin
 # (printf is a builtin, so no argv carries them) and are swapped in with a
-# rename, so a request never reads half a file. tr -d '\n' is required: GNU
+# rename, so a request never reads half a file; the temp name carries the
+# sidecar shell's PID, so two writes at once can't share (and truncate) it. tr -d '\n' is required: GNU
 # base64 wraps at 76 columns, BSD base64 does not.
 gh_write_token() {
   local sidecar="$1" tok="$2" basic
   gh_token_ok "$tok" || return 1
   basic="Basic $(printf '%s' "x-access-token:$tok" | base64 | tr -d '\n')" || return 1
   # shellcheck disable=SC2016  # $1 expands in the sidecar's sh, not here
-  printf '%s' "$basic" | "$RUNTIME" exec -i "$sidecar" sh -c 'umask 077 && cat >"$1.new" && mv "$1.new" "$1"' _ "$GH_TOKEN_DIR/basic" || return 1
+  printf '%s' "$basic" | "$RUNTIME" exec -i "$sidecar" sh -c 'umask 077 && cat >"$1.$$" && mv "$1.$$" "$1"' _ "$GH_TOKEN_DIR/basic" || return 1
   # shellcheck disable=SC2016
-  printf 'Bearer %s' "$tok" | "$RUNTIME" exec -i "$sidecar" sh -c 'umask 077 && cat >"$1.new" && mv "$1.new" "$1"' _ "$GH_TOKEN_DIR/bearer" || return 1
+  printf 'Bearer %s' "$tok" | "$RUNTIME" exec -i "$sidecar" sh -c 'umask 077 && cat >"$1.$$" && mv "$1.$$" "$1"' _ "$GH_TOKEN_DIR/bearer" || return 1
 }
 
 # claude-docker --gh-refresh ORG: put a new token, read from stdin, into every
@@ -2075,7 +2076,7 @@ gh_refresh() {
     echo "claude-docker: --gh-refresh got a token with spaces, line breaks or non-ASCII characters; no session was changed" >&2
     exit 1
   fi
-  names=$("$RUNTIME" ps --filter "label=$GH_LABEL_ORG=$org" --format '{{.Names}}' 2>/dev/null) || names=""
+  names=$("$RUNTIME" ps --filter "name=^claude-auth-proxy-" --filter "label=$GH_LABEL_ORG=$org" --format '{{.Names}}' 2>/dev/null) || names=""
   if [ -z "$names" ]; then
     echo "claude-docker: no running --gh session for org '$org'; nothing was changed" >&2
     exit 1

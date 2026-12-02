@@ -1643,7 +1643,7 @@ refresh_stub() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"updated p1 (ws-p1)"* ]] && [[ "$output" == *"updated p2 (ws-p2)"* ]]
   [[ "$output" == *"skipped p3 (ws-p3): a broad session"* ]]
-  grep -q "^docker ps --filter label=io.github.schubergphilis.claude-docker.gh-org=acme" "$CALLS"
+  grep -q "^docker ps --filter name=^claude-auth-proxy- --filter label=io.github.schubergphilis.claude-docker.gh-org=acme" "$CALLS"
   [ "$(grep -c "^docker exec -i p[12] " "$CALLS")" -eq 4 ]
   run ! grep -q "^docker exec -i p3" "$CALLS"
   [ "$(grep -cx "Bearer ghu_new" "$STUB_EXEC_IN")" -eq 2 ]
