@@ -271,6 +271,10 @@ GLAB_SRC=""
 AUTH_PROXY_NETWORK=""
 AUTH_PROXY_SIDECAR=""
 GH_HOST_TOKEN=""
+# Where the --gh token came from (env, gh-cli, none), and whether the session
+# is narrow (one org) or broad (the gh CLI's token): discover_tokens.
+GH_TOKEN_SOURCE=none
+GH_SESSION_KIND=narrow
 GH_SIDECAR_ACTIVE=0
 GLAB_HOST_TOKEN=""
 GLAB_PROXY_HOST=""
@@ -1693,7 +1697,7 @@ build_env_args() {
 }
 
 discover_tokens() {
-  local _ws0 _glab_cfg _glab_remote _glab_default _glab_tried _glab_host _glab_from _glab_discovered=0
+  local _glab_remote _glab_default _glab_tried _glab_host _glab_from _glab_discovered=0
   local _glab_origin _glab_unbound _glab_flag=--glab
   [ "$WITH_GLAB_DIRECT" = "1" ] && _glab_flag=--glab-direct
   # GitHub token discovery — shared, unchanged, by --gh and --gh-direct: host
@@ -1709,6 +1713,16 @@ discover_tokens() {
      && command -v gh >/dev/null 2>&1; then
     GH_DISCOVERED_TOKEN=$(gh auth token 2>/dev/null) || true
   fi
+  # Where the token came from (announce_gh_session): recorded before
+  # --gh-direct copies a discovered token into GH_TOKEN below.
+  if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
+    GH_TOKEN_SOURCE="env"
+  elif [ -n "$GH_DISCOVERED_TOKEN" ]; then
+    GH_TOKEN_SOURCE="gh-cli"
+  else
+    GH_TOKEN_SOURCE="none"
+  fi
+  [ "$GH_TOKEN_SOURCE" != "gh-cli" ] || GH_SESSION_KIND=broad
   if [ "$WITH_GH_DIRECT" = "1" ] && [ -n "$GH_DISCOVERED_TOKEN" ]; then
     GH_TOKEN="$GH_DISCOVERED_TOKEN"
     export GH_TOKEN
@@ -1743,35 +1757,27 @@ discover_tokens() {
     if [ -n "${GITLAB_HOST:-}" ]; then
       _glab_hosts=("$GITLAB_HOST")
     else
-      _ws0="${SEEN_PATHS[0]}"
-      if [ -e "$_ws0/.git" ] && [ ! -L "$_ws0/.git" ]; then
-        # git.exe is native under Git Bash and argv conversion is off, so -C
-        # needs hostpath(), as for the core.autocrlf lookup in stage_git_overlays.
-        _glab_cfg=$(git -C "$(hostpath "$_ws0")" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || true
-        if [ -n "$_glab_cfg" ] && [ -f "$_glab_cfg/config" ] && [ ! -L "$_glab_cfg/config" ]; then
-          # Read through cat_nofollow so a config swapped for a link mid-launch
-          # is refused too; git parses the verified bytes from stdin.
-          _glab_remote=$(cat_nofollow "$_glab_cfg" config | git config --file - --get remote.origin.url 2>/dev/null) || true
-          # The port of an ssh:// or scp-style (user@host:path) remote is the SSH
-          # port, not GitLab's: reduce those to the bare host here. http(s) URLs
-          # keep theirs and are trimmed with the other candidates below.
-          case "$_glab_remote" in
-            http://* | https://*) ;;
-            *://*)
-              _glab_remote=${_glab_remote#*://}
-              _glab_remote=${_glab_remote%%/*}
-              _glab_remote=${_glab_remote##*@}
-              _glab_remote=${_glab_remote%%:*}
-              ;;
-            *)
-              _glab_remote=${_glab_remote%%:*}
-              _glab_remote=${_glab_remote##*@}
-              ;;
-          esac
-          if [ -n "$_glab_remote" ]; then
-            _glab_hosts+=("$_glab_remote")
-            _glab_origin=$(glab_host_of "$_glab_remote")
-          fi
+      _glab_remote=$(origin_url_of "${SEEN_PATHS[0]}")
+      if [ -n "$_glab_remote" ]; then
+        # The port of an ssh:// or scp-style (user@host:path) remote is the SSH
+        # port, not GitLab's: reduce those to the bare host here. http(s) URLs
+        # keep theirs and are trimmed with the other candidates below.
+        case "$_glab_remote" in
+          http://* | https://*) ;;
+          *://*)
+            _glab_remote=${_glab_remote#*://}
+            _glab_remote=${_glab_remote%%/*}
+            _glab_remote=${_glab_remote##*@}
+            _glab_remote=${_glab_remote%%:*}
+            ;;
+          *)
+            _glab_remote=${_glab_remote%%:*}
+            _glab_remote=${_glab_remote##*@}
+            ;;
+        esac
+        if [ -n "$_glab_remote" ]; then
+          _glab_hosts+=("$_glab_remote")
+          _glab_origin=$(glab_host_of "$_glab_remote")
         fi
       fi
       if command -v glab >/dev/null 2>&1; then
@@ -1870,6 +1876,68 @@ discover_tokens() {
 
 # host[:port] from https://user@host:port/path or a bare host[:port]. Path
 # first, so an @ in the path or password can't move the cut.
+# The `origin` URL of a workspace, or nothing. Read from the repository's
+# common git dir (so a worktree or submodule workspace uses its main
+# repository's or module's config) through cat_nofollow, so a config swapped
+# for a link mid-launch is refused; git parses the verified bytes from stdin.
+origin_url_of() {
+  local ws="$1" cfg
+  [ -e "$ws/.git" ] && [ ! -L "$ws/.git" ] || return 0
+  # git.exe is native under Git Bash and argv conversion is off, so -C
+  # needs hostpath(), as for the core.autocrlf lookup in stage_git_overlays.
+  cfg=$(git -C "$(hostpath "$ws")" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  [ -n "$cfg" ] && [ -f "$cfg/config" ] && [ ! -L "$cfg/config" ] || return 0
+  cat_nofollow "$cfg" config | git config --file - --get remote.origin.url 2>/dev/null || true
+}
+
+# The lowercased owner of a github.com remote URL (https, ssh:// or scp-style
+# git@github.com:owner/repo), or nothing for any other host. GitHub owner
+# names are case-insensitive, so the lowercase form is what labels compare.
+github_owner_of_url() {
+  local u="$1" rest host path
+  case "$u" in
+    [Hh][Tt][Tt][Pp][Ss]://* | [Ss][Ss][Hh]://*) rest=${u#*://} ;;
+    *://*) return 0 ;;
+    *:*) rest="${u%%:*}/${u#*:}" ;;
+    *) return 0 ;;
+  esac
+  host=${rest%%/*}
+  path=${rest#*/}
+  [ "$path" != "$rest" ] || return 0
+  host=${host##*@}
+  host=${host%%:*}
+  host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+  [ "$host" = "github.com" ] || return 0
+  path=${path%%/*}
+  printf '%s' "$path" | tr '[:upper:]' '[:lower:]'
+}
+
+# --gh: say on stderr, before the session starts, which token it got when that
+# isn't one the user exported (the gh CLI fallback, or none at all), and warn
+# when its workspaces belong to different GitHub owners: one narrow token
+# serves one org. Printed before `docker run -it`, so the TUI is untouched.
+announce_gh_session() {
+  local ws owner owners="" n=0
+  [ "$WITH_GH" = "1" ] || return 0
+  case "$GH_TOKEN_SOURCE" in
+    gh-cli) echo "claude-docker: --gh uses the GitHub CLI's token (gh auth token), which reaches every org you belong to and does not expire. Export GH_TOKEN to use another." >&2 ;;
+    none) echo "claude-docker: --gh found no GitHub token (GH_TOKEN, GITHUB_TOKEN, gh auth token); this session starts without GitHub access." >&2 ;;
+  esac
+  for ws in ${SEEN_PATHS[@]+"${SEEN_PATHS[@]}"}; do
+    owner=$(github_owner_of_url "$(origin_url_of "$ws")")
+    [ -n "$owner" ] || continue
+    case " $owners " in *" $owner "*) continue ;; esac
+    owners="${owners:+$owners }$owner"
+    n=$((n + 1))
+  done
+  [ "$n" -gt 1 ] || return 0
+  if [ "$GH_SESSION_KIND" = "broad" ]; then
+    echo "claude-docker: note: the --gh workspaces belong to different GitHub owners (${owners// /, })." >&2
+  else
+    echo "claude-docker: warning: the --gh workspaces belong to different GitHub owners (${owners// /, }); a token for one org can't serve the others. Use one session per org." >&2
+  fi
+}
+
 glab_host_of() {
   local h="$1"
   h=${h#*://}
@@ -3180,6 +3248,7 @@ main() {
   build_cred_mounts
   build_env_args
   discover_tokens
+  announce_gh_session
   check_allowlist_session
   build_git_config
   forward_git_identity

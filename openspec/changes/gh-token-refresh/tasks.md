@@ -9,10 +9,10 @@ Commits follow the groups: 1 → 2 → 3 → 4. Each group carries its own tests
 
 ## 2. Say which token, warn on mixed owners
 
-- [ ] 2.1 Record the token source in `discover_tokens` (`env`, `gh-cli`, `none`). Print one stderr line before launch for `gh-cli` (the broad, non-expiring GitHub CLI token) and for `none` (no GitHub access). Verify with BATS: each case prints exactly its line, and an exported token prints neither.
-- [ ] 2.2 Add a helper that returns the GitHub owner of a workspace's `origin` (https, scp-style and `ssh://` forms, host compared case-insensitively, owner lowercased, empty for non-GitHub remotes), reading the config as the `--glab` discovery does. Verify with BATS cases for each URL form, a GitLab remote, and a workspace without `.git`.
-- [ ] 2.3 Warn on stderr when the GitHub owners across workspaces differ: "warning" for a narrow session, "note" for a broad one. Verify with BATS: two owners warn, one owner is silent, and non-GitHub workspaces are ignored.
-- [ ] 2.4 Document the token-source lines and the one-org-per-narrow-session rule in `docs/auth.md`. Verify with `lychee`.
+- [x] 2.1 Record the token source in `discover_tokens` (`env`, `gh-cli`, `none`). Print one stderr line before launch for `gh-cli` (the broad, non-expiring GitHub CLI token) and for `none` (no GitHub access). Verify with BATS: each case prints exactly its line, and an exported token prints neither.
+- [x] 2.2 Add a helper that returns the GitHub owner of a workspace's `origin` (https, scp-style and `ssh://` forms, host compared case-insensitively, owner lowercased, empty for non-GitHub remotes), reading the config as the `--glab` discovery does. Verify with BATS cases for each URL form, a GitLab remote, and a workspace without `.git`.
+- [x] 2.3 Warn on stderr when the GitHub owners across workspaces differ: "warning" for a narrow session, "note" for a broad one. Verify with BATS: two owners warn, one owner is silent, and non-GitHub workspaces are ignored.
+- [x] 2.4 Document the token-source lines and the one-org-per-narrow-session rule in `docs/auth.md`. Verify with `lychee`.
 
 ## 3. User-Agent marker
 

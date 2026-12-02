@@ -893,6 +893,95 @@ trusted_value() {
 
 # --- discover_tokens ---
 
+@test "github_owner_of_url: lowercased owner of a github.com remote, else nothing" {
+  local in want
+  while IFS='|' read -r in want; do
+    [ "$(github_owner_of_url "$in")" = "$want" ] || { echo "github_owner_of_url '$in' = '$(github_owner_of_url "$in")', want '$want'"; return 1; }
+  done <<'TABLE'
+https://github.com/Acme/repo.git|acme
+https://user:p@ss@github.com/acme/repo|acme
+HTTPS://GitHub.com/acme/repo|acme
+https://github.com:443/acme/repo|acme
+git@github.com:Acme/repo.git|acme
+ssh://git@github.com/acme/repo.git|acme
+ssh://git@github.com:22/acme/repo.git|acme
+https://gitlab.com/acme/repo|
+git@gitlab.example.com:acme/repo.git|
+https://github.example.com/acme/repo|
+http://github.com/acme/repo|
+https://github.com|
+/local/path/repo|
+|
+TABLE
+}
+
+@test "origin_url_of: reads origin from the repo's config, nothing without one" {
+  git() { command git "$@"; }
+  command git init -q "$WS"
+  [ -z "$(origin_url_of "$WS")" ]
+  command git -C "$WS" remote add origin git@github.com:acme/repo.git
+  [ "$(origin_url_of "$WS")" = "git@github.com:acme/repo.git" ]
+  mkdir -p "$BATS_TEST_TMPDIR/plain"
+  [ -z "$(origin_url_of "$BATS_TEST_TMPDIR/plain")" ]
+}
+
+@test "announce_gh_session: gh CLI token is announced as broad and non-expiring" {
+  WITH_GH=1 GH_TOKEN_SOURCE=gh-cli GH_SESSION_KIND=broad SEEN_PATHS=()
+  run announce_gh_session
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"GitHub CLI's token (gh auth token)"*"does not expire"* ]]
+}
+
+@test "announce_gh_session: no token is announced" {
+  WITH_GH=1 GH_TOKEN_SOURCE=none SEEN_PATHS=()
+  run announce_gh_session
+  [[ "$output" == *"found no GitHub token"* ]]
+}
+
+@test "announce_gh_session: an exported token prints nothing; no --gh prints nothing" {
+  WITH_GH=1 GH_TOKEN_SOURCE=env SEEN_PATHS=()
+  run announce_gh_session
+  [ -z "$output" ]
+  WITH_GH=0 GH_TOKEN_SOURCE=none
+  run announce_gh_session
+  [ -z "$output" ]
+}
+
+@test "announce_gh_session: mixed GitHub owners warn, one owner and other hosts don't" {
+  origin_url_of() {
+    case "$1" in
+      */a) echo "git@github.com:acme/a.git" ;;
+      */a2) echo "https://github.com/ACME/a2" ;;
+      */b) echo "https://github.com/other/b" ;;
+      */gl) echo "git@gitlab.com:third/gl.git" ;;
+    esac
+  }
+  WITH_GH=1 GH_TOKEN_SOURCE=env GH_SESSION_KIND=narrow
+  SEEN_PATHS=(/w/a /w/a2 /w/gl /w/none)
+  run announce_gh_session
+  [ -z "$output" ]
+  SEEN_PATHS=(/w/a /w/b /w/gl)
+  run announce_gh_session
+  [[ "$output" == *"warning: the --gh workspaces belong to different GitHub owners (acme, other)"* ]]
+  GH_SESSION_KIND=broad
+  run announce_gh_session
+  [[ "$output" == *"note: the --gh workspaces belong to different GitHub owners (acme, other)."* ]]
+  [[ "$output" != *warning* ]]
+}
+
+@test "discover_tokens: records where the gh token came from" {
+  WITH_GH=1
+  discover_tokens
+  [ "$GH_TOKEN_SOURCE" = gh-cli ] && [ "$GH_SESSION_KIND" = broad ]
+  GH_SESSION_KIND=narrow GH_TOKEN=ghu_x
+  discover_tokens
+  [ "$GH_TOKEN_SOURCE" = env ] && [ "$GH_SESSION_KIND" = narrow ]
+  unset GH_TOKEN
+  gh() { return 1; }
+  discover_tokens
+  [ "$GH_TOKEN_SOURCE" = none ]
+}
+
 @test "glab_host_of: host[:port] from a URL or a bare host" {
   local in want
   while IFS='|' read -r in want; do
