@@ -15,11 +15,11 @@ With Homebrew on macOS or Linux, there is nothing to build:
 
 ```bash
 brew tap schubergphilis/claude-docker https://github.com/schubergphilis/claude-docker
-brew install claude-docker
+brew install schubergphilis/claude-docker/claude-docker
 claude-docker ~/repo
 ```
 
-The first run pulls the published image of the installed version. See [Homebrew](docs/installation.md#homebrew) for upgrades, which image that is, and how to run another one.
+Install by the full name: since Homebrew 6, a short `brew install claude-docker` fails with `Refusing to load formula ... from untrusted tap`, and the full name trusts just this formula. The first run pulls the published image of the installed version. See [Homebrew](docs/installation.md#homebrew) for upgrades, which image that is, and how to run another one.
 
 ### From a checkout
 
