@@ -1275,9 +1275,11 @@ gen_egress_managed_settings() {
 # Emit the --egress-lock proxy image's Containerfile to stdout. Its checksum
 # names the image, so a change here builds a new one instead of reusing a
 # stale tag. The squid package creates the unprivileged `squid` user.
+# `apk upgrade` takes the base's security fixes that Alpine ships before it
+# publishes a new image.
 gen_egress_proxy_containerfile() {
   printf 'FROM %s\n' "$EGRESS_PROXY_BASE"
-  printf "RUN apk add --no-cache 'squid>=%s' && squid -v | head -1\n" "$EGRESS_PROXY_SQUID_MIN"
+  printf "RUN apk upgrade --no-cache && apk add --no-cache 'squid>=%s' && squid -v | head -1\n" "$EGRESS_PROXY_SQUID_MIN"
   printf 'USER squid\n'
 }
 
