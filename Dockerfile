@@ -96,7 +96,8 @@ RUN ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 && rm -f /usr/bin/pebble
 # 1.2.0-3ubuntu0.1. Same stale-cache pattern: a fresh build gets the fix, CI's
 # gha cache served 1.2.0-3build1. Drop at the next base-image bump.
 # libc-bin is named for CVE-2026-136270, fixed in 2.43-2ubuntu2.8: the
-# resolute-20261123 base still ships 2.7. Drop at the next base-image bump.
+# resolute-20261123 base still ships 2.43-2ubuntu2.7. Drop at the next
+# base-image bump.
 # apt and libapt-pkg7.0 are named for CVE-2026-109518, fixed in
 # 3.2.1ubuntu0.1: the digest-pinned base still ships 3.2.0 and CI's gha cache
 # kept serving this layer stale. Naming them changes the RUN, so the layer is
