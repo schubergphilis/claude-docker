@@ -46,7 +46,7 @@ The [API egress lock](auth.md#api-egress-lock)'s proxy image is the same kind of
 
 ## Homebrew tap
 
-This repository is its own Homebrew tap: [`Formula/claude-docker.rb`](../Formula/claude-docker.rb) is what `brew install claude-docker` reads, from `main`. Its `url` and `sha256` name the latest stable release. A release cannot name its own archive's checksum, so the formula moves in a pull request after each release:
+This repository is its own Homebrew tap: [`Formula/claude-docker.rb`](../Formula/claude-docker.rb) is what `brew install schubergphilis/claude-docker/claude-docker` reads, from `main`. Its `url` and `sha256` name the latest stable release. A release cannot name its own archive's checksum, so the formula moves in a pull request after each release:
 
 1. After `docker.yml` publishes a tag's image, its `homebrew` job calls [`homebrew.yml`](../.github/workflows/homebrew.yml).
 2. For a stable `vX.Y.Z` tag, that checks the image is published, rewrites `url` and `sha256` to the tag's source archive, pushes a `homebrew/<tag>` branch and opens a `chore(homebrew): claude-docker <version>` pull request. Any other tag is skipped. Merging it adds a patch to the [release draft](#releasing), as any merge does, so don't publish a draft that holds nothing but the bump: that would only open another one. Bump pull requests for older tags still open are closed as superseded: they edit the same lines, so merging one late would move the formula back. The rewrite is [`scripts/bump-homebrew-formula.sh`](../scripts/bump-homebrew-formula.sh), which `tests/test_homebrew_workflow.py` runs against a copy of the formula.

@@ -19,7 +19,7 @@ brew install schubergphilis/claude-docker/claude-docker
 claude-docker ~/repo
 ```
 
-Install by the full name: since Homebrew 6, a short `brew install claude-docker` fails with `Refusing to load formula ... from untrusted tap`, and the full name trusts just this formula. The first run pulls the published image of the installed version. See [Homebrew](docs/installation.md#homebrew) for upgrades, which image that is, and how to run another one.
+Use the full name: Homebrew 6 refuses the short `brew install claude-docker` from an untrusted tap. The first run pulls the published image of the installed version. See [Homebrew](docs/installation.md#homebrew) for upgrades, which image that is, and how to run another one.
 
 ### From a checkout
 
