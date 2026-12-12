@@ -1644,7 +1644,7 @@ $stage/egress-managed-settings.json:/etc/claude-code/managed-settings.json:ro" ]
 @test "gen_egress_proxy_containerfile: pinned Alpine base, squid floor, unprivileged user" {
   run gen_egress_proxy_containerfile
   [ "$output" = "FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-RUN apk add --no-cache 'squid>=7.6' && squid -v | head -1
+RUN apk add --no-cache 'squid>=7.6' 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2' 'busybox>=1.37.0-r32' && squid -v | head -1
 USER squid" ]
 }
 
