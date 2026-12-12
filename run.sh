@@ -26,11 +26,12 @@ PROXY_IMAGE="${CLAUDE_DOCKER_PROXY_IMAGE:-caddy:2.11.4@sha256:844f60b64e4724a5aa
 EGRESS_PROXY_BASE="alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
 EGRESS_PROXY_SQUID_MIN="7.6"
 # The Alpine 3.24.4 base ships libcrypto3/libssl3 3.5.9-r0, which carry
-# CVE-2026-124709 (HIGH, fixed in 3.5.9-r2), and busybox 1.37.0-r31, which
-# carries CVE-2026-140044 (HIGH, fixed in r32; busybox-binsh and ssl_client
-# come with it). The base digest is fixed, so the image upgrades them past the
-# fixes at build time. Floors, like SQUID_MIN.
-EGRESS_PROXY_OPENSSL_MIN="3.5.9-r2"
+# CVE-2026-124709 (HIGH, fixed in 3.5.9-r2) and CVE-2026-107494 (HIGH, fixed
+# in 3.5.10-r0), and busybox 1.37.0-r31, which carries CVE-2026-140044 (HIGH,
+# fixed in r32; busybox-binsh and ssl_client come with it). The base digest is
+# fixed, so the image upgrades them past the fixes at build time. Floors, like
+# SQUID_MIN.
+EGRESS_PROXY_OPENSSL_MIN="3.5.10-r0"
 EGRESS_PROXY_BUSYBOX_MIN="1.37.0-r32"
 
 # Keep this in sync with the flag-parsing case statement below — adding or
