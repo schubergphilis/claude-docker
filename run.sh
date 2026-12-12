@@ -26,9 +26,12 @@ PROXY_IMAGE="${CLAUDE_DOCKER_PROXY_IMAGE:-caddy:2.11.4@sha256:844f60b64e4724a5aa
 EGRESS_PROXY_BASE="alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
 EGRESS_PROXY_SQUID_MIN="7.6"
 # The Alpine 3.24.4 base ships libcrypto3/libssl3 3.5.9-r0, which carry
-# CVE-2026-124709 (HIGH, fixed in 3.5.9-r2). The base digest is fixed, so the
-# image upgrades them past the fix at build time. A floor, like SQUID_MIN.
+# CVE-2026-124709 (HIGH, fixed in 3.5.9-r2), and busybox 1.37.0-r31, which
+# carries CVE-2026-140044 (HIGH, fixed in r32; busybox-binsh and ssl_client
+# come with it). The base digest is fixed, so the image upgrades them past the
+# fixes at build time. Floors, like SQUID_MIN.
 EGRESS_PROXY_OPENSSL_MIN="3.5.9-r2"
+EGRESS_PROXY_BUSYBOX_MIN="1.37.0-r32"
 
 # Keep this in sync with the flag-parsing case statement below — adding or
 # removing a wrapper flag means updating both the case branch and this heredoc
@@ -1269,8 +1272,8 @@ gen_egress_managed_settings() {
 # stale tag. The squid package creates the unprivileged `squid` user.
 gen_egress_proxy_containerfile() {
   printf 'FROM %s\n' "$EGRESS_PROXY_BASE"
-  printf "RUN apk add --no-cache 'squid>=%s' 'libcrypto3>=%s' 'libssl3>=%s' && squid -v | head -1\n" \
-    "$EGRESS_PROXY_SQUID_MIN" "$EGRESS_PROXY_OPENSSL_MIN" "$EGRESS_PROXY_OPENSSL_MIN"
+  printf "RUN apk add --no-cache 'squid>=%s' 'libcrypto3>=%s' 'libssl3>=%s' 'busybox>=%s' && squid -v | head -1\n" \
+    "$EGRESS_PROXY_SQUID_MIN" "$EGRESS_PROXY_OPENSSL_MIN" "$EGRESS_PROXY_OPENSSL_MIN" "$EGRESS_PROXY_BUSYBOX_MIN"
   printf 'USER squid\n'
 }
 
