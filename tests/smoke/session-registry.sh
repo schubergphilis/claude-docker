@@ -145,14 +145,30 @@ fake_claude() {
 
 xc() { docker exec "$1" sh -c "$2"; }
 
+# wait_cid NAME JOB — the container's ID once it runs; fails as soon as
+# run.sh (background job JOB) exits instead.
 wait_cid() {
   local cid
   for _ in $(seq 1 90); do
     cid=$(docker ps -q --filter "label=sr-name=$RUN_ID-$1")
     [ -n "$cid" ] && { printf '%s' "$cid"; return 0; }
+    kill -0 "$2" 2>/dev/null || return 1
     sleep 1
   done
   return 1
+}
+
+# start_session NAME SESSION-ID — a long-running stand-in session in $WS;
+# sets CID and JOB. Dies with run.sh's output if it doesn't come up.
+start_session() {
+  sr_run "$1" "$(fake_claude "$2")" "$WS" >"$TMPROOT/$1.log" 2>&1 &
+  JOB=$!
+  if ! CID=$(wait_cid "$1" "$JOB"); then
+    echo "[registry] run.sh output for $1:" >&2
+    sed 's/^/    | /' "$TMPROOT/$1.log" >&2
+    die "container $1 did not start"
+  fi
+  wait_registry "$CID" || die "$1 never published its record to sessions.d"
 }
 
 # Until the container's registry directory holds its record copy.
@@ -207,13 +223,13 @@ main() {
   local sid_a sid_b ca cb ha hb pa pb ts1 ts2 xu=()
   sid_a=$(new_uuid)
   sid_b=$(new_uuid)
-  sr_run A "$(fake_claude "$sid_a")" "$WS" >"$TMPROOT/A.log" 2>&1 &
-  local job_a=$!
-  sr_run B "$(fake_claude "$sid_b")" "$WS" >"$TMPROOT/B.log" 2>&1 &
-  ca=$(wait_cid A) || { cat "$TMPROOT/A.log" >&2; die "container A did not start"; }
-  cb=$(wait_cid B) || { cat "$TMPROOT/B.log" >&2; die "container B did not start"; }
-  wait_registry "$ca" || die "A never published its record to sessions.d"
-  wait_registry "$cb" || die "B never published its record to sessions.d"
+  # One after the other: the first run creates the throwaway volumes, and
+  # two runs creating them at once can race (real volumes already exist).
+  start_session A "$sid_a"
+  ca=$CID
+  local job_a=$JOB
+  start_session B "$sid_b"
+  cb=$CID
   ha=$(xc "$ca" hostname)
   hb=$(xc "$cb" hostname)
   pa=$(xc "$ca" 'ls /root/.claude/sessions/ | grep -E "^[0-9]+\.json$" | cut -d. -f1')
