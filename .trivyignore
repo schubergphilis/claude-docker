@@ -65,3 +65,58 @@ CVE-2026-87018 exp:2026-11-25
 # go.mod for x/net >= 0.62.0 and, if fixed, touch the gh RUN in the Dockerfile
 # to rebuild that layer, then drop this entry.
 CVE-2026-78661 exp:2026-11-25
+
+# node-tar: 22 HIGH CVEs (CVE-2026-140118 and the rest below), flagged from
+# 2026-12-12. All are fixed only in tar 8.x (8.0.0; 8.0.2 for CVE-2026-140240),
+# a major release, except CVE-2026-140242 (fixed in 7.5.24). Two copies in the
+# image have no release to bump to. npm bundles tar 7.5.22 (pins/npm.env
+# 12.2.2; npm 12.2.3, the latest, still bundles 7.5.22, so CVE-2026-140242
+# stays too). openspec gets 7.5.24 through its `skills` dependency (latest
+# 1.10.1), which requires ^7.5.22. pnpm's copy was the third and is fixed:
+# pins/pnpm.env 12.27.0 bundles tar 8.1.0, so per-ID suppression hides nothing
+# bumpable. .grype.yaml carries the version-scoped twin. At expiry, check the
+# latest npm and skills releases for tar >= 8.0.2 and bump the pins if either
+# has moved; extend only if neither has.
+CVE-2026-140118 exp:2027-01-11
+# node-tar CVE-2026-140119: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140119 exp:2027-01-11
+# node-tar CVE-2026-140229: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140229 exp:2027-01-11
+# node-tar CVE-2026-140230: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140230 exp:2027-01-11
+# node-tar CVE-2026-140231: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140231 exp:2027-01-11
+# node-tar CVE-2026-140234: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140234 exp:2027-01-11
+# node-tar CVE-2026-140235: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140235 exp:2027-01-11
+# node-tar CVE-2026-140236: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140236 exp:2027-01-11
+# node-tar CVE-2026-140238: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140238 exp:2027-01-11
+# node-tar CVE-2026-140239: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140239 exp:2027-01-11
+# node-tar CVE-2026-140240: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140240 exp:2027-01-11
+# node-tar CVE-2026-140241: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140241 exp:2027-01-11
+# node-tar CVE-2026-140242: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140242 exp:2027-01-11
+# node-tar CVE-2026-140244: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140244 exp:2027-01-11
+# node-tar CVE-2026-140245: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140245 exp:2027-01-11
+# node-tar CVE-2026-140246: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140246 exp:2027-01-11
+# node-tar CVE-2026-140247: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140247 exp:2027-01-11
+# node-tar CVE-2026-140248: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140248 exp:2027-01-11
+# node-tar CVE-2026-140249: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140249 exp:2027-01-11
+# node-tar CVE-2026-140250: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140250 exp:2027-01-11
+# node-tar CVE-2026-140251: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140251 exp:2027-01-11
+# node-tar CVE-2026-140252: same copies, fix, expiry and reason as CVE-2026-140118.
+CVE-2026-140252 exp:2027-01-11
