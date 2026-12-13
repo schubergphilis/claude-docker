@@ -91,7 +91,7 @@ Conversation history persists in the shared `claude-code-home` volume. Under `--
 
 ### Concurrent sessions
 
-Each container gets its own `~/.claude/sessions`, the directory where Claude Code keeps a record for each running session. PIDs come from each container's own PID namespace, so in a shared directory two sessions would overwrite each other's record (#306). As a result, Claude Code in one container can't see the sessions running in others: it doesn't warn about a conversation that is live elsewhere, and session names can repeat across containers.
+Each container gets its own `~/.claude/sessions`, the directory where Claude Code keeps a record for each running session. PIDs come from each container's own PID namespace, so in a shared directory two sessions would overwrite each other's record (#306). This works around a Claude Code bug, records keyed by PID ([anthropics/claude-code#108495](https://github.com/anthropics/claude-code/issues/108495)), and can go once Claude Code keys them by session ID. As a result, Claude Code in one container can't see the sessions running in others: it doesn't warn about a conversation that is live elsewhere, and session names can repeat across containers.
 
 `claude-docker` makes up for that with its own session registry in the `claude-code-home` volume. While a session runs, its container copies the record to `~/.claude/sessions.d/<container-id>/`, under Claude Code's own filename (`<pid>.json` today), every 2 seconds:
 
