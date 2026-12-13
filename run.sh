@@ -261,6 +261,8 @@ MOUNT_ARGS=()
 # 1 once stage_git_overlays mounts a read-only .git/config; add_claude_flags
 # then tells the agent.
 GIT_CONFIG_RO=0
+# 1 once stage_git_overlays mounts a read-only .git/hooks copy (#308).
+GIT_HOOKS_RO=0
 # COLORTERM next to TERM: without it Claude Code falls back to 256 colours in
 # the container and custom theme colours render rounded (host-config-parity).
 ENV_ARGS=(-e TERM -e COLORTERM)
@@ -984,14 +986,18 @@ link_stays_inside() {
 # links directly in $1 are the user's own (skills/foo -> ~/repos/x/skills/foo)
 # and get one hop, into a fresh copy root. Otherwise a link is kept as a link
 # only if it stays inside its copy root ($4 = depth below it); any other link
-# is skipped with a warning. Relative $1 is entered from the current directory,
-# which keeps the walk on the directories already checked. A directory that
-# fails its identity check is skipped with a warning, never fatal: if a
-# platform reports inodes differently, launch loses that item, not the session.
+# is skipped with a warning. With $5 and $6 set, an absolute link to a path
+# under host directory $5 is kept too, rewritten to the same path under $6
+# (where $5 is mounted in the container). Relative $1 is entered from the
+# current directory, which keeps the walk on the directories already checked.
+# A directory that fails its identity check is skipped with a warning, never
+# fatal: if a platform reports inodes differently, launch loses that item, not
+# the session. A write error in $2 (disk full, EACCES) returns 2, so a caller
+# can stop the launch rather than mount a partial copy; other failures return 1.
 copy_tree_nofollow() {
-  local src=$1 dest=$2 hop=$3 depth=$4 shown=$1
+  local src=$1 dest=$2 hop=$3 depth=$4 host_root=${5:-} ctr_root=${6:-} shown=$1 rc
   case $src in /*) ;; *) shown="$PWD/${src#./}" ;; esac
-  mkdir -p "$dest" || return 1
+  mkdir -p "$dest" || return 2
   (
     if ! id=$(link_id "$src") || ! cd "$src" || [ "$(file_id .)" != "$id" ]; then
       echo "claude-docker: skipping $shown: it is a link now, or changed while being copied" >&2
@@ -1007,8 +1013,9 @@ copy_tree_nofollow() {
         if ! t=$(one_hop "$PWD/$n"); then
           echo "claude-docker: skipping $PWD/$n: a symlink to a symlink, or to nothing" >&2
         elif [ -d "$t" ]; then
-          copy_tree_nofollow "$t" "$dest/$n" 0 0 || true
-        elif ! cat_nofollow "$(dirname "$t")" "$(basename "$t")" >"$dest/$n"; then
+          copy_tree_nofollow "$t" "$dest/$n" 0 0 || { [ $? -ne 2 ] || exit 2; }
+        elif ! { : >"$dest/$n" || exit 2; } \
+             || ! cat_nofollow "$(dirname "$t")" "$(basename "$t")" >>"$dest/$n"; then
           rm -f "$dest/$n"
           echo "claude-docker: skipping $PWD/$n: its target changed while being read" >&2
         else
@@ -1020,14 +1027,21 @@ copy_tree_nofollow() {
         elif link_stays_inside "$l" "$depth"; then
           # -- : a relative target may start with -, which ln would read as
           # an option and fail on, dropping the whole directory.
-          ln -s -- "$l" "$dest/$n" || exit 1
+          ln -s -- "$l" "$dest/$n" || exit 2
+        elif [ -n "$host_root" ] && abs_link_under "$l" "$host_root"; then
+          ln -s -- "$ctr_root/${l#"$host_root"/}" "$dest/$n" || exit 2
         else
           echo "claude-docker: skipping $PWD/$n: a symlink to $l, outside the copied directory" >&2
         fi
       elif [ -d "$e" ]; then
-        copy_tree_nofollow "./$n" "$dest/$n" 0 $((depth + 1)) || true
+        copy_tree_nofollow "./$n" "$dest/$n" 0 $((depth + 1)) "$host_root" "$ctr_root" \
+          || { [ $? -ne 2 ] || exit 2; }
       elif [ -f "$e" ]; then
-        if cat_checked "$n" >"$dest/$n" 2>/dev/null; then
+        # The stage file is created first, so a write error there exits 2,
+        # and only a refused read reaches the warning (as stage_git_overlays
+        # does for .git/config).
+        : >"$dest/$n" || exit 2
+        if cat_checked "$n" >>"$dest/$n" 2>/dev/null; then
           [ ! -x "$e" ] || chmod +x "$dest/$n"
         else
           rm -f "$dest/$n"
@@ -1035,7 +1049,17 @@ copy_tree_nofollow() {
         fi
       fi
     done
-  ) || { rm -rf "$dest"; return 1; }
+  ) || { rc=$?; rm -rf "$dest"; return "$rc"; }
+}
+
+# True when absolute symlink target $1 names a path under directory $2 with
+# plain names only: a . or .. could climb out through another link.
+abs_link_under() {
+  local l=$1 root=$2 rest
+  case $l in "$root"/?*) ;; *) return 1 ;; esac
+  rest=${l#"$root"/}
+  case "/$rest/" in */../* | */./*) return 1 ;; esac
+  return 0
 }
 
 # Stage host config file $CLAUDE_CONFIG_DIR/$1 (one hop allowed) as $2. Fails
@@ -2855,7 +2879,7 @@ WRAP
 }
 
 stage_git_overlays() {
-  local n i ws_abs ws_name ws_autocrlf
+  local n i ws_abs ws_name ws_autocrlf hooks_rc
   # Container-only .git/config overlay: enable relative-path worktrees inside the
   # container without touching the host's on-disk repo config. The host file
   # stays unmodified, so host tools that bundle an old libgit2 (notably
@@ -2918,11 +2942,60 @@ EOF
         echo "claude-docker: no .git/config overlay for $ws_abs: it is a symlink, or changed while being read; git in the container uses the host file" >&2
       fi
     fi
+    # Read-only .git/hooks (#308): a hook a session plants there runs on the
+    # host the next time the owner runs git, with the owner's keys and agent.
+    # A read-only workspace is protected already. A write error in the stage
+    # dir (disk full, EACCES; copy_git_hooks returns 2) stops the launch, as
+    # above, rather than mount a copy missing some hooks.
+    if [ -d "$ws_abs/.git" ] && [ ! -L "$ws_abs/.git" ] && [ "${SEEN_RO[$i]:-}" != "1" ]; then
+      hooks_rc=1
+      if [ ! -L "$ws_abs/.git/hooks" ]; then
+        { rm -rf "$stage/git-hooks-$ws_name" && mkdir "$stage/git-hooks-$ws_name"; } || exit 1
+        hooks_rc=0
+        copy_git_hooks "$ws_abs" "$stage/git-hooks-$ws_name" "/workspaces/$ws_name" || hooks_rc=$?
+        [ "$hooks_rc" -ne 2 ] || exit 1
+      fi
+      if [ "$hooks_rc" -eq 0 ]; then
+        MOUNT_ARGS+=("-v" "$(hostpath "$stage/git-hooks-$ws_name"):/workspaces/$ws_name/.git/hooks:ro")
+        GIT_HOOKS_RO=1
+      else
+        rm -rf "$stage/git-hooks-$ws_name"
+        echo "claude-docker: no read-only .git/hooks for $ws_abs: could not copy it; hooks there stay writable in the container" >&2
+      fi
+    fi
     i=$((i + 1))
   done
   if [ "$GIT_CONFIG_RO" = "1" ]; then
     echo "claude-docker: repo config (.git/config) is read-only in the container; push with 'git push origin HEAD' (-u can't save tracking) and change repo config on the host" >&2
   fi
+  if [ "$GIT_HOOKS_RO" = "1" ]; then
+    echo "claude-docker: repo hooks (.git/hooks) are read-only in the container; install or change hooks on the host" >&2
+  fi
+}
+
+# Copy workspace $1's .git/hooks to $2 (absolute) without following a link:
+# enter .git and check it is the directory lstat named, as cat_nofollow does,
+# then copy hooks from there with copy_tree_nofollow, which checks hooks the
+# same way. A missing hooks dir is created first, as the user: the engine
+# would otherwise create the mount point itself, owned by root on a Linux host.
+# Links in hooks are copied as links, never read through: the workspace is
+# writable from a session, so a link there may have been planted to pull a
+# host file into the container. A link that stays inside the workspace is kept
+# and resolves in the container, where $3 is the workspace's mount: a relative
+# one as it is (depth 2 lets it climb out of .git/hooks to the workspace root,
+# and .. from the hooks mount climbs past it), an absolute one rewritten from
+# $1 to $3. A link leaving the workspace names nothing in the container, and
+# is skipped with a warning. Returns 2 on a write error in $2.
+copy_git_hooks() {
+  (
+    cd -- "$1" 2>/dev/null || exit 1
+    id=$(link_id ./.git) && cd ./.git && [ "$(file_id .)" = "$id" ] || exit 1
+    if [ ! -e ./hooks ] && [ ! -L ./hooks ]; then
+      mkdir ./hooks || exit 1
+    fi
+    [ -d ./hooks ] && [ ! -L ./hooks ] || exit 1
+    copy_tree_nofollow ./hooks "$2" 0 2 "$1" "$3"
+  )
 }
 
 # The in-container glab reads job_token through the OS keyring whenever the
@@ -2980,7 +3053,8 @@ stage_glab_config() {
 # A read-only .git/config overlay (GIT_CONFIG_RO, #1): tell claude, so it
 # doesn't spend turns on the failed config writes. The text quotes git's
 # message (tests/smoke/assert-in-container.sh checks git still prints it).
-# Both notes, when present, share the one flag in the same way.
+# Read-only .git/hooks (GIT_HOOKS_RO, #308): likewise, so a failed hook
+# install isn't debugged. All notes, when present, share the one flag.
 add_claude_flags() {
   local n i a map="" notes="" user_text="" have_user=0 flags=()
   if [ "$WITH_HOST_PATHS" = "1" ] || [ "${CLAUDE_DOCKER_HOST_PATHS:-0}" = "1" ]; then
@@ -3000,6 +3074,11 @@ Each repository's .git/config under /workspaces is read-only in this session, so
 - Push with \`git push origin HEAD\`, not \`git push -u\`: -u pushes but can't record the upstream branch, and git's advice to run \`git branch --set-upstream-to\` fails the same way.
 - New branches don't track a remote branch; name the remote and branch when you push or pull.
 - Leave changes to remotes and other repository settings to the user, on the host."
+  fi
+  if [ "$GIT_HOOKS_RO" = "1" ]; then
+    [ -z "$notes" ] || notes+=$'\n\n'
+    notes+="# Repository hooks (claude-docker)
+Each repository's .git/hooks under /workspaces is read-only in this session. Hook installers such as \`pre-commit install\` fail; that is expected and needs no fixing. Existing hooks still run. Leave installing hooks to the user, on the host."
   fi
   if [ -z "$notes" ]; then
     [ "${#CLAUDE_FLAGS[@]}" -eq 0 ] || CMD+=("${CLAUDE_FLAGS[@]}")

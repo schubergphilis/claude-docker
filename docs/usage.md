@@ -172,7 +172,19 @@ To convert pre-existing absolute-path worktrees, ask Claude to run `git worktree
 
 `claude-docker` prints a line about this at start, and tells Claude the same, so it doesn't try to fix the errors.
 
-This keeps your repo config as you left it. It is not a security boundary: the rest of `.git` stays writable, and hooks or a nested repository's config can still run code on the host. See [Threat model](security.md#threat-model).
+**Repo hooks are read-only in a session.** A hook written to `.git/hooks` would run on your host the next time you run git there, with your SSH agent and signing keys. So for each read-write workspace whose `.git` is a directory, `claude-docker` copies `.git/hooks` at start and mounts the copy read-only over it. Existing hooks still run in the container, and the session can't add, change or remove one through that workspace. In practice:
+
+- Hook installers fail in a session: `pre-commit install`, or a `prepare` script that writes `.git/hooks`. Install hooks on the host; the next session copies them. (Husky v9 sets `core.hooksPath` instead, which the read-only repo config already refuses.)
+- A hook you add on the host during a session shows up in the next one.
+- A repo with no `.git/hooks` gets an empty one, created on the host as you, so the container engine doesn't create it owned by root.
+- A hook that is a symlink into the repo (`pre-commit -> ../../scripts/pre-commit`, or an absolute path inside the workspace) is kept as a link, pointing at the same file in the container, so it runs the repo's current script. A link to a file outside the workspace is left out with a warning at start: that file isn't in the container.
+- A `.git/hooks` that is a symlink is not followed: that workspace gets no read-only hooks, and `claude-docker` warns at start.
+- A repo that is also reachable through another read-write workspace, such as `claude-docker ~/git/repo ~/git`, keeps writable hooks under that other path (`/workspaces/git/repo/.git/hooks`). Pass the repo on its own, or the parent with `--ro`, when that matters.
+- A read-only workspace (`--ro`, `--ro=PATH`) is left alone, since it is read-only already.
+
+`claude-docker` prints a line about this at start, and tells Claude the same.
+
+This keeps your repo config and hooks as you left them in the common case. It is a guardrail, not a security boundary: the rest of `.git` stays writable, and a submodule's hooks or config, a nested repository, or the same repo reached through a parent workspace can still run code on the host. Making whole workspaces read-only would close those routes, but at too high a cost for everyday use; use `--ro` where a repo is untrusted. See [Threat model](security.md#threat-model).
 
 **Fallback — `git worktree repair` (no flag):** ask Claude to run it, or type `! git worktree repair`.
 

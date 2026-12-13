@@ -353,6 +353,29 @@ check_git_config_ro() {
 }
 
 # ---------------------------------------------------------------------------
+# 3d. Repo hooks are read-only (#308): run.sh mounts a copy of the workspace
+#     repo's .git/hooks :ro, so a hook planted here can't run on the host.
+#     Under --ro the workspace itself is read-only and gets no hooks mount;
+#     the write must fail either way.
+# ---------------------------------------------------------------------------
+
+check_git_hooks_ro() {
+  local ws="${WORKSPACE:-/workspaces/smoke}"
+  if [ "${EXPECT_RO:-0}" = "1" ]; then
+    pass "git-hooks-ro: no hooks mount check (EXPECT_RO=1, workspace is :ro)"
+  else
+    assert_eq "git-hooks-ro: hooks mounted read-only" \
+      "$(awk -v p="$ws/.git/hooks" '$5 == p { split($6, o, ","); print o[1] }' "$PROC_MOUNTINFO")" "ro"
+  fi
+  if (printf '#!/bin/sh\nexit 0\n' >"$ws/.git/hooks/post-checkout") 2>/dev/null; then
+    rm -f "$ws/.git/hooks/post-checkout"
+    fail "git-hooks-ro: writing a hook succeeded"
+  else
+    pass "git-hooks-ro: writing a hook refused"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # 4. File ownership — write into the workspace, smoke.sh checks host ownership
 # ---------------------------------------------------------------------------
 
@@ -903,6 +926,7 @@ main() {
   check_path_order
   check_git_trust
   check_git_config_ro
+  check_git_hooks_ro
   check_workspace_write
   check_credentials
   check_aws_state_masking
