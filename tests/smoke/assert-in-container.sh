@@ -633,10 +633,12 @@ check_api() {
 # the cell. Presence checks alone can't catch a dropped glab/tfe mask on a fresh
 # volume — the path is empty either way.
 check_mask_set() {
-  local expected="" actual optins=",${EXPECT_OPTINS:-},"
+  # Claude Code's per-session records stay per container, --ephemeral too
+  # (persistent-session-storage).
+  local expected="/root/.claude/sessions" actual optins=",${EXPECT_OPTINS:-},"
   if [ "${EXPECT_EPHEMERAL:-0}" = "0" ]; then
     # smoke never passes --gh, so the gh mask is always on.
-    expected="/root/.config/gh"
+    expected="$expected /root/.config/gh"
     case "$optins" in *,glab,*) ;; *) expected="$expected /root/.config/glab-cli" ;; esac
     case "$optins" in *,tfe,*)  ;; *) expected="$expected /root/.terraform.d" ;; esac
     case "$optins" in *,az,*)   ;; *) expected="$expected /root/.azure" ;; esac

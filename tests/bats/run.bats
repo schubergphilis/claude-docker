@@ -20,7 +20,7 @@ setup() {
     CLAUDE_DOCKER_ADD_HOSTS CLAUDE_DOCKER_TMUX CLAUDE_DOCKER_TEST_ENTRY CLAUDE_DOCKER_FLAGS \
     ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_DOCKER_GLAB_UPSTREAM XDG_STATE_HOME \
     CLAUDE_DOCKER_EGRESS_PROXY_IMAGE CLAUDE_DOCKER_EGRESS_ALLOWLIST CLAUDE_DOCKER_GH_UPSTREAM \
-    CLAUDE_DOCKER_HOST_PATHS
+    CLAUDE_DOCKER_HOST_PATHS CLAUDE_DOCKER_ALLOW_SHARED_SESSION
   # Computed when run.sh was sourced, before HOME moved above.
   EGRESS_LOG_DIR="$HOME/.local/state/claude-docker/egress"
   RUNTIME=docker
@@ -2637,10 +2637,78 @@ append_values() {
 
 # --- build_volume_mounts ---
 
-@test "build_volume_mounts: --ephemeral mounts no volumes or masks" {
+@test "build_volume_mounts: --ephemeral mounts no volumes or masks, only the sessions tmpfs" {
   EPHEMERAL=1
   build_volume_mounts
-  [ "${#MOUNT_ARGS[@]}" -eq 0 ]
+  [ "${MOUNT_ARGS[*]}" = "--tmpfs /root/.claude/sessions:mode=0700" ]
+}
+
+@test "build_volume_mounts: session records get a per-container tmpfs" {
+  build_volume_mounts
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *$'--tmpfs\n/root/.claude/sessions:mode=0700'* ]]
+}
+
+# --- build_session_env ---
+
+UUID=0b4e6c1a-2f3d-4e5a-9b8c-7d6e5f4a3b2c
+
+@test "build_session_env: registry on by default, no guard without a resume flag" {
+  CLAUDE_FLAGS=(--model opus)
+  build_session_env
+  [ "${ENV_ARGS[*]}" = "-e TERM -e COLORTERM -e CLAUDE_DOCKER_SESSION_REGISTRY=1" ]
+}
+
+@test "build_session_env: --continue and -c guard on the working directory" {
+  for f in --continue -c; do
+    ENV_ARGS=() CLAUDE_FLAGS=("$f")
+    build_session_env
+    [ "${ENV_ARGS[*]}" = "-e CLAUDE_DOCKER_SESSION_REGISTRY=1 -e CLAUDE_DOCKER_RESUME_GUARD=continue" ]
+  done
+}
+
+@test "build_session_env: --resume with a session ID guards on that ID" {
+  for flags in "--resume $UUID" "-r $UUID" "--resume=$UUID"; do
+    ENV_ARGS=()
+    read -ra CLAUDE_FLAGS <<<"$flags"
+    build_session_env
+    [ "${ENV_ARGS[*]}" = "-e CLAUDE_DOCKER_SESSION_REGISTRY=1 -e CLAUDE_DOCKER_RESUME_GUARD=resume:$UUID" ]
+  done
+}
+
+@test "build_session_env: --resume without an ID or with a search term sets no guard" {
+  for flags in "--resume" "--resume auth-bug" "-r --model opus"; do
+    ENV_ARGS=()
+    read -ra CLAUDE_FLAGS <<<"$flags"
+    build_session_env
+    [ "${ENV_ARGS[*]}" = "-e CLAUDE_DOCKER_SESSION_REGISTRY=1" ]
+  done
+}
+
+@test "build_session_env: --fork-session sets no guard" {
+  CLAUDE_FLAGS=(--continue --fork-session)
+  build_session_env
+  [[ "${ENV_ARGS[*]}" != *RESUME_GUARD* ]]
+}
+
+@test "build_session_env: CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1 sets no guard" {
+  CLAUDE_FLAGS=(--continue)
+  CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1 build_session_env
+  [[ "${ENV_ARGS[*]}" == *SESSION_REGISTRY=1* ]]
+  [[ "${ENV_ARGS[*]}" != *RESUME_GUARD* ]]
+}
+
+@test "build_session_env: --no-session-registry and --ephemeral set neither" {
+  for f in "WITH_SESSION_REGISTRY=0 EPHEMERAL=0" "WITH_SESSION_REGISTRY=1 EPHEMERAL=1"; do
+    ENV_ARGS=() CLAUDE_FLAGS=(--continue)
+    eval "$f"
+    build_session_env
+    [ "${#ENV_ARGS[@]}" -eq 0 ]
+  done
+}
+
+@test "parse_args: --no-session-registry turns the registry off" {
+  parse_args --no-session-registry
+  [ "$WITH_SESSION_REGISTRY" = "0" ]
 }
 
 @test "build_volume_mounts: masks every credential dir with no opt-ins" {

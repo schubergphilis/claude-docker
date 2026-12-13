@@ -58,6 +58,13 @@ Wrapper flags:
   --ephemeral         Skip the claude-code-root/claude-code-home named
                       volumes. No OAuth token, gh login, shell history, or
                       session history persists across runs.
+  --no-session-registry
+                      Don't publish this session in the shared session
+                      registry (~/.claude/sessions.d/<container-id>/ in the
+                      claude-code-home volume), which lists the sessions of
+                      every running container. Also turns off the check that
+                      refuses -- --continue / -- --resume <id> when that
+                      conversation is live in another container.
   --ro                Mount every workspace read-only (review / audit mode).
   --ro=PATH           Add PATH as a workspace mounted read-only; the others
                       keep their mode. Repeatable; counts as a workspace, so
@@ -170,6 +177,10 @@ Separator:
                       to `claude`, e.g. `claude-docker ~/repo -- --resume`.
                       Resume a past session with `-- --resume` (picker),
                       `-- --resume <session-id>` or `-- --continue` (latest).
+                      Both refuse to start when that conversation is live in
+                      another container (--continue: a live session in the
+                      same working directory); add --fork-session, or see
+                      CLAUDE_DOCKER_ALLOW_SHARED_SESSION.
 
 Environment:
   CLAUDE_DOCKER_TMUX       1  → plain tmux wrapper (same as --tmux).
@@ -181,6 +192,10 @@ Environment:
   CLAUDE_DOCKER_CONFIG_DIR Override the host Claude config dir (same as
                            --claude-dir=PATH).
   CLAUDE_DOCKER_HOST_PATHS 1 → same as --host-paths.
+  CLAUDE_DOCKER_ALLOW_SHARED_SESSION
+                           1 → start -- --continue / -- --resume <id> even
+                           when that conversation is live in another
+                           container. Two sessions then write one transcript.
   CLAUDE_DOCKER_RUNTIME    Container engine to invoke: docker or podman. Unset
                            (default) auto-detects, preferring docker then
                            podman. This is the canonical way to force an engine
@@ -239,6 +254,7 @@ WORKSPACES=()
 WORKSPACES_RO=()
 CLAUDE_FLAGS=()
 EPHEMERAL=0
+WITH_SESSION_REGISTRY=1
 RO_WORKSPACES=0
 WITH_HOST_PATHS=0
 WITH_AWS=0
@@ -340,7 +356,8 @@ parse_args() {
       -h|--help)      print_help; exit 0 ;;
       --yolo)         CLAUDE_FLAGS+=("--dangerously-skip-permissions") ;;
       --ephemeral)    EPHEMERAL=1 ;;
-      --ro)           RO_WORKSPACES=1 ;;
+      --no-session-registry) WITH_SESSION_REGISTRY=0 ;;
+      --ro)         RO_WORKSPACES=1 ;;
       --ro=*)
         path="${arg#--ro=}"
         if [ -z "$path" ]; then
@@ -3208,6 +3225,48 @@ build_volume_mounts() {
     fi
     MOUNT_ARGS=(-v claude-code-root:/root -v claude-code-home:/root/.claude "${MOUNT_ARGS[@]}")
   fi
+  # Claude Code's per-session records, <pid>.json and the .key peer-messaging
+  # tokens beside them, stay in the container (#306). PIDs come from each
+  # container's own PID namespace, so in the shared volume two live sessions
+  # would share a file and one's exit would delete the other's record. The
+  # entrypoint's session-registry.sh publishes copies of the records to the
+  # volume instead (build_session_env). Under --ephemeral too: it costs
+  # nothing, and keeps the layout the same.
+  MOUNT_ARGS+=("--tmpfs" "/root/.claude/sessions:mode=0700")
+}
+
+# The session registry and the resume guard (entrypoint.sh resume_guard,
+# session-registry.sh). Off under --ephemeral: there is no volume to share.
+# The guard checks what the claude flags resume: --continue (a live session in
+# the same working directory) or --resume <session-id>. --resume without an ID,
+# or with a search term, opens the picker, which can't be checked here.
+# --fork-session starts a new conversation, so it needs no check. Flags are
+# scanned left to right; the last resume flag wins, as a single value would.
+build_session_env() {
+  local n i a mode="" fork=0 uuid='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  [ "$EPHEMERAL" = "0" ] && [ "$WITH_SESSION_REGISTRY" = "1" ] || return 0
+  ENV_ARGS+=("-e" "CLAUDE_DOCKER_SESSION_REGISTRY=1")
+  [ "${CLAUDE_DOCKER_ALLOW_SHARED_SESSION:-}" = "1" ] && return 0
+  n=${#CLAUDE_FLAGS[@]}
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    a=${CLAUDE_FLAGS[$i]}
+    case "$a" in
+      --continue|-c) mode="continue" ;;
+      --resume|-r)
+        mode=""
+        if [ $((i + 1)) -lt "$n" ] && [[ ${CLAUDE_FLAGS[$((i + 1))]} =~ $uuid ]]; then
+          mode="resume:${CLAUDE_FLAGS[$((i + 1))]}"; i=$((i + 1))
+        fi ;;
+      --resume=*)
+        mode=""
+        [[ ${a#--resume=} =~ $uuid ]] && mode="resume:${a#--resume=}" ;;
+      --fork-session) fork=1 ;;
+    esac
+    i=$((i + 1))
+  done
+  [ -n "$mode" ] && [ "$fork" = "0" ] || return 0
+  ENV_ARGS+=("-e" "CLAUDE_DOCKER_RESUME_GUARD=$mode")
 }
 
 run_container() {
@@ -3268,6 +3327,7 @@ main() {
   stage_glab_config
   build_cmd
   build_volume_mounts
+  build_session_env
   run_container
 }
 

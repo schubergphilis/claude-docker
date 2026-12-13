@@ -1,0 +1,68 @@
+#!/usr/bin/env bats
+# Unit tests for session-registry.sh (#306): the copy pass, dead-PID skipping,
+# the heartbeat and pruning. No container needed.
+
+setup() {
+  # shellcheck source=../../session-registry.sh
+  source "${BATS_TEST_DIRNAME}/../../session-registry.sh"
+  SESSIONS_DIR="$BATS_TEST_TMPDIR/sessions"
+  REGISTRY_DIR="$BATS_TEST_TMPDIR/sessions.d"
+  DST="$REGISTRY_DIR/self"
+  mkdir -p "$SESSIONS_DIR" "$DST"
+}
+
+@test "registry_sync: copies live records only, never the .key files" {
+  printf '{"pid":%s}\n' "$$" >"$SESSIONS_DIR/$$.json"
+  printf 'token\n' >"$SESSIONS_DIR/$$.abc.key"
+  # Above the kernel's pid_max ceiling (2^22), so never alive.
+  printf '{"pid":4194305}\n' >"$SESSIONS_DIR/4194305.json"
+  printf '{}\n' >"$SESSIONS_DIR/notapid.json"
+  registry_sync "$DST" self
+  cmp "$SESSIONS_DIR/$$.json" "$DST/$$.json"
+  [ ! -e "$DST/4194305.json" ]
+  [ ! -e "$DST/notapid.json" ]
+  [ -z "$(find "$DST" -name '*.key')" ]
+}
+
+@test "registry_sync: drops copies whose record is gone" {
+  printf '{}\n' >"$DST/$$.json"
+  registry_sync "$DST" self
+  [ ! -e "$DST/$$.json" ]
+}
+
+@test "registry_sync: writes a versioned heartbeat and leaves no temp files" {
+  registry_sync "$DST" self
+  [ "$(jq -r '.v, .container' "$DST/.heartbeat.json" | tr '\n' ' ')" = "1 self " ]
+  [ $(( $(date +%s) - $(jq .ts "$DST/.heartbeat.json") )) -le 2 ]
+  [ -z "$(find "$DST" -name '.tmp.*')" ]
+}
+
+@test "registry_prune: removes stale directories, keeps fresh ones and its own" {
+  local now
+  now=$(date +%s)
+  mkdir -p "$REGISTRY_DIR/stale" "$REGISTRY_DIR/fresh" "$REGISTRY_DIR/nobeat"
+  printf '{"v":1,"ts":%s}\n' $((now - 300)) >"$REGISTRY_DIR/stale/.heartbeat.json"
+  printf '{"v":1,"ts":%s}\n' $((now - 3)) >"$REGISTRY_DIR/fresh/.heartbeat.json"
+  printf '{"v":1,"ts":%s}\n' $((now - 300)) >"$DST/.heartbeat.json"
+  touch -d "@$((now - 300))" "$REGISTRY_DIR/nobeat"
+  registry_prune self
+  [ ! -e "$REGISTRY_DIR/stale" ]
+  [ ! -e "$REGISTRY_DIR/nobeat" ]
+  [ -d "$REGISTRY_DIR/fresh" ]
+  [ -d "$DST" ]
+}
+
+@test "registry_prune: a symlinked directory is not followed" {
+  mkdir -p "$BATS_TEST_TMPDIR/target"
+  touch "$BATS_TEST_TMPDIR/target/keep"
+  ln -s "$BATS_TEST_TMPDIR/target" "$REGISTRY_DIR/link"
+  registry_prune self
+  [ -e "$BATS_TEST_TMPDIR/target/keep" ]
+}
+
+@test "registry_id: refuses a hostname that isn't a plain name" {
+  HOSTNAME=abc123 run registry_id
+  [ "$output" = abc123 ]
+  HOSTNAME=../x run registry_id
+  [ "$status" -ne 0 ]
+}
