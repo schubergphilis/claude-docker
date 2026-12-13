@@ -18,4 +18,5 @@
 
 - [x] 4.1 BATS: run.sh mounts and env per flag; guard refuses/allows; registry copies, skips dead PIDs, prunes stale dirs, writes the heartbeat
 - [x] 4.2 `bats tests/bats`, unittest suite and shellcheck pass locally
-- [ ] 4.3 Image build and smoke cell (`tests/smoke/smoke.sh`), plus two concurrent containers on one volume: not run yet, no container engine in the dev container
+- [x] 4.3 End-to-end smoke `tests/smoke/session-registry.sh` (several containers via the real run.sh: records, registry, guard, opt-outs, pruning), in CI for the host UID and root
+- [ ] 4.4 Image build, smoke cells and the registry smoke pass on a real engine: not run yet, no container engine in the dev container
