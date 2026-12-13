@@ -458,6 +458,16 @@ guard_setup() {
   [ "$status" -eq 0 ]
 }
 
+@test "resume_guard: a record named by session ID is checked too" {
+  guard_setup
+  mkdir -p "$REGISTRY_DIR/other"
+  printf '{"v":1,"container":"other","ts":%s}\n' "$(date +%s)" >"$REGISTRY_DIR/other/.heartbeat.json"
+  printf '{"pid":1204,"sessionId":"s1","cwd":"/workspaces/other"}\n' >"$REGISTRY_DIR/other/s1.json"
+  CLAUDE_DOCKER_RESUME_GUARD=resume:s1 run resume_guard
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"session s1 is live in container other"* ]]
+}
+
 @test "resume_guard: nothing is checked with the registry off or no guard set" {
   guard_setup
   registry_entry other 2 "{\"sessionId\":\"s1\",\"cwd\":\"$PWD\"}"

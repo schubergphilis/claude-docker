@@ -229,7 +229,9 @@ resume_guard() {
     [ -f "$d/.heartbeat.json" ] && [ ! -L "$d/.heartbeat.json" ] || continue
     ts=$(timeout 2 jq -r 'select(type == "object") | .ts | numbers | floor' "$d/.heartbeat.json" 2>/dev/null) || continue
     [ -n "$ts" ] && [ $((now - ts)) -le "$REGISTRY_LIVE_AGE" ] || continue
-    for f in "$d"/[0-9]*.json; do
+    # Any record name, not just <pid>.json (see record_pid in
+    # session-registry.sh); the glob skips .heartbeat.json.
+    for f in "$d"/*.json; do
       [ -f "$f" ] && [ ! -L "$f" ] || continue
       if [ "$mode" = continue ]; then
         hit=$(timeout 2 jq -r --arg v "$PWD" 'select(type == "object" and .cwd == $v) | .sessionId // "?"' "$f" 2>/dev/null) || hit=""

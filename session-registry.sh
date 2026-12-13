@@ -10,7 +10,8 @@
 # container, so tools outside the container (and the entrypoint's resume
 # guard) can still see every session:
 #
-#   ~/.claude/sessions.d/<container-id>/<pid>.json    copy of a live record
+#   ~/.claude/sessions.d/<container-id>/<name>.json   copy of a live record,
+#       under Claude Code's own filename (<pid>.json today)
 #   ~/.claude/sessions.d/<container-id>/.heartbeat.json
 #       {"v":1,"container":"<container-id>","ts":<unix seconds>}
 #
@@ -73,6 +74,17 @@ registry_write() {
   return 1
 }
 
+# The PID a record belongs to: its "pid" field, else a numeric filename.
+# Not the filename alone: upstream may name records by session ID instead
+# (anthropics/claude-code#108495), and the registry would then publish nothing.
+record_pid() {
+  local pid name=${1##*/}
+  pid=$(jq -r 'select(type == "object") | .pid | tostring' "$1" 2>/dev/null) || pid=""
+  case "$pid" in '' | *[!0-9]*) pid=${name%.json} ;; esac
+  case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+  printf '%s' "$pid"
+}
+
 # One pass: copy live records that changed, drop copies whose record is gone
 # or whose process died, rewrite the heartbeat. Recreates the directory first:
 # a container paused past REGISTRY_PRUNE_AGE has it pruned by the next start,
@@ -84,8 +96,7 @@ registry_sync() {
   for f in "$SESSIONS_DIR"/*.json; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     name=${f##*/}
-    pid=${name%.json}
-    case "$pid" in '' | *[!0-9]*) continue ;; esac
+    pid=$(record_pid "$f") || continue
     kill -0 "$pid" 2>/dev/null || continue
     keep[$name]=1
     cmp -s "$f" "$dst/$name" && continue

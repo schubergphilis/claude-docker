@@ -93,7 +93,7 @@ Conversation history persists in the shared `claude-code-home` volume. Under `--
 
 Each container gets its own `~/.claude/sessions`, the directory where Claude Code keeps a record for each running session. PIDs come from each container's own PID namespace, so in a shared directory two sessions would overwrite each other's record (#306). As a result, Claude Code in one container can't see the sessions running in others: it doesn't warn about a conversation that is live elsewhere, and session names can repeat across containers.
 
-`claude-docker` makes up for that with its own session registry in the `claude-code-home` volume. While a session runs, its container copies the record to `~/.claude/sessions.d/<container-id>/<pid>.json` every 2 seconds:
+`claude-docker` makes up for that with its own session registry in the `claude-code-home` volume. While a session runs, its container copies the record to `~/.claude/sessions.d/<container-id>/`, under Claude Code's own filename (`<pid>.json` today), every 2 seconds:
 
 - `.heartbeat.json` next to the records holds `{"v":1,"container":"<container-id>","ts":<unix seconds>}`. Treat a directory whose `ts` is more than 10 seconds old as gone. The next container to start deletes directories over a minute old.
 - Only records whose process is alive are copied. The `.key` files beside them, which hold peer-messaging tokens, stay in the container.

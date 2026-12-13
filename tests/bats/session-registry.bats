@@ -24,6 +24,19 @@ setup() {
   [ -z "$(find "$DST" -name '*.key')" ]
 }
 
+@test "registry_sync: takes the PID from the record, whatever the filename" {
+  # Named by session ID (as upstream may do): copied while its pid lives.
+  printf '{"pid":%s,"sessionId":"s1"}\n' "$$" >"$SESSIONS_DIR/s1.json"
+  # A live-looking filename whose pid field is dead: the field wins.
+  printf '{"pid":4194305}\n' >"$SESSIONS_DIR/$$.json"
+  # A string pid, as the format is undocumented.
+  printf '{"pid":"%s"}\n' "$$" >"$SESSIONS_DIR/s2.json"
+  registry_sync "$DST" self
+  cmp "$SESSIONS_DIR/s1.json" "$DST/s1.json"
+  cmp "$SESSIONS_DIR/s2.json" "$DST/s2.json"
+  [ ! -e "$DST/$$.json" ]
+}
+
 @test "registry_sync: drops copies whose record is gone" {
   printf '{}\n' >"$DST/$$.json"
   registry_sync "$DST" self
