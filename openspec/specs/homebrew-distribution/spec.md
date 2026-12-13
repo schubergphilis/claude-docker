@@ -9,8 +9,10 @@ Install the `claude-docker` wrapper with Homebrew, without cloning the repositor
 
 This repository SHALL be a Homebrew tap with a formula named `claude-docker`, so that
 `brew tap schubergphilis/claude-docker https://github.com/schubergphilis/claude-docker`
-followed by `brew install claude-docker` installs a `claude-docker` command without building
-the image or keeping a working copy of the repository.
+followed by `brew install schubergphilis/claude-docker/claude-docker` installs a `claude-docker`
+command without building the image or keeping a working copy of the repository. The fully
+qualified name is required because Homebrew 6 and later refuse to load formulae from an
+untrusted tap, and installing by that name trusts only this formula.
 
 The formula SHALL install from the source archive of a stable release tag, verified by its
 checksum, and SHALL install the wrapper script from that archive unchanged.
@@ -18,7 +20,7 @@ checksum, and SHALL install the wrapper script from that archive unchanged.
 #### Scenario: installing without a checkout
 
 - **GIVEN** a machine with Homebrew and no checkout of this repository
-- **WHEN** the user taps this repository and runs `brew install claude-docker`
+- **WHEN** the user taps this repository and runs `brew install schubergphilis/claude-docker/claude-docker`
 - **THEN** `claude-docker` is on the `PATH`
 - **AND** no image build took place
 

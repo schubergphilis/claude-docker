@@ -8,8 +8,10 @@ The [Quickstart](../README.md#quickstart) installs with Homebrew or builds the i
 
 ```bash
 brew tap schubergphilis/claude-docker https://github.com/schubergphilis/claude-docker
-brew install claude-docker
+brew install schubergphilis/claude-docker/claude-docker
 ```
+
+**Install by the full name.** Since [Homebrew 6](https://docs.brew.sh/Tap-Trust), formulae from third-party taps load only once you trust them. A short `brew install claude-docker` then fails with `Refusing to load formula schubergphilis/claude-docker/claude-docker from untrusted tap`. Installing by the full name trusts this one formula and nothing else in the tap. If you already tapped and hit that error, either rerun with the full name or run `brew trust --formula schubergphilis/claude-docker/claude-docker` once. After that, `brew upgrade` works as usual.
 
 This repository is its own tap: the formula is [`Formula/claude-docker.rb`](../Formula/claude-docker.rb). `brew tap` keeps a copy of the repository inside Homebrew to read the formula from; you don't work in it. The formula installs `run.sh` from the latest stable release's source archive, checked against its sha256, behind a `claude-docker` launcher on your `PATH`. There is no build. You still need a container runtime: Docker Desktop, Colima or Podman (see [Container runtime](usage.md#container-runtime)). The formula installs none, since any of them works.
 
