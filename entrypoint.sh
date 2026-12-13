@@ -214,7 +214,9 @@ set_git_identity() {
 # Records come from session-registry.sh in the other containers; a directory
 # whose heartbeat is older than REGISTRY_LIVE_AGE counts as gone. Symlinks are
 # skipped: another session can write this directory, and this runs as root.
-# Two containers starting at the same moment can both pass; that's accepted.
+# Each read is under a timeout: a file swapped for a FIFO after the -f check
+# would otherwise block the start for good. Two containers starting at the
+# same moment can both pass; that's accepted.
 resume_guard() {
   local mode="${CLAUDE_DOCKER_RESUME_GUARD:-}" own="${HOSTNAME:-}" now d ts f hit
   unset CLAUDE_DOCKER_RESUME_GUARD
@@ -225,14 +227,14 @@ resume_guard() {
     d=${d%/}
     [ -d "$d" ] && [ ! -L "$d" ] && [ "${d##*/}" != "$own" ] || continue
     [ -f "$d/.heartbeat.json" ] && [ ! -L "$d/.heartbeat.json" ] || continue
-    ts=$(jq -r 'select(type == "object") | .ts | numbers | floor' "$d/.heartbeat.json" 2>/dev/null) || continue
+    ts=$(timeout 2 jq -r 'select(type == "object") | .ts | numbers | floor' "$d/.heartbeat.json" 2>/dev/null) || continue
     [ -n "$ts" ] && [ $((now - ts)) -le "$REGISTRY_LIVE_AGE" ] || continue
     for f in "$d"/[0-9]*.json; do
       [ -f "$f" ] && [ ! -L "$f" ] || continue
       if [ "$mode" = continue ]; then
-        hit=$(jq -r --arg v "$PWD" 'select(type == "object" and .cwd == $v) | .sessionId // "?"' "$f" 2>/dev/null) || hit=""
+        hit=$(timeout 2 jq -r --arg v "$PWD" 'select(type == "object" and .cwd == $v) | .sessionId // "?"' "$f" 2>/dev/null) || hit=""
       else
-        hit=$(jq -r --arg v "${mode#resume:}" 'select(type == "object" and .sessionId == $v) | .sessionId' "$f" 2>/dev/null) || hit=""
+        hit=$(timeout 2 jq -r --arg v "${mode#resume:}" 'select(type == "object" and .sessionId == $v) | .sessionId' "$f" 2>/dev/null) || hit=""
       fi
       [ -n "$hit" ] || continue
       printf 'claude-docker: session %q is live in container %q; resuming it here would give its transcript two writers.\n' \

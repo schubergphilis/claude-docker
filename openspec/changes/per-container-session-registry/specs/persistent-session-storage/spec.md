@@ -66,3 +66,9 @@ The resume guard SHALL be skipped when the claude flags include `--fork-session`
 - **GIVEN** the same live session
 - **WHEN** the user runs `claude-docker ~/repo -- --continue --fork-session`
 - **THEN** claude starts
+
+#### Scenario: Another host user's session is not seen
+
+- **GIVEN** a live session in a container run by a different host user on the same volume, whose registry directory this container can't read
+- **WHEN** the user runs `claude-docker ~/repo -- --continue`
+- **THEN** claude starts: the guard assumes one host user per volume
