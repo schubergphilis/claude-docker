@@ -357,7 +357,7 @@ parse_args() {
       --yolo)         CLAUDE_FLAGS+=("--dangerously-skip-permissions") ;;
       --ephemeral)    EPHEMERAL=1 ;;
       --no-session-registry) WITH_SESSION_REGISTRY=0 ;;
-      --ro)         RO_WORKSPACES=1 ;;
+      --ro)           RO_WORKSPACES=1 ;;
       --ro=*)
         path="${arg#--ro=}"
         if [ -z "$path" ]; then

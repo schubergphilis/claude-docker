@@ -37,6 +37,15 @@ setup() {
   [ -z "$(find "$DST" -name '.tmp.*')" ]
 }
 
+@test "registry_sync: recreates its directory after a prune removed it" {
+  printf '{"pid":%s}\n' "$$" >"$SESSIONS_DIR/$$.json"
+  registry_sync "$DST" self
+  rm -r "$DST"
+  registry_sync "$DST" self
+  [ "$(jq -r .container "$DST/.heartbeat.json")" = self ]
+  [ -f "$DST/$$.json" ]
+}
+
 @test "registry_prune: removes stale directories, keeps fresh ones and its own" {
   local now
   now=$(date +%s)

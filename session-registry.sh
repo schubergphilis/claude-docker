@@ -74,10 +74,13 @@ registry_write() {
 }
 
 # One pass: copy live records that changed, drop copies whose record is gone
-# or whose process died, rewrite the heartbeat.
+# or whose process died, rewrite the heartbeat. Recreates the directory first:
+# a container paused past REGISTRY_PRUNE_AGE has it pruned by the next start,
+# and would otherwise stay out of the registry until it exits.
 registry_sync() {
   local dst=$1 id=$2 f name pid
   local -A keep=()
+  [ -d "$dst" ] || mkdir -m 0700 "$dst" || return
   for f in "$SESSIONS_DIR"/*.json; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     name=${f##*/}
