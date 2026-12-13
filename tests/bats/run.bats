@@ -2144,7 +2144,7 @@ claude-docker: repo hooks (.git/hooks) are read-only in the container; install o
   SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
   run --separate-stderr stage_git_overlays
   [ "$status" -eq 0 ]
-  [ "$stderr" = "claude-docker: no read-only .git/hooks for $WS: it is a symlink, or changed while being read; hooks there stay writable in the container" ]
+  [ "$stderr" = "claude-docker: no read-only .git/hooks for $WS: could not copy it; hooks there stay writable in the container" ]
   stage_git_overlays 2>/dev/null
   [ "$GIT_HOOKS_RO" = 0 ]
   [ ! -e "$stage/git-hooks-repo" ]
@@ -2160,6 +2160,115 @@ claude-docker: repo hooks (.git/hooks) are read-only in the container; install o
   stage_git_overlays 2>/dev/null
   [ "$GIT_HOOKS_RO" = 1 ]
   [ ! -e "$stage/git-hooks-repo/post-checkout" ] && [ ! -L "$stage/git-hooks-repo/post-checkout" ]
+}
+
+@test "git hooks: a relative link into the workspace is kept as a link, never read" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks/pre-commit.d" "$WS/scripts"
+  printf '#!/bin/sh\nexit 0\n' >"$WS/scripts/pre-commit"
+  ln -s ../../scripts/pre-commit "$WS/.git/hooks/pre-commit"
+  ln -s ../../../scripts/pre-commit "$WS/.git/hooks/pre-commit.d/lint"
+  ln -s ../shared-hook "$WS/.git/hooks/post-merge"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [[ "$stderr" != *"skipping"* ]]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit")" = ../../scripts/pre-commit ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit.d/lint")" = ../../../scripts/pre-commit ]
+  [ "$(readlink "$stage/git-hooks-repo/post-merge")" = ../shared-hook ]
+}
+
+@test "git hooks: a relative link out of the workspace is skipped with a warning" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks/pre-commit.d"
+  echo secret >"$BATS_TEST_TMPDIR/secret"
+  ln -s ../../../secret "$WS/.git/hooks/pre-commit"
+  ln -s ../../../../secret "$WS/.git/hooks/pre-commit.d/lint"
+  ln -s ../../scripts/../../secret "$WS/.git/hooks/post-merge"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"skipping $WS/.git/hooks/pre-commit: a symlink to ../../../secret, outside the copied directory"* ]]
+  [[ "$stderr" == *"skipping $WS/.git/hooks/pre-commit.d/lint: a symlink"* ]]
+  [[ "$stderr" == *"skipping $WS/.git/hooks/post-merge: a symlink"* ]]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ ! -L "$stage/git-hooks-repo/pre-commit" ] && [ ! -e "$stage/git-hooks-repo/pre-commit" ]
+  [ ! -L "$stage/git-hooks-repo/pre-commit.d/lint" ]
+  [ ! -L "$stage/git-hooks-repo/post-merge" ]
+  ! grep -rq secret "$stage/git-hooks-repo"
+}
+
+@test "git hooks: an absolute link into the workspace is rewritten to its mount" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks/pre-commit.d" "$WS/scripts"
+  printf '#!/bin/sh\nexit 0\n' >"$WS/scripts/pre-commit"
+  ln -s "$WS/scripts/pre-commit" "$WS/.git/hooks/pre-commit"
+  ln -s "$WS/scripts/pre-commit" "$WS/.git/hooks/pre-commit.d/lint"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit")" = /workspaces/repo/scripts/pre-commit ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit.d/lint")" = /workspaces/repo/scripts/pre-commit ]
+}
+
+@test "git hooks: an absolute link that only looks like it is in the workspace is skipped" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks" "$WS/scripts"
+  echo secret >"$BATS_TEST_TMPDIR/secret"
+  ln -s "$WS/scripts/../../secret" "$WS/.git/hooks/pre-commit"
+  ln -s "$WS/./scripts/x" "$WS/.git/hooks/post-merge"
+  ln -s "$WS-other/scripts/x" "$WS/.git/hooks/post-checkout"
+  ln -s "$WS" "$WS/.git/hooks/pre-push"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ -z "$(ls -A "$stage/git-hooks-repo")" ]
+}
+
+@test "copy_git_hooks: a stage write error returns 2, without the read warning" {
+  [ "$(id -u)" != 0 ] || skip "root can write a read-only directory"
+  mkdir -p "$WS/.git/hooks" "$BATS_TEST_TMPDIR/copy"
+  echo hook >"$WS/.git/hooks/pre-commit"
+  chmod 500 "$BATS_TEST_TMPDIR/copy"
+  run --separate-stderr copy_git_hooks "$WS" "$BATS_TEST_TMPDIR/copy" /workspaces/repo
+  chmod 700 "$BATS_TEST_TMPDIR/copy" 2>/dev/null || true
+  [ "$status" -eq 2 ]
+  [[ "$stderr" != *"changed while being read"* ]]
+}
+
+@test "git hooks: a stage write error in the copy stops the launch, without the warning" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  copy_git_hooks() { return 2; }
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 1 ]
+  [[ "$stderr" != *"no read-only .git/hooks"* ]]
+}
+
+@test "git hooks: a refused copy warns and mounts nothing" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  copy_git_hooks() { return 1; }
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 0 ]
+  [ "$stderr" = "claude-docker: no read-only .git/hooks for $WS: could not copy it; hooks there stay writable in the container" ]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 0 ]
+  [ ! -e "$stage/git-hooks-repo" ]
+}
+
+@test "copy_tree_nofollow: a stage write error returns 2 through nested directories" {
+  [ "$(id -u)" != 0 ] || skip "root can write a read-only directory"
+  mkdir -p "$BATS_TEST_TMPDIR/src/a/b" "$BATS_TEST_TMPDIR/dst/a/b"
+  echo x >"$BATS_TEST_TMPDIR/src/a/b/f"
+  chmod 500 "$BATS_TEST_TMPDIR/dst/a/b"
+  run copy_tree_nofollow "$BATS_TEST_TMPDIR/src" "$BATS_TEST_TMPDIR/dst" 0 0
+  chmod 700 "$BATS_TEST_TMPDIR/dst/a/b" 2>/dev/null || true
+  [ "$status" -eq 2 ]
 }
 
 @test "git hooks: a .git link, a .git pointer file and a read-only workspace get none" {

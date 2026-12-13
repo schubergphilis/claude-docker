@@ -4,11 +4,13 @@
 - [x] 1.2 ADDED `multi-workspace-mounts` *The session is told that repo hooks are read-only*
 - [x] 1.3 MODIFIED `multi-workspace-mounts` *Host path map keeps the user's append*: the hooks note shares the flag, after the config note
 - [x] 1.4 `openspec validate readonly-git-hooks --strict` passes
+- [x] 1.5 ADDED *Hook links resolve in the container*, *A stage write error stops the hooks copy*, *Hooks reached through another workspace stay writable* (review of #310)
 
 ## 2. Wrapper
 
 - [x] 2.1 `run.sh` `stage_git_overlays`: stage `.git/hooks` without following links, create a missing one, mount `:ro`, skip read-only workspaces, warn on a link, set `GIT_HOOKS_RO`, one stderr line
 - [x] 2.2 `run.sh` `add_claude_flags`: the hooks line in the repository note
+- [x] 2.3 `run.sh` `copy_git_hooks`/`copy_tree_nofollow`: keep links that stay in the workspace (relative as is, absolute rewritten to the mount); return 2 on a stage write error and stop the launch; a generic warning when the copy fails
 
 ## 3. Docs
 

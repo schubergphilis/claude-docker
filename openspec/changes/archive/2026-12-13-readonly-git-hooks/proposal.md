@@ -22,6 +22,17 @@ half left open (#308).
   the mount point itself, owned by root on a Linux host.
 - A `.git/hooks` that is a symlink gets no mount and a warning: a mount at a
   link lands on its target, and the link itself stays replaceable.
+- A link inside `.git/hooks` is copied as a link and never read through, since
+  a session may have planted it to pull a host file into the container. A
+  relative link that stays inside the workspace is kept as is and resolves
+  through the workspace mount; an absolute one into the workspace is
+  rewritten to `/workspaces/<name>/...`; any other link is left out with a
+  warning.
+- A write error in the stage directory during the copy stops the launch, as
+  for the `.git/config` overlay, instead of mounting a copy missing hooks.
+- A repo also reachable through another read-write workspace (a parent passed
+  too) keeps writable hooks under that path. This is accepted: the mount is a
+  guardrail, and making whole workspaces read-only costs too much usability.
 - A read-only workspace (`--ro`, `--ro=PATH`) gets no hooks mount; it is
   read-only already.
 - When any hooks mount is made, `run.sh` prints one line at start, and the
@@ -29,14 +40,16 @@ half left open (#308).
   such as `pre-commit install` fail.
 - Docs: `docs/usage.md` and `docs/security.md` (`.git/hooks/` is no longer an
   open route; `core.hooksPath` into the workspace, submodule hooks under
-  `.git/modules/` and nested repositories still are).
+  `.git/modules/`, nested repositories and a repo reached through a parent
+  workspace still are).
 
 ## Capabilities
 
 ### Modified Capabilities
 
 - `multi-workspace-mounts`: new requirements for the read-only hooks mount,
-  its no-follow copy, a missing hooks directory, and the session notice;
+  its no-follow copy, links in hooks, stage write errors, hooks reached
+  through another workspace, a missing hooks directory, and the session notice;
   the appended-text requirement lists the hooks note after the config note.
 
 ## Impact
