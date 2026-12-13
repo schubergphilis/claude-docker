@@ -261,6 +261,8 @@ MOUNT_ARGS=()
 # 1 once stage_git_overlays mounts a read-only .git/config; add_claude_flags
 # then tells the agent.
 GIT_CONFIG_RO=0
+# 1 once stage_git_overlays mounts a read-only .git/hooks copy (#308).
+GIT_HOOKS_RO=0
 # COLORTERM next to TERM: without it Claude Code falls back to 256 colours in
 # the container and custom theme colours render rounded (host-config-parity).
 ENV_ARGS=(-e TERM -e COLORTERM)
@@ -2918,11 +2920,47 @@ EOF
         echo "claude-docker: no .git/config overlay for $ws_abs: it is a symlink, or changed while being read; git in the container uses the host file" >&2
       fi
     fi
+    # Read-only .git/hooks (#308): a hook a session plants there runs on the
+    # host the next time the owner runs git, with the owner's keys and agent.
+    # A read-only workspace is protected already. The stage dir is created
+    # first, so a write error there stops the launch, as above.
+    if [ -d "$ws_abs/.git" ] && [ ! -L "$ws_abs/.git" ] && [ "${SEEN_RO[$i]:-}" != "1" ]; then
+      if [ ! -L "$ws_abs/.git/hooks" ] \
+         && { { rm -rf "$stage/git-hooks-$ws_name" && mkdir "$stage/git-hooks-$ws_name"; } || exit 1; } \
+         && copy_git_hooks "$ws_abs" "$stage/git-hooks-$ws_name"; then
+        MOUNT_ARGS+=("-v" "$(hostpath "$stage/git-hooks-$ws_name"):/workspaces/$ws_name/.git/hooks:ro")
+        GIT_HOOKS_RO=1
+      else
+        rm -rf "$stage/git-hooks-$ws_name"
+        echo "claude-docker: no read-only .git/hooks for $ws_abs: it is a symlink, or changed while being read; hooks there stay writable in the container" >&2
+      fi
+    fi
     i=$((i + 1))
   done
   if [ "$GIT_CONFIG_RO" = "1" ]; then
     echo "claude-docker: repo config (.git/config) is read-only in the container; push with 'git push origin HEAD' (-u can't save tracking) and change repo config on the host" >&2
   fi
+  if [ "$GIT_HOOKS_RO" = "1" ]; then
+    echo "claude-docker: repo hooks (.git/hooks) are read-only in the container; install or change hooks on the host" >&2
+  fi
+}
+
+# Copy workspace $1's .git/hooks to $2 (absolute) without following a link:
+# enter .git and check it is the directory lstat named, as cat_nofollow does,
+# then copy hooks from there with copy_tree_nofollow, which checks hooks the
+# same way and keeps only links that stay inside it. A missing hooks dir is
+# created first, as the user: the engine would otherwise create the mount
+# point itself, owned by root on a Linux host.
+copy_git_hooks() {
+  (
+    cd -- "$1" 2>/dev/null || exit 1
+    id=$(link_id ./.git) && cd ./.git && [ "$(file_id .)" = "$id" ] || exit 1
+    if [ ! -e ./hooks ] && [ ! -L ./hooks ]; then
+      mkdir ./hooks || exit 1
+    fi
+    [ -d ./hooks ] && [ ! -L ./hooks ] || exit 1
+    copy_tree_nofollow ./hooks "$2" 0 0
+  )
 }
 
 # The in-container glab reads job_token through the OS keyring whenever the
@@ -2980,7 +3018,8 @@ stage_glab_config() {
 # A read-only .git/config overlay (GIT_CONFIG_RO, #1): tell claude, so it
 # doesn't spend turns on the failed config writes. The text quotes git's
 # message (tests/smoke/assert-in-container.sh checks git still prints it).
-# Both notes, when present, share the one flag in the same way.
+# Read-only .git/hooks (GIT_HOOKS_RO, #308): likewise, so a failed hook
+# install isn't debugged. All notes, when present, share the one flag.
 add_claude_flags() {
   local n i a map="" notes="" user_text="" have_user=0 flags=()
   if [ "$WITH_HOST_PATHS" = "1" ] || [ "${CLAUDE_DOCKER_HOST_PATHS:-0}" = "1" ]; then
@@ -3000,6 +3039,11 @@ Each repository's .git/config under /workspaces is read-only in this session, so
 - Push with \`git push origin HEAD\`, not \`git push -u\`: -u pushes but can't record the upstream branch, and git's advice to run \`git branch --set-upstream-to\` fails the same way.
 - New branches don't track a remote branch; name the remote and branch when you push or pull.
 - Leave changes to remotes and other repository settings to the user, on the host."
+  fi
+  if [ "$GIT_HOOKS_RO" = "1" ]; then
+    [ -z "$notes" ] || notes+=$'\n\n'
+    notes+="# Repository hooks (claude-docker)
+Each repository's .git/hooks under /workspaces is read-only in this session, so nothing can add or change a git hook there. Hook installers such as \`pre-commit install\` fail; that is expected and needs no fixing. Existing hooks still run. Leave installing hooks to the user, on the host."
   fi
   if [ -z "$notes" ]; then
     [ "${#CLAUDE_FLAGS[@]}" -eq 0 ] || CMD+=("${CLAUDE_FLAGS[@]}")

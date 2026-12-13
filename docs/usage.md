@@ -172,7 +172,17 @@ To convert pre-existing absolute-path worktrees, ask Claude to run `git worktree
 
 `claude-docker` prints a line about this at start, and tells Claude the same, so it doesn't try to fix the errors.
 
-This keeps your repo config as you left it. It is not a security boundary: the rest of `.git` stays writable, and hooks or a nested repository's config can still run code on the host. See [Threat model](security.md#threat-model).
+**Repo hooks are read-only in a session.** A hook written to `.git/hooks` would run on your host the next time you run git there, with your SSH agent and signing keys. So for each read-write workspace whose `.git` is a directory, `claude-docker` copies `.git/hooks` at start and mounts the copy read-only over it. Existing hooks still run in the container; nothing there can add, change or remove one. In practice:
+
+- Hook installers fail in a session: `pre-commit install`, or a `prepare` script that writes `.git/hooks`. Install hooks on the host; the next session copies them. (Husky v9 sets `core.hooksPath` instead, which the read-only repo config already refuses.)
+- A hook you add on the host during a session shows up in the next one.
+- A repo with no `.git/hooks` gets an empty one, created on the host as you, so the container engine doesn't create it owned by root.
+- A `.git/hooks` that is a symlink is not followed: that workspace gets no read-only hooks, and `claude-docker` warns at start.
+- A read-only workspace (`--ro`, `--ro=PATH`) is left alone, since it is read-only already.
+
+`claude-docker` prints a line about this at start, and tells Claude the same.
+
+This keeps your repo config and hooks as you left them. It is not a security boundary: the rest of `.git` stays writable, and a submodule's hooks or config, or a nested repository, can still run code on the host. See [Threat model](security.md#threat-model).
 
 **Fallback — `git worktree repair` (no flag):** ask Claude to run it, or type `! git worktree repair`.
 

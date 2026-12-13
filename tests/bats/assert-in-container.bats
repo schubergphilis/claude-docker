@@ -514,6 +514,46 @@ git_config_ro_stubs() {
   [[ "$output" == *"PASS: git-config-ro: git config --local refused (error: could not lock config file"* ]]
 }
 
+# --- check_git_hooks_ro --------------------------------------------------------
+
+# A mountinfo line for the hooks copy with MOUNT_OPTS. The hooks dir is mode
+# 0555, so the write fails as a :ro mount would (not as root).
+git_hooks_ro_stubs() {
+  WORKSPACE="$BATS_TEST_TMPDIR/ws"
+  mkdir -p "$WORKSPACE/.git/hooks"
+  chmod 555 "$WORKSPACE/.git/hooks"
+  printf '336 325 0:45 /stage/git-hooks-ws %s %s,nosuid - fakeowner /run rw\n' \
+    "$WORKSPACE/.git/hooks" "${1:-ro}" >"$PROC_MOUNTINFO"
+}
+
+@test "check_git_hooks_ro: a read-only hooks mount that refuses a write passes" {
+  [ "$(id -u)" != 0 ] || skip "root writes a mode-0555 directory"
+  git_hooks_ro_stubs ro
+  run check_git_hooks_ro
+  [[ "$output" == *"PASS: git-hooks-ro: hooks mounted read-only: got 'ro'"* ]]
+  [[ "$output" == *"PASS: git-hooks-ro: writing a hook refused"* ]]
+  [[ "$output" != *FAIL* ]]
+}
+
+@test "check_git_hooks_ro: a writable hooks dir fails, and the planted hook is removed" {
+  git_hooks_ro_stubs rw
+  chmod 755 "$WORKSPACE/.git/hooks"
+  run check_git_hooks_ro
+  [[ "$output" == *"FAIL: git-hooks-ro: hooks mounted read-only: expected 'ro', got 'rw'"* ]]
+  [[ "$output" == *"FAIL: git-hooks-ro: writing a hook succeeded"* ]]
+  [ ! -e "$WORKSPACE/.git/hooks/post-checkout" ]
+}
+
+@test "check_git_hooks_ro: under EXPECT_RO=1 only the write is checked" {
+  [ "$(id -u)" != 0 ] || skip "root writes a mode-0555 directory"
+  git_hooks_ro_stubs ro
+  : >"$PROC_MOUNTINFO"
+  EXPECT_RO=1 run check_git_hooks_ro
+  [[ "$output" == *"PASS: git-hooks-ro: no hooks mount check (EXPECT_RO=1"* ]]
+  [[ "$output" == *"PASS: git-hooks-ro: writing a hook refused"* ]]
+  [[ "$output" != *FAIL* ]]
+}
+
 # --- main --------------------------------------------------------------------
 
 # Stub every check but check_settings with a passing one.
@@ -524,6 +564,7 @@ stub_checks() {
   check_path_order() { pass c4; }
   check_git_trust() { pass c4b; }
   check_git_config_ro() { pass c4c; }
+  check_git_hooks_ro() { pass c4d; }
   check_workspace_write() { pass c5; }
   check_credentials() { pass c6; }
   check_aws_state_masking() { pass c7; }
@@ -536,7 +577,7 @@ stub_checks() {
   check_settings() { fail settings; }
   run main
   [ "$status" -eq 1 ]
-  [[ "$output" == *"Results: 11 passed, 1 failed"* ]]
+  [[ "$output" == *"Results: 12 passed, 1 failed"* ]]
   [[ "$output" == *"RESULT: FAIL" ]]
   [[ "$output" != *"RESULT: PASS"* ]]
 }

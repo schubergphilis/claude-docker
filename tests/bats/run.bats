@@ -2034,7 +2034,8 @@ run_statusline() {
   SEEN_NAMES=(repo lib) SEEN_PATHS=("$WS" "$BATS_TEST_TMPDIR/lib")
   run --separate-stderr stage_git_overlays
   [ "$status" -eq 0 ]
-  [ "$stderr" = "claude-docker: repo config (.git/config) is read-only in the container; push with 'git push origin HEAD' (-u can't save tracking) and change repo config on the host" ]
+  [ "$stderr" = "claude-docker: repo config (.git/config) is read-only in the container; push with 'git push origin HEAD' (-u can't save tracking) and change repo config on the host
+claude-docker: repo hooks (.git/hooks) are read-only in the container; install or change hooks on the host" ]
   stage_git_overlays 2>/dev/null
   [ "$GIT_CONFIG_RO" = 1 ]
   [ "$(grep -c -- '/.git/config:ro$' < <(lines_of "${MOUNT_ARGS[@]}"))" = 2 ]
@@ -2048,6 +2049,7 @@ run_statusline() {
   [ -z "$stderr" ]
   stage_git_overlays
   [ "$GIT_CONFIG_RO" = 0 ]
+  [ "$GIT_HOOKS_RO" = 0 ]
 }
 
 @test "stage_git_overlays: a symlinked .git/config is skipped" {
@@ -2055,9 +2057,9 @@ run_statusline() {
   mkdir -p "$stage" "$WS/.git"
   ln -s /etc/hostname "$WS/.git/config"
   SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
-  stage_git_overlays
+  stage_git_overlays 2>/dev/null
   [ ! -e "$stage/git-config-repo" ]
-  [ "${#MOUNT_ARGS[@]}" -eq 0 ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/.git/config:ro"* ]]
 }
 
 @test "stage_git_overlays: a refused .git/config warns; no repo stays quiet" {
@@ -2067,7 +2069,8 @@ run_statusline() {
   SEEN_NAMES=(repo norepo) SEEN_PATHS=("$WS" "$BATS_TEST_TMPDIR/norepo")
   run --separate-stderr stage_git_overlays
   [ "$status" -eq 0 ]
-  [ "$stderr" = "claude-docker: no .git/config overlay for $WS: it is a symlink, or changed while being read; git in the container uses the host file" ]
+  [[ "$stderr" == "claude-docker: no .git/config overlay for $WS: it is a symlink, or changed while being read; git in the container uses the host file"$'\n'* ]]
+  [[ "$stderr" != *"norepo"* ]]
 }
 
 @test "stage_git_overlays: a stage write error stops the launch, without the symlink warning" {
@@ -2103,6 +2106,124 @@ run_statusline() {
   stage_git_overlays
   ! grep -q autocrlf "$stage/git-config-repo"
   ! grep -q alias "$stage/git-config-repo"
+}
+
+# --- stage_git_overlays: read-only .git/hooks (#308) ---
+
+@test "git hooks: copied and mounted read-only, executable bit kept" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  printf '#!/bin/sh\nexit 0\n' >"$WS/.git/hooks/pre-commit"
+  chmod 755 "$WS/.git/hooks/pre-commit"
+  echo sample >"$WS/.git/hooks/pre-push.sample"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/git-hooks-repo:/workspaces/repo/.git/hooks:ro"* ]]
+  cmp "$WS/.git/hooks/pre-commit" "$stage/git-hooks-repo/pre-commit"
+  [ -x "$stage/git-hooks-repo/pre-commit" ]
+  cmp "$WS/.git/hooks/pre-push.sample" "$stage/git-hooks-repo/pre-push.sample"
+}
+
+@test "git hooks: a missing hooks dir is created empty on the host and mounted" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ -d "$WS/.git/hooks" ] && [ ! -L "$WS/.git/hooks" ] && [ -O "$WS/.git/hooks" ]
+  [ -z "$(ls -A "$WS/.git/hooks")" ]
+  [ -d "$stage/git-hooks-repo" ] && [ -z "$(ls -A "$stage/git-hooks-repo")" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"/workspaces/repo/.git/hooks:ro"* ]]
+}
+
+@test "git hooks: a symlinked hooks dir is refused with a warning, its target not copied" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git" "$BATS_TEST_TMPDIR/elsewhere"
+  echo secret >"$BATS_TEST_TMPDIR/elsewhere/key"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$WS/.git/hooks"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 0 ]
+  [ "$stderr" = "claude-docker: no read-only .git/hooks for $WS: it is a symlink, or changed while being read; hooks there stay writable in the container" ]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 0 ]
+  [ ! -e "$stage/git-hooks-repo" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/.git/hooks"* ]]
+}
+
+@test "git hooks: a link inside hooks that leaves it is not copied" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  echo secret >"$BATS_TEST_TMPDIR/secret"
+  ln -s "$BATS_TEST_TMPDIR/secret" "$WS/.git/hooks/post-checkout"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ ! -e "$stage/git-hooks-repo/post-checkout" ] && [ ! -L "$stage/git-hooks-repo/post-checkout" ]
+}
+
+@test "git hooks: a .git link, a .git pointer file and a read-only workspace get none" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$BATS_TEST_TMPDIR/elsewhere/hooks" "$BATS_TEST_TMPDIR/wt" "$BATS_TEST_TMPDIR/ro/.git"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$WS/.git"
+  echo "gitdir: $BATS_TEST_TMPDIR/elsewhere" >"$BATS_TEST_TMPDIR/wt/.git"
+  SEEN_NAMES=(repo wt ro) SEEN_PATHS=("$WS" "$BATS_TEST_TMPDIR/wt" "$BATS_TEST_TMPDIR/ro") SEEN_RO=("" "" 1)
+  run --separate-stderr stage_git_overlays
+  [[ "$stderr" != *"hooks"* ]]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/ro/.git/hooks" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/.git/hooks"* ]]
+}
+
+@test "copy_git_hooks: never copies through a .git swapped for a link mid-copy" {
+  sec="$BATS_TEST_TMPDIR/sec"
+  mkdir -p "$sec/hooks" "$WS/.git/hooks"
+  echo key >"$sec/hooks/pre-commit"
+  echo own >"$WS/.git/hooks/pre-commit"
+  # As for the .git/config race below: rename .git aside and back (same inode).
+  (
+    cd "$WS" || exit 1
+    while :; do
+      mv .git .git.keep && ln -s "$sec" .git
+      rm .git && mv .git.keep .git
+    done
+  ) 3>&- &
+  SWAPPER=$!
+  local leaks=0 copies=0 tries=0
+  while { [ "$tries" -lt 300 ] || [ "$copies" -lt 5 ]; } && [ "$tries" -lt 3000 ]; do
+    tries=$((tries + 1))
+    rm -rf "$BATS_TEST_TMPDIR/copy"
+    if copy_git_hooks "$WS" "$BATS_TEST_TMPDIR/copy" 2>/dev/null; then
+      copies=$((copies + 1))
+      ! grep -rq key "$BATS_TEST_TMPDIR/copy" || leaks=$((leaks + 1))
+    fi
+  done
+  kill "$SWAPPER"; wait "$SWAPPER" 2>/dev/null || true
+  echo "# hooks .git swap: copies=$copies/$tries leaks=$leaks" >&3
+  [ "$leaks" -eq 0 ] && [ "$copies" -gt 0 ]
+}
+
+@test "repo hooks note: follows the repo config note in the one flag" {
+  GIT_CONFIG_RO=1 GIT_HOOKS_RO=1
+  CONTAINER_PATHS=(/workspaces/a) SEEN_SHOWN=(/home/me/a) SEEN_RO=("")
+  CLAUDE_FLAGS=(--append-system-prompt "mine")
+  build_cmd
+  [ "$(grep -c -- '^--append-system-prompt$' < <(printf '%s\n' "${CMD[@]}"))" = 1 ]
+  run append_values
+  [[ "$output" == "# Repository config (claude-docker)"$'\n'* ]]
+  [[ "$output" == *"on the host."$'\n\n'"# Repository hooks (claude-docker)"$'\n'* ]]
+  [[ "$output" == *'`pre-commit install`'* ]]
+  [[ "$output" == *"on the host."$'\n\n'"mine"$'\n--' ]]
+}
+
+@test "repo hooks note: absent without a hooks mount" {
+  GIT_CONFIG_RO=1
+  CONTAINER_PATHS=(/workspaces/a) SEEN_SHOWN=(/home/me/a) SEEN_RO=("")
+  CLAUDE_FLAGS=()
+  build_cmd
+  run append_values
+  [[ "$output" != *"Repository hooks"* ]]
 }
 
 # --- cat_nofollow / link_stays_inside ---
