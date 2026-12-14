@@ -41,31 +41,6 @@ These scenarios describe what the documentation says, not which file says it.
 
 ## ADDED Requirements
 
-### Requirement: Go is not preinstalled and a child-image recipe is documented
-
-The container image SHALL NOT ship a Go toolchain, nor export `GOROOT`,
-`GOPATH` or `GOBIN`. A project's language runtimes are fetched per project or go
-in a child image (`docs/vision-and-scope.md`). The usage documentation SHALL
-show a child-image recipe that installs Go, as the worked example of the
-`CLAUDE_DOCKER_IMAGE` pattern, and SHALL note that a child image's package
-managers add to the runtime code-fetch surface.
-
-#### Scenario: no go in the base image
-
-- **WHEN** the container launches from the base image
-- **THEN** `go` is not on PATH
-- **AND** `/usr/local/go` does not exist
-- **AND** `GOROOT`, `GOPATH` and `GOBIN` are unset
-
-#### Scenario: usage docs show a Go child image
-
-- **WHEN** a reader opens the *Extending the image* section of `docs/usage.md`
-- **THEN** it contains a child-image `Dockerfile` that installs a pinned,
-  sha256-verified Go toolchain
-- **AND** it puts the toolchain's own directory ahead of `/root/.local/bin` and
-  any volume-persisted directory after every system path
-- **AND** it names the supply-chain pinning as the child image's responsibility
-
 ### Requirement: PATH ordering keeps volume-persisted directories non-shadowing
 
 The default PATH SHALL place `/root/.local/bin` (the `pip install --user` /

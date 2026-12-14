@@ -24,8 +24,9 @@ give users a child-image recipe instead.
 - Docs: `docs/usage.md` gets a Go child-image recipe in *Extending the image*;
   `docs/vision-and-scope.md`, `docs/security.md`, `docs/maintenance.md`,
   `SECURITY.md` and `README.md` stop listing Go.
-- Tests: smoke and unit tests that assert Go's PATH entry, environment and
-  reminder.
+- Tests: drop the smoke and unit assertions on Go's PATH entry, environment and
+  reminder. No test or spec asserts that Go is absent; the vision page already
+  says language runtimes go in a child image.
 - Release note for anyone who uses `go` in a session.
 
 ## Capabilities
@@ -37,8 +38,7 @@ give users a child-image recipe instead.
 
 ### Modified Capabilities
 
-- `package-managers`: ADDED *Go is not preinstalled and a child-image recipe is
-  documented*; ADDED *PATH ordering keeps volume-persisted directories
+- `package-managers`: ADDED *PATH ordering keeps volume-persisted directories
   non-shadowing* (moved from `go-toolchain`, without Go); MODIFIED *runtime
   code-fetch capability documented in threat model*, which no longer compares
   pnpm to `GOTOOLCHAIN=local`.

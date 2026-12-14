@@ -61,17 +61,6 @@ assert_eq() {
   fi
 }
 
-# Passes only when the variable is unset; a variable exported as an empty
-# string counts as set and fails.
-assert_unset() {
-  local label="$1" name="$2"
-  if [ -z "${!name+x}" ]; then
-    pass "$label: $name is unset"
-  else
-    fail "$label: $name is set to '${!name}'"
-  fi
-}
-
 # Run a command and assert it fails with a substring matching the read-only
 # filesystem error (uutils coreutils on ubuntu:26.04 emits "Read-only file
 # system"; GNU coreutils emits the same string — match the common substring).
@@ -269,20 +258,7 @@ check_path_order() {
 }
 
 # ---------------------------------------------------------------------------
-# 3a. No Go toolchain — a child image installs Go, the base image does not
-# ---------------------------------------------------------------------------
-
-check_no_go() {
-  assert_eq "no-go: go not on PATH" "$(command -v go || true)" ""
-  assert_eq "no-go: /usr/local/go absent" \
-    "$([ -e /usr/local/go ] && echo present || echo absent)" "absent"
-  assert_unset "no-go" GOROOT
-  assert_unset "no-go" GOPATH
-  assert_unset "no-go" GOBIN
-}
-
-# ---------------------------------------------------------------------------
-# 3b. git ownership check — only the workspaces run.sh vouched for are trusted
+# 3a. git ownership check — only the workspaces run.sh vouched for are trusted
 # ---------------------------------------------------------------------------
 
 # Print "ok" when git opens the repo at $1, else git's error. The remaining
@@ -915,7 +891,6 @@ main() {
   check_identity
   check_security
   check_path_order
-  check_no_go
   check_git_trust
   check_git_config_ro
   check_workspace_write

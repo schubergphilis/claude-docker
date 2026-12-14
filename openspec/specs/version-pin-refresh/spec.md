@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Keep the image's pinned tool versions current without hand-editing hashes, and keep the pins that *cannot* be automated visible. `update_pins.py` refreshes the soak-gated `pins/*.env` fragments; the pins it cannot soak-gate — because their upstream release source publishes no dates — stay in the Dockerfile and surface instead as an operator reminder that reports the pinned version against the newest published one. `task` (go-task) is such a pin: it installs from a signed apt repo whose Debian `Packages` index carries no publish dates, the same reason `go` stays manual (see `go-toolchain`). Reminder resolution is best-effort by design, so a network or parse failure never changes what a refresh run does to the automated pins.
+Keep the image's pinned tool versions current without hand-editing hashes, and keep the pins that *cannot* be automated visible. `update_pins.py` refreshes the soak-gated `pins/*.env` fragments; the pins it cannot soak-gate — because their upstream release source publishes no dates — stay in the Dockerfile and surface instead as an operator reminder that reports the pinned version against the newest published one. `task` (go-task) is such a pin: it installs from a signed apt repo whose Debian `Packages` index carries no publish dates. Reminder resolution is best-effort by design, so a network or parse failure never changes what a refresh run does to the automated pins.
 
 ## Requirements
 

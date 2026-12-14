@@ -12,7 +12,7 @@
 
 ## 3. Tests
 
-- [x] 3.1 `tests/smoke/assert-in-container.sh`: drop the Go PATH and `GO*` assertions, assert `go` is absent and `GO*` unset, keep the `/usr/bin` before `/root/.local/bin` check
+- [x] 3.1 `tests/smoke/assert-in-container.sh`: drop the Go PATH and `GO*` assertions, keep the `/usr/bin` before `/root/.local/bin` check
 - [x] 3.2 Check `tests/bats/` and `scripts/verify-pinned-versions.sh` for Go assumptions
 
 ## 4. Docs
@@ -26,7 +26,7 @@
 
 - [x] 5.0a Go child-image recipe: toolchain directory first in PATH, same pruning as the old base block, `GOTOOLCHAIN` link
 - [x] 5.0b Stale Go mentions: `docs/auth.md`, `docs/security.md`, `pins-updater.yml`, `docker.yml` dockle keys, `.grype.yaml` comment (covers `git-lfs` too)
-- [x] 5.0c Smoke: `check_no_go` with separate assertions and a real unset check; unit test that the Go reminder is gone
+- [x] 5.0c Smoke: unit test that the Go reminder is gone (no `check_no_go`, per review)
 - [x] 5.0d Spec deltas: MODIFIED *Every automated pin is verified at runtime* and the `package-managers` code-fetch requirement
 
 ## 6. Verify
@@ -34,3 +34,4 @@
 - [x] 6.1 `openspec validate remove-go-toolchain --strict`
 - [ ] 6.2 Local checks from CONTRIBUTING: unit tests pass (207); shellcheck, hadolint, bats and the image build + smoke still to run where docker is available
 - [x] 6.3 Archive the change; fill in the PR template's OpenSpec section; `Closes #219`
+- [x] 5.1 Review: drop the ADDED "Go is not preinstalled" requirement, `check_no_go` and `assert_unset`; remove Go from the two Purpose paragraphs in `openspec/specs/`

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Provide `uv`/`uvx` (Python) and `pnpm`/`pnpx` (Node) inside the container for general-purpose user-tier work, with the same pin-and-verify hardening as other binary tools where the ecosystem supports it. Project-specific language runtimes (rust, ruby, etc.) are deliberately excluded — they belong in child images via the `CLAUDE_DOCKER_IMAGE` extension pattern. Go is the one exception, shipped in the image under its own `go-toolchain` capability: the Go distribution is a single self-contained tree with no per-project variant to select, and `go` resolves a project's required toolchain itself.
+Provide `uv`/`uvx` (Python) and `pnpm`/`pnpx` (Node) inside the container for general-purpose user-tier work, with the same pin-and-verify hardening as other binary tools where the ecosystem supports it. Project-specific language runtimes (rust, ruby, etc.) are deliberately excluded — they belong in child images via the `CLAUDE_DOCKER_IMAGE` extension pattern.
 
 ## Requirements
 
@@ -276,31 +276,6 @@ The assertion SHALL observe the installed bin directly — that the file at pnpm
 - **WHEN** `pnpm` runs in the built image
 - **THEN** the binary linked at build time is used
 - **AND** no pnpm binary is downloaded at runtime, so the image ships no unpinned, unverified pnpm executable path
-
-### Requirement: Go is not preinstalled and a child-image recipe is documented
-
-The container image SHALL NOT ship a Go toolchain, nor export `GOROOT`,
-`GOPATH` or `GOBIN`. A project's language runtimes are fetched per project or go
-in a child image (`docs/vision-and-scope.md`). The usage documentation SHALL
-show a child-image recipe that installs Go, as the worked example of the
-`CLAUDE_DOCKER_IMAGE` pattern, and SHALL note that a child image's package
-managers add to the runtime code-fetch surface.
-
-#### Scenario: no go in the base image
-
-- **WHEN** the container launches from the base image
-- **THEN** `go` is not on PATH
-- **AND** `/usr/local/go` does not exist
-- **AND** `GOROOT`, `GOPATH` and `GOBIN` are unset
-
-#### Scenario: usage docs show a Go child image
-
-- **WHEN** a reader opens the *Extending the image* section of `docs/usage.md`
-- **THEN** it contains a child-image `Dockerfile` that installs a pinned,
-  sha256-verified Go toolchain
-- **AND** it puts the toolchain's own directory ahead of `/root/.local/bin` and
-  any volume-persisted directory after every system path
-- **AND** it names the supply-chain pinning as the child image's responsibility
 
 ### Requirement: PATH ordering keeps volume-persisted directories non-shadowing
 

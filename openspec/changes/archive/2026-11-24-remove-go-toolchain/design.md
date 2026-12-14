@@ -24,11 +24,12 @@ base image. This change is the mechanics.
 - A child image has to carry its own Go pin and checksum. The recipe states that
   and uses the same sha256-verified tarball install the base used.
 
-## Open Questions
+## Decisions added in review
 
-- The Purpose paragraphs of `package-managers` ("Go is the one exception,
-  shipped in the image under its own `go-toolchain` capability") and
-  `version-pin-refresh` ("the same reason `go` stays manual (see
-  `go-toolchain`)") still mention Go. OpenSpec deltas cannot edit a Purpose,
-  and `openspec/specs/` is generated: should the archive step regenerate them,
-  or is a one-off follow-up needed?
+- **No requirement or smoke check that Go is absent.** The vision page and the
+  `package-managers` Purpose already say language runtimes go in a child image;
+  a SHALL NOT per dropped tool would grow specs and tests for things the image
+  does not ship. The recipe stays in `docs/usage.md` as documentation only.
+- **Purposes edited directly.** A Purpose cannot ride in a delta, so the
+  `package-managers` and `version-pin-refresh` Purpose paragraphs lose their Go
+  wording in `openspec/specs/` itself, as 2defc08 did for `homebrew-distribution`.
