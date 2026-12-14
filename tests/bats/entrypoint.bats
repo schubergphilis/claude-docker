@@ -9,7 +9,10 @@ setup() {
   CA_DIR="$BATS_TEST_TMPDIR/ca"
   GIT_SYSTEM_CONFIG="$BATS_TEST_TMPDIR/gitconfig"
   mkdir -p "$ROOT_HOME" "$CA_DIR"
-  unset HOST_UID HOST_GID CLAUDE_DOCKER_TRUSTED_WORKSPACES
+  MOUNT_ROOT="$BATS_TEST_TMPDIR/mnt"
+  MOUNTINFO="$BATS_TEST_TMPDIR/mountinfo"
+  : > "$MOUNTINFO"
+  unset HOST_UID HOST_GID CLAUDE_DOCKER_TRUSTED_WORKSPACES CLAUDE_DOCKER_MOUNTS
   # Each stub echoes its call so tests can assert on what ran.
   chown() { echo "chown $*"; }
   groupadd() { echo "groupadd $*"; }
@@ -267,6 +270,73 @@ trusted() { command git config --file "$GIT_SYSTEM_CONFIG" --get-all safe.direct
   [ "$status" -eq 0 ]
   [[ "$output" == *"entrypoint: WARN update-ca-certificates failed"* ]]
   [[ "$output" == *"hello"* ]]
+}
+
+# A mountinfo line with mount point $1 (already octal-escaped).
+mountinfo_line() { echo "100 50 0:42 / $1 rw,relatime - tmpfs tmpfs rw" >> "$MOUNTINFO"; }
+
+@test "verify_mounts: no list checks nothing" {
+  run verify_mounts
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "verify_mounts: every destination a mountpoint passes, and the list is not passed on" {
+  mkdir -p "$MOUNT_ROOT/root/.claude/plugins/data/demo-inline" "$MOUNT_ROOT/run/claude-docker"
+  : > "$MOUNT_ROOT/run/claude-docker/settings.json"
+  mountinfo_line "$MOUNT_ROOT/root/.claude/plugins/data/demo-inline"
+  mountinfo_line "$MOUNT_ROOT/run/claude-docker/settings.json"
+  CLAUDE_DOCKER_MOUNTS=/root/.claude/plugins/data/demo-inline:/run/claude-docker/settings.json
+  verify_mounts
+  [ -z "${CLAUDE_DOCKER_MOUNTS+set}" ]
+}
+
+@test "verify_mounts: a path with a space matches mountinfo's escaped form" {
+  mkdir -p "$MOUNT_ROOT/workspaces/my repo"
+  mountinfo_line "$MOUNT_ROOT/workspaces/my\\040repo"
+  CLAUDE_DOCKER_MOUNTS="/workspaces/my repo" run verify_mounts
+  [ "$status" -eq 0 ]
+}
+
+@test "verify_mounts: a planted symlink is removed and main stops before the exec" {
+  mkdir -p "$MOUNT_ROOT/root/.claude/plugins/data" "$MOUNT_ROOT/run/claude-docker"
+  ln -s "$MOUNT_ROOT/run/claude-docker" "$MOUNT_ROOT/root/.claude/plugins/data/demo-inline"
+  mountinfo_line "$MOUNT_ROOT/run/claude-docker"
+  echo '{}' > "$SEED_SETTINGS"
+  CLAUDE_DOCKER_MOUNTS=/root/.claude/plugins/data/demo-inline run main echo hello
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"ERROR $MOUNT_ROOT/root/.claude/plugins/data/demo-inline is a symlink"* ]]
+  [[ "$output" == *"chown root $MOUNT_ROOT/root/.claude/plugins/data"* ]]
+  [[ "$output" == *"removed it; start claude-docker again"* ]]
+  [[ "$output" != *hello* ]]
+  [ ! -L "$MOUNT_ROOT/root/.claude/plugins/data/demo-inline" ]
+  [ ! -e "$ROOT_HOME/.claude/settings.json" ]
+}
+
+@test "verify_mounts: a symlink higher up the path is caught too" {
+  mkdir -p "$MOUNT_ROOT/root/.claude/plugins" "$MOUNT_ROOT/elsewhere/data/demo-inline"
+  ln -s "$MOUNT_ROOT/elsewhere/data" "$MOUNT_ROOT/root/.claude/plugins/data"
+  mountinfo_line "$MOUNT_ROOT/elsewhere/data/demo-inline"
+  CLAUDE_DOCKER_MOUNTS=/root/.claude/plugins/data/demo-inline run verify_mounts
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$MOUNT_ROOT/root/.claude/plugins/data is a symlink"* ]]
+}
+
+@test "verify_mounts: a link it can't remove still stops the session" {
+  mkdir -p "$MOUNT_ROOT/root/.aws/cli"
+  ln -s /tmp "$MOUNT_ROOT/root/.aws/cli/cache"
+  chown() { return 1; }
+  CLAUDE_DOCKER_MOUNTS=/root/.aws/cli/cache run verify_mounts
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"could not remove it"* ]]
+  [ -L "$MOUNT_ROOT/root/.aws/cli/cache" ]
+}
+
+@test "verify_mounts: a destination that is not a mountpoint stops the session" {
+  mkdir -p "$MOUNT_ROOT/run/claude-docker"
+  CLAUDE_DOCKER_MOUNTS=/run/claude-docker/settings.json run verify_mounts
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"ERROR /run/claude-docker/settings.json is not a mountpoint"* ]]
 }
 
 @test "settings seed replaces settings.json with mode 600" {

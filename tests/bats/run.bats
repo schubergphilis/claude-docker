@@ -2014,6 +2014,397 @@ run_statusline() {
   [ "$output" = bash ]
 }
 
+# --- stage_plugins (plugins.docker) ---
+
+# A plugin checkout outside every workspace, linked into plugins.docker, with
+# a manifest, a skill and a hook. No workspaces unless a test adds them.
+setup_plugin() {
+  CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/cfg"
+  stage="$BATS_TEST_TMPDIR/stage"
+  PLUG="$BATS_TEST_TMPDIR/git-work/demo"
+  mkdir -p "$CLAUDE_CONFIG_DIR/plugins.docker" "$stage" "$PLUG/.claude-plugin" \
+    "$PLUG/skills/hello" "$PLUG/hooks" "$PLUG/.git"
+  printf '{\n  "name": "demo",\n  "author": {\n    "name": "ada"\n  },\n  "mcpServers": {"x": {"name": "x"}}\n}\n' \
+    >"$PLUG/.claude-plugin/plugin.json"
+  echo "say hello" >"$PLUG/skills/hello/SKILL.md"
+  echo '{"hooks":{}}' >"$PLUG/hooks/hooks.json"
+  echo obj >"$PLUG/.git/HEAD"
+  ln -s "$PLUG" "$CLAUDE_CONFIG_DIR/plugins.docker/demo"
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=() MOUNT_ARGS=()
+  plugin_tty() { return 1; }
+}
+# Add workspace $1 (made if missing) as build_workspace_mounts would record
+# it; $2=1 for read-only.
+add_ws() {
+  mkdir -p "$1"
+  SEEN_PATHS+=("$(cd -P "$1" && pwd -P)") SEEN_SHOWN+=("$1") SEEN_RO+=("${2:+1}")
+}
+# Approve every plugin present now, as a "y" at the prompt would.
+approve_plugins() {
+  plugin_tty() { return 0; }
+  stage_plugins <<<y >/dev/null 2>&1
+  plugin_tty() { return 1; }
+  rm -rf "$stage" && mkdir -p "$stage"
+  MOUNT_ARGS=() PLUGINS_MOUNTED=0
+}
+
+@test "stage_plugins: a new plugin is asked about, and yes loads it read-only and records it" {
+  setup_plugin
+  echo docs >"$PLUG/README.md"
+  plugin_tty() { return 0; }
+  run --separate-stderr stage_plugins <<<y
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"plugin 'demo'"*"new or changed"* ]]
+  [[ "$stderr" == *"added	hooks/hooks.json (may run code)"* ]]
+  [[ "$stderr" == *"added	skills/hello/SKILL.md (may run code)"* ]]
+  [[ "$stderr" == *"added	skills/hello/"$'\n'* ]]
+  [[ "$stderr" != *"README.md (may run code)"* ]]
+  [[ "$stderr" == *"8 file(s) or folder(s) differ, 3 of them may run code"* ]]
+  [[ "$stderr" == *"to review exactly what would be loaded, look in $stage/plugins.docker/demo"* ]]
+  [[ "$stderr" == *"[y/N]"* ]]
+  stage_plugins <<<y 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 1 ]
+  [ "$(cat "$stage/plugins.docker/demo/skills/hello/SKILL.md")" = "say hello" ]
+  [ ! -e "$stage/plugins.docker/demo/.git" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/plugins.docker:/run/claude-docker/plugins:ro"* ]]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *$'--tmpfs\n/root/.claude/plugins/data/demo-inline'* ]]
+  ls "$HOME/.local/state/claude-docker/plugins/"*/demo.manifest
+}
+
+@test "stage_plugins: an approved, unchanged plugin loads without a prompt or terminal" {
+  setup_plugin
+  approve_plugins
+  run --separate-stderr stage_plugins
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+  stage_plugins
+  [ "$PLUGINS_MOUNTED" = 1 ]
+  [ -d "$stage/plugins.docker/demo" ]
+}
+
+@test "stage_plugins: a changed plugin lists what changed, and no leaves it out and asks again" {
+  setup_plugin
+  approve_plugins
+  echo '{"hooks":{"SessionStart":[]}}' >"$PLUG/hooks/hooks.json"
+  mkdir -p "$PLUG/scripts" && echo 'echo hi' >"$PLUG/scripts/new.sh"
+  rm "$PLUG/skills/hello/SKILL.md"
+  plugin_tty() { return 0; }
+  run --separate-stderr stage_plugins <<<n
+  [[ "$stderr" == *"changed	hooks/hooks.json (may run code)"* ]]
+  [[ "$stderr" == *"added	scripts/new.sh (may run code)"* ]]
+  [[ "$stderr" == *"removed	skills/hello/SKILL.md"* ]]
+  [[ "$stderr" == *"not loading plugin 'demo' this time"* ]]
+  stage_plugins <<<"" 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+  [ ! -e "$stage/plugins.docker/demo" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *plugins.docker* ]]
+  run --separate-stderr stage_plugins <<<n
+  [[ "$stderr" == *"[y/N]"* ]]
+}
+
+@test "stage_plugins: without a terminal an unapproved plugin is left out, approved ones still load" {
+  setup_plugin
+  approve_plugins
+  mkdir -p "$BATS_TEST_TMPDIR/git-work/other/.claude-plugin"
+  echo '{"name": "other"}' >"$BATS_TEST_TMPDIR/git-work/other/.claude-plugin/plugin.json"
+  ln -s "$BATS_TEST_TMPDIR/git-work/other" "$CLAUDE_CONFIG_DIR/plugins.docker/other"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'other': it is new or changed"*"at a terminal"* ]]
+  stage_plugins 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 1 ]
+  [ -d "$stage/plugins.docker/demo" ] && [ ! -e "$stage/plugins.docker/other" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *other-inline* ]]
+}
+
+@test "stage_plugins: approvals are per config dir" {
+  setup_plugin
+  approve_plugins
+  CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/cfg-work"
+  mkdir -p "$CLAUDE_CONFIG_DIR/plugins.docker"
+  ln -s "$PLUG" "$CLAUDE_CONFIG_DIR/plugins.docker/demo"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'demo': it is new or changed"* ]]
+}
+
+@test "stage_plugins: approval state is never mounted" {
+  setup_plugin
+  approve_plugins
+  stage_plugins
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *".local/state"* ]]
+}
+
+@test "stage_plugins: a checkout open as a writable workspace is not loaded" {
+  setup_plugin
+  approve_plugins
+  add_ws "$PLUG"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'demo'"*"writable workspace '$PLUG'"*"--plugin-dir /workspaces/"* ]]
+  stage_plugins 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+  [ ! -e "$stage/plugins.docker/demo" ]
+}
+
+@test "stage_plugins: a checkout below a writable workspace is not loaded" {
+  setup_plugin
+  approve_plugins
+  add_ws "$BATS_TEST_TMPDIR/git-work"
+  stage_plugins 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+}
+
+@test "stage_plugins: a workspace given through a symlink is matched by inode" {
+  setup_plugin
+  approve_plugins
+  ln -s "$BATS_TEST_TMPDIR/git-work" "$BATS_TEST_TMPDIR/alias"
+  SEEN_PATHS+=("$BATS_TEST_TMPDIR/alias/demo") SEEN_SHOWN+=(alias) SEEN_RO+=("")
+  stage_plugins 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+}
+
+@test "stage_plugins: a read-only workspace does not stop a plugin" {
+  setup_plugin
+  approve_plugins
+  add_ws "$PLUG" 1
+  add_ws "$BATS_TEST_TMPDIR/elsewhere"
+  stage_plugins
+  [ "$PLUGINS_MOUNTED" = 1 ]
+}
+
+@test "stage_plugins: a worktree whose repository is a writable workspace is not loaded" {
+  setup_plugin
+  MAIN="$BATS_TEST_TMPDIR/demo-main"
+  mkdir -p "$MAIN/.git/worktrees/demo"
+  echo "../.." >"$MAIN/.git/worktrees/demo/commondir"
+  rm -rf "$PLUG/.git"
+  echo "gitdir: $MAIN/.git/worktrees/demo" >"$PLUG/.git"
+  approve_plugins
+  add_ws "$MAIN"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'demo'"*"'$MAIN'"* ]]
+}
+
+@test "stage_plugins: a plugins.docker or config dir inside a writable workspace loads nothing" {
+  setup_plugin
+  approve_plugins
+  add_ws "$BATS_TEST_TMPDIR/cfg"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugins from $CLAUDE_CONFIG_DIR/plugins.docker"* ]]
+  stage_plugins 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+}
+
+@test "stage_plugins: a manifest without a single plain name is refused" {
+  setup_plugin
+  plugin_tty() { return 0; }
+  echo '{"name": "a/b"}' >"$PLUG/.claude-plugin/plugin.json"
+  run --separate-stderr stage_plugins <<<y
+  [[ "$stderr" == *"skipping plugin 'demo': .claude-plugin/plugin.json needs exactly one top-level \"name\""* ]]
+  # Nested names don't count against the top-level one.
+  printf '{"name": "x", "mcpServers": {"y": {"name": "y"}}}\n' >"$PLUG/.claude-plugin/plugin.json"
+  stage_plugins <<<y 2>/dev/null
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"/root/.claude/plugins/data/x-inline"* ]]
+  rm "$PLUG/.claude-plugin/plugin.json"
+  rm -rf "$stage" && mkdir -p "$stage"
+  MOUNT_ARGS=()
+  stage_plugins <<<y 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+}
+
+@test "stage_plugins: a symlink chain under plugins.docker is refused" {
+  setup_plugin
+  rm "$CLAUDE_CONFIG_DIR/plugins.docker/demo"
+  ln -s "$PLUG" "$BATS_TEST_TMPDIR/hop"
+  ln -s "$BATS_TEST_TMPDIR/hop" "$CLAUDE_CONFIG_DIR/plugins.docker/demo"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"skipping plugin $CLAUDE_CONFIG_DIR/plugins.docker/demo"* ]]
+}
+
+@test "stage_plugins: no plugins.docker, nothing staged and no host plugins/ mount" {
+  CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/cfg"
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$CLAUDE_CONFIG_DIR/plugins/cache/x" "$stage"
+  echo x >"$CLAUDE_CONFIG_DIR/plugins/cache/x/f"
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=() MOUNT_ARGS=()
+  stage_plugins
+  [ "$PLUGINS_MOUNTED" = 0 ]
+  [ ! -e "$stage/plugins.docker" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *plugins* ]]
+}
+
+@test "plugin_manifest: content, mode, rename and link target change it; .git does not" {
+  setup_plugin
+  stage_plugins 2>/dev/null || true
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d/sub" && echo a >"$d/sub/f" && ln -s sub/f "$d/l"
+  m0=$(plugin_manifest "$d")
+  echo b >"$d/sub/f";            m1=$(plugin_manifest "$d"); [ "$m1" != "$m0" ]
+  chmod +x "$d/sub/f";           m2=$(plugin_manifest "$d"); [ "$m2" != "$m1" ]
+  mv "$d/sub/f" "$d/sub/g";      m3=$(plugin_manifest "$d"); [ "$m3" != "$m2" ]
+  ln -sfn sub/g "$d/l";          m4=$(plugin_manifest "$d"); [ "$m4" != "$m3" ]
+  # Staging never copies .git, so the manifest of a staged copy can't see it.
+  mkdir -p "$PLUG/.git/refs" && echo new >"$PLUG/.git/refs/x"
+  rm -rf "$stage" && mkdir -p "$stage"
+  plugin_tty() { return 0; }
+  stage_plugins <<<y >/dev/null 2>&1
+  a=$(plugin_manifest "$stage/plugins.docker/demo")
+  echo newer >"$PLUG/.git/refs/x"
+  rm -rf "$stage" && mkdir -p "$stage"
+  stage_plugins <<<y >/dev/null 2>&1
+  [ "$(plugin_manifest "$stage/plugins.docker/demo")" = "$a" ]
+}
+
+@test "stage_plugins: a dotted name gets the data dir Claude Code uses" {
+  setup_plugin
+  printf '{"name": "my.plug_x"}\n' >"$PLUG/.claude-plugin/plugin.json"
+  approve_plugins
+  stage_plugins
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *$'--tmpfs\n/root/.claude/plugins/data/my-plug_x-inline'* ]]
+}
+
+@test "stage_plugins: a second plugin with the same name is skipped, before any prompt" {
+  setup_plugin
+  approve_plugins
+  cp -R "$PLUG" "$BATS_TEST_TMPDIR/git-work/demo-wt"
+  ln -s "$BATS_TEST_TMPDIR/git-work/demo-wt" "$CLAUDE_CONFIG_DIR/plugins.docker/demo-wt"
+  plugin_tty() { return 0; }
+  run --separate-stderr stage_plugins <<<y
+  [[ "$stderr" == *"skipping plugin 'demo-wt': another plugin"*"same name ('demo')"* ]]
+  [[ "$stderr" != *"[y/N]"* ]]
+  stage_plugins <<<y 2>/dev/null
+  [ "$(lines_of "${MOUNT_ARGS[@]}" | grep -c -- '^--tmpfs$')" -eq 1 ]
+  [ ! -e "$stage/plugins.docker/demo-wt" ]
+}
+
+@test "stage_plugins: a file name with an escape sequence is refused, not shown" {
+  setup_plugin
+  plugin_tty() { return 0; }
+  : >"$PLUG/zz$(printf '\033')[2A"
+  run --separate-stderr stage_plugins <<<y
+  [[ "$stderr" == *"skipping plugin 'demo': a file name has a character other than printable ASCII"* ]]
+  [[ "$stderr" != *"[y/N]"* ]]
+}
+
+@test "stage_plugins: a C1 control or bidi override in a file name is refused too" {
+  setup_plugin
+  plugin_tty() { return 0; }
+  : >"$PLUG/hooks/a$(printf '\302\233')2A"
+  run --separate-stderr stage_plugins <<<y
+  [[ "$stderr" == *"skipping plugin 'demo': a file name has a character other than printable ASCII"* ]]
+  rm "$PLUG/hooks/a$(printf '\302\233')2A"
+  : >"$PLUG/hooks/evil$(printf '\342\200\256')sj.md"
+  run --separate-stderr stage_plugins <<<y
+  [[ "$stderr" == *"skipping plugin 'demo': a file name has a character other than printable ASCII"* ]]
+  [[ "$stderr" != *"[y/N]"* ]]
+}
+
+@test "stage_plugins: a re-approval lists edited, removed and added entries" {
+  setup_plugin
+  approve_plugins
+  echo '{"hooks":{"x":1}}' >"$PLUG/hooks/hooks.json"
+  rm "$PLUG/skills/hello/SKILL.md"
+  mkdir "$PLUG/empty"
+  plugin_tty() { return 0; }
+  run --separate-stderr stage_plugins <<<n
+  [[ "$stderr" == *"3 file(s) or folder(s) differ, 2 of them may run code"* ]]
+  [[ "$stderr" == *"changed	hooks/hooks.json (may run code)"* ]]
+  [[ "$stderr" == *"removed	skills/hello/SKILL.md (may run code)"* ]]
+  [[ "$stderr" == *"added	empty/"* ]]
+  [[ "$stderr" != *"empty/ (may run code)"* ]]
+}
+
+@test "stage_plugins: a change to an empty folder alone says what changed" {
+  setup_plugin
+  approve_plugins
+  mkdir "$PLUG/empty"
+  plugin_tty() { return 0; }
+  run --separate-stderr stage_plugins <<<n
+  [[ "$stderr" == *"1 file(s) or folder(s) differ, 0 of them may run code"* ]]
+  [[ "$stderr" == *"added	empty/"* ]]
+}
+
+@test "stage_plugins: a writable workspace inside the plugin is caught" {
+  setup_plugin
+  approve_plugins
+  add_ws "$PLUG/hooks"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'demo'"*"'$PLUG/hooks'"* ]]
+}
+
+@test "stage_plugins: a relative XDG_STATE_HOME, or approvals in a writable workspace, load nothing" {
+  setup_plugin
+  approve_plugins
+  XDG_STATE_HOME=state run --separate-stderr stage_plugins
+  [[ "$stderr" == *"XDG_STATE_HOME must be an absolute path"* ]]
+  add_ws "$HOME/.local"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugins from"*"overlaps writable workspace '$HOME/.local'"* ]]
+}
+
+@test "stage_plugins: a .git file that can't be resolved fails closed" {
+  setup_plugin
+  rm -r "$PLUG/.git"
+  echo "gitdir: $BATS_TEST_TMPDIR/nowhere" >"$PLUG/.git"
+  approve_plugins
+  add_ws "$BATS_TEST_TMPDIR/elsewhere"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'demo'"*"can't be resolved"* ]]
+}
+
+@test "plugin_changes: lists code first, caps the list, counts the rest" {
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d"
+  for i in $(seq 1 50); do echo "$i" >"$d/p$i.png"; done
+  echo x >"$d/hook.js"
+  plugin_manifest "$d" >"$BATS_TEST_TMPDIR/new"
+  run plugin_changes "$BATS_TEST_TMPDIR/none" "$BATS_TEST_TMPDIR/new"
+  [ "${lines[0]}" = "51 file(s) or folder(s) differ, 1 of them may run code:" ]
+  [ "${lines[1]}" = $'added\thook.js (may run code)' ]
+  [ "${lines[$((PLUGINS_LIST_MAX + 1))]}" = "... and 11 more" ]
+}
+
+@test "plugin_name: only the one top-level name counts" {
+  d="$BATS_TEST_TMPDIR/p"
+  mkdir -p "$d/.claude-plugin"
+  echo '{"author":{"name":"decoy"},"name":"real","mcpServers":{"a":{"name":"b"}}}' >"$d/.claude-plugin/plugin.json"
+  [ "$(plugin_name "$d")" = real ]
+  # A JSON escape in the name (X becomes a backslash): Claude reads "abc".
+  echo '{"name":"Xu0061bc","author":{"name":"decoy"}}' | sed 's/X/\\/' >"$d/.claude-plugin/plugin.json"
+  grep -qF 'u0061' "$d/.claude-plugin/plugin.json"
+  run plugin_name "$d"
+  [ "$status" -ne 0 ]
+  echo '{"name":"a","name":"b"}' >"$d/.claude-plugin/plugin.json"
+  run plugin_name "$d"
+  [ "$status" -ne 0 ]
+  # An escaped top-level key: "naXu006de" (X a backslash) is "name" to Claude.
+  echo '{"name":"a","naXu006de":"evil.x"}' | sed 's/X/\\/' >"$d/.claude-plugin/plugin.json"
+  grep -qF 'u006d' "$d/.claude-plugin/plugin.json"
+  run plugin_name "$d"
+  [ "$status" -ne 0 ]
+  # An escape in a nested key or a value elsewhere is fine.
+  echo '{"name":"a","author":{"naXu006de":"x"},"description":"aXnb"}' | sed 's/X/\\/g' >"$d/.claude-plugin/plugin.json"
+  [ "$(plugin_name "$d")" = a ]
+  echo '{"author":{"name":"x"},"description":"name: \"y\""}' >"$d/.claude-plugin/plugin.json"
+  run plugin_name "$d"
+  [ "$status" -ne 0 ]
+}
+
+@test "plugin_manifest: a link whose name starts with - records its target" {
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d" && echo a >"$d/a.sh" && echo b >"$d/b.sh"
+  ln -s a.sh "$d/-run"
+  m1=$(plugin_manifest "$d")
+  ln -sfn b.sh "$d/-run"
+  m2=$(plugin_manifest "$d")
+  [ "$m1" != "$m2" ]
+}
+
+@test "plugin_manifest: a name with a newline is refused" {
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d" && : >"$d/$(printf 'a\nb')"
+  run plugin_manifest "$d"
+  [ "$status" -ne 0 ]
+}
+
 # --- stage_git_overlays ---
 
 @test "stage_git_overlays: overlays a real .git/config" {
@@ -2241,6 +2632,18 @@ read_while_swapping() {
   CONTAINER_PATHS=(/workspaces/a /workspaces/b) CLAUDE_FLAGS=(--resume)
   build_cmd
   [ "${CMD[*]}" = "claude --add-dir /workspaces/b --resume" ]
+}
+
+@test "build_cmd: mounted plugins add --plugin-dir before the user's own" {
+  CONTAINER_PATHS=(/workspaces/a) CLAUDE_FLAGS=(--plugin-dir /workspaces/a/p) PLUGINS_MOUNTED=1
+  build_cmd
+  [ "${CMD[*]}" = "claude --plugin-dir /run/claude-docker/plugins --plugin-dir /workspaces/a/p" ]
+}
+
+@test "build_cmd: no mounted plugins, no --plugin-dir" {
+  CONTAINER_PATHS=(/workspaces/a) CLAUDE_FLAGS=() PLUGINS_MOUNTED=0
+  build_cmd
+  [ "${CMD[*]}" = "claude" ]
 }
 
 @test "build_cmd: CLAUDE_DOCKER_TMUX=1 wraps in plain tmux" {
@@ -2532,6 +2935,19 @@ YML
   run_container
   grep -q -- "--security-opt no-new-privileges --cap-drop ALL -e HOST_UID=0 " "$CALLS"
   run ! grep -q -- "--cap-add" "$CALLS"
+}
+
+@test "mount_dests: lists every -v and --tmpfs destination, colon-separated" {
+  MOUNT_ARGS=(-v claude-code-root:/root --tmpfs /root/.azure -v "C:/Users/me/x:/root/.claude/skills:ro"
+    --network net -v "/h/ws:/workspaces/my repo" --add-host a:1.2.3.4)
+  [ "$(mount_dests)" = "/root:/root/.azure:/root/.claude/skills:/workspaces/my repo" ]
+}
+
+@test "run_container: passes the mount destinations for the entrypoint to check" {
+  MOUNT_ARGS=(--tmpfs /root/.claude/plugins/data/demo-inline -v /s:/run/claude-docker/settings.json:ro)
+  ENV_ARGS=() CWD=/workspaces/repo CMD=(claude)
+  run_container
+  grep -q -- "-e CLAUDE_DOCKER_MOUNTS=/root/.claude/plugins/data/demo-inline:/run/claude-docker/settings.json " "$CALLS"
 }
 
 @test "main: end to end with stubs" {

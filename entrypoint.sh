@@ -13,6 +13,58 @@ SEED_SETTINGS=/run/claude-docker/settings.json
 ROOT_HOME=/root
 CA_DIR=/usr/local/share/ca-certificates
 GIT_SYSTEM_CONFIG=/etc/gitconfig
+# Prefix for the mount paths verify_mounts checks; empty in the container.
+MOUNT_ROOT=
+MOUNTINFO=/proc/self/mountinfo
+
+# Refuse to start when a mount run.sh asked for didn't land where it should.
+# run.sh lists the destinations in CLAUDE_DOCKER_MOUNTS (colon-separated).
+# Much of /root is on volumes a session can write, and the runtime follows a
+# symlink at a mount's destination: a link an earlier session planted there
+# moves the mount elsewhere in the container, e.g. a plugin data tmpfs over
+# /run/claude-docker, hiding the settings seed so that session's settings.json
+# hooks survive. So each destination must have no symlink in its path and be a
+# mountpoint. A planted link is removed (its parent taken over first, as in
+# seed_settings; the chown walk of the next start hands it back) and the
+# session refused: the misplaced mount is already in place. Starting again
+# then works.
+verify_mounts() {
+  local list="${CLAUDE_DOCKER_MOUNTS:-}" d p q c rest esc bad=0 dests=()
+  unset CLAUDE_DOCKER_MOUNTS
+  [ -n "$list" ] || return 0
+  IFS=: read -ra dests <<<"$list"
+  for d in "${dests[@]}"; do
+    case $d in /*) ;; *) continue ;; esac
+    q=$MOUNT_ROOT
+    rest=${d#/}
+    while [ -n "$rest" ]; do
+      c=${rest%%/*}
+      [ "$c" = "$rest" ] && rest="" || rest=${rest#*/}
+      [ -n "$c" ] || continue
+      q="$q/$c"
+      [ -L "$q" ] || continue
+      printf 'entrypoint: ERROR %s is a symlink, so the mount for %s landed elsewhere; an earlier session may have planted it.\n' "$q" "$d" >&2
+      if chown root "${q%/*}" && rm -f "$q"; then
+        printf 'entrypoint: removed it; start claude-docker again.\n' >&2
+      else
+        printf 'entrypoint: could not remove it; remove it from the volume before starting again.\n' >&2
+      fi
+      bad=1
+      continue 2
+    done
+    # mountinfo escapes space, tab, newline and backslash in octal.
+    p="$MOUNT_ROOT$d"
+    esc=${p//\\/\\134}; esc=${esc// /\\040}
+    esc=${esc//$'\t'/\\011}; esc=${esc//$'\n'/\\012}
+    [ -r "$MOUNTINFO" ] || continue
+    # ENVIRON, not -v: awk would undo the octal escapes in a -v value.
+    if ! P=$esc awk '$5 == ENVIRON["P"] { f = 1 } END { exit !f }' "$MOUNTINFO"; then
+      printf 'entrypoint: ERROR %s is not a mountpoint; the mount run.sh asked for is missing.\n' "$d" >&2
+      bad=1
+    fi
+  done
+  [ "$bad" = 0 ]
+}
 
 # Seed /root/.claude/settings.json from the host settings.docker.json that
 # run.sh forwards at the seed path. A copy, not a bind mount at the real path:
@@ -208,6 +260,7 @@ main() {
   # Explicit || return on every step: set -e is ignored when main runs in
   # an ||/if context or under bats `run`, and a failed step must not
   # fall through to the exec.
+  verify_mounts || return
   seed_settings || return
   install_cas || return
   trust_workspaces || return
