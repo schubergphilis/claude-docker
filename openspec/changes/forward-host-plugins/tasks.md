@@ -8,7 +8,7 @@
 ## 2. Refuse plugins inside writable workspaces
 
 - [x] 2.1 Before copying an entry, walk its resolved target and each parent comparing `file_id` with every writable workspace root (not `--ro=PATH` ones); follow a `.git` pointer file to its gitdir and commondir and check those too (reuse the parsing in `git_dirs_owned`). Run the same check on the folder's resolved target and on `$CLAUDE_CONFIG_DIR`. Verify with `run.bats`: checkout as workspace, parent as workspace, worktree of a workspace repo, folder inside a workspace, and a `--ro` workspace (allowed) each behave as the spec says, with the warning text asserted.
-- [ ] 2.2 Verify the case-alias scenario on a case-insensitive filesystem (macOS host) by hand, and record the result in the PR.
+- [x] 2.2 Verify the case-alias scenario on a case-insensitive filesystem (macOS host) by hand, and record the result in the PR. Done 14 Dec on macOS (APFS, case-insensitive): `~/Git-Work/Demo-Plugin` as a workspace refused the plugin linked from `~/git-work/demo-plugin`; the checkout itself refused; as `--ro` it loads.
 - [x] 2.4 Check overlap in both directions (a writable workspace inside a plugin counts), fail closed on a `.git` that can't be resolved, and run the check on the approval store as well; refuse a relative `XDG_STATE_HOME`. Verify with `run.bats`: workspace inside the plugin, unresolvable gitdir, relative `XDG_STATE_HOME`, approval store inside a workspace.
 - [ ] 2.3 Under `claude-docker.ps1` (Git Bash from a Windows console), check that the approval prompt sees a terminal; if `[ -t 0 ]` is false there, unapproved plugins are always left out, so document it or fix the terminal check. Record the result in the PR.
 
@@ -26,11 +26,11 @@
 
 - [x] 4.1 Mount the remaining staged plugins read-only at `/run/claude-docker/plugins`, and add `--plugin-dir /run/claude-docker/plugins` in `build_cmd` before the user's flags when at least one is mounted. Verify with `run.bats`: flag present only then; a user's `-- --plugin-dir X` still follows it.
 - [x] 4.2 Read the top-level `name` from each staged `.claude-plugin/plugin.json` with a nesting-aware awk scanner, refuse anything but exactly one name matching `^[a-z0-9][a-z0-9._-]*$` without JSON escapes, refuse a second plugin with the same name before any prompt, and add `--tmpfs /root/.claude/plugins/data/<id>-inline` with Claude Code's sanitizing. Verify with `run.bats`: a valid name next to `author.name` and nested MCP names, minified JSON, a JSON escape, two top-level names, a dotted name, duplicate plugins, a missing name and a name with `/`; and four real plugin manifests.
-- [ ] 4.3 Smoke: add a fixture plugin (manifest and one skill; no hook, since the smoke cell runs its assertions in place of `claude`, so no hook would run) to the smoke harness's fake config dir, pre-approved in its fake state dir, and assert in `tests/smoke/assert-in-container.sh` that `/root/.claude/plugins.docker/<fixture>` exists, a write there fails, and `/root/.claude/plugins/data/<name>-inline` is a tmpfs. (The smoke harness replaces `claude` with its test entry, so the `--plugin-dir` flag is covered by bats, not here.) Verify by running the smoke cell from CONTRIBUTING.md.
+- [x] 4.3 Smoke: add a fixture plugin (manifest and one skill; no hook, since the smoke cell runs its assertions in place of `claude`, so no hook would run) to the smoke harness's fake config dir, pre-approved in its fake state dir, and assert in `tests/smoke/assert-in-container.sh` that `/run/claude-docker/plugins/<fixture>` exists, a write there fails, and `/root/.claude/plugins/data/<name>-inline` is a tmpfs. (The smoke harness replaces `claude` with its test entry, so the `--plugin-dir` flag is covered by bats, not here.) Verify by running the smoke cell from CONTRIBUTING.md. Done: CI smoke cells pass `plugin-present`, `plugin-ro`, `plugin-data` and `plugin-data-write`, with the data dir in the tmpfs mask set.
 
 ## 5. Behaviour checks on a real session
 
-- [ ] 5.1 With a built image, link a host checkout of a plugin into `~/.claude/plugins.docker/`, approve it, and start `claude-docker --ephemeral --egress-lock --egress-allowlist=<empty>` with no credential flags. Verify `/plugin` lists it, its skill is available, `${CLAUDE_PLUGIN_DATA}` is `/root/.claude/plugins/data/<name>-inline`, and `find /root/.claude/plugins` shows no change on the volume. Record the results in the PR.
+- [x] 5.1 With a built image, link a host checkout of a plugin into `~/.claude/plugins.docker/`, approve it, and start `claude-docker --ephemeral --egress-lock --egress-allowlist=<empty>` with no credential flags. Verify `/plugin` lists it, its skill is available, `${CLAUDE_PLUGIN_DATA}` is `/root/.claude/plugins/data/<name>-inline`, and `find /root/.claude/plugins` shows no change on the volume. Record the results in the PR. Done 14 Dec on macOS with a demo plugin (skill plus SessionStart hook), on the persistent volumes without `--egress-lock`: `/plugin` listed it, the skill answered, the hook wrote to the `-inline` tmpfs, and nothing reached `claude-code-home`. Also checked: no terminal leaves it out, a declined change is not loaded, an approved one is.
 - [ ] 5.2 With the same plugin also enabled through a marketplace in `settings.docker.json`, record which copy Claude Code loads, or whether it warns.
 - [ ] 5.3 In a `--tmux` agent-team session, check whether a teammate has the forwarded plugin. If not, narrow the "Load forwarded plugins" requirement to the lead session before archiving.
 
@@ -42,7 +42,7 @@
 
 ## 7. Checks
 
-- [ ] 7.1 Run the local checks from CONTRIBUTING.md (`shellcheck`, `bats tests/bats`, the smoke cell) and `openspec validate forward-host-plugins --strict`. Verify no new findings compared with `main`.
+- [x] 7.1 Run the local checks from CONTRIBUTING.md (`shellcheck`, `bats tests/bats`, the smoke cell) and `openspec validate forward-host-plugins --strict`. Verify no new findings compared with `main`. Done: 563 bats tests, shellcheck without new findings, the smoke cells in CI, and `openspec validate --strict`.
 
 ## Workflow follow-up
 
