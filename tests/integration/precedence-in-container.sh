@@ -89,12 +89,15 @@ check() {
 # Every CLAUDE_CODE_USE_* switch the bundle knows is either pinned off in the
 # managed settings or listed here as picking no model backend. A Claude Code
 # release that adds a backend fails here until gen_egress_managed_settings
-# pins it, instead of leaving a route the cases below don't cover.
+# pins it, instead of leaving a route the cases below don't cover. The match
+# stops before any following CLAUDE... run or non-name character: since 2.1.346
+# the bundle packs env names into one contiguous uppercase string, and a greedy
+# [A-Z0-9_]+ would swallow that whole blob as one bogus "switch".
 not_backends=" CCR_V2 COWORK_PLUGINS NATIVE_FILE_SEARCH POWERSHELL_TOOL "
 check_switches() {
   local pkg sw n=0
   pkg="$(npm root -g)/@anthropic-ai/claude-code"
-  for sw in $(grep -raohE 'CLAUDE_CODE_USE_[A-Z0-9_]+' "$pkg" | sort -u); do
+  for sw in $(grep -raohP 'CLAUDE_CODE_USE_[A-Z0-9_]+?(?=CLAUDE[A-Z0-9_]|[^A-Z0-9_])' "$pkg" | sort -u); do
     n=$((n + 1))
     case "$not_backends" in *" ${sw#CLAUDE_CODE_USE_} "*) continue ;; esac
     if jq -e --arg k "$sw" '.env[$k] == "0"' "$MANAGED_SETTINGS" >/dev/null; then
