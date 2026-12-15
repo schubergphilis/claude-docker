@@ -52,8 +52,8 @@ See proposal.md for the motivation. Relevant current state:
 - [Approval fatigue: users press `y` without reading] → The prompt lists only what changed since the last approval and marks the files that run code, so a routine update shows a short list. Plants in hook files stand out. Not a full defence; the docs say so.
 - [A forwarded plugin's commands can still reach writable state at run time: `${CLAUDE_PLUGIN_ROOT}/..`, `/workspaces/...`, `npx foo@latest`, Python user site-packages under `/root/.local`] → The read-only copy fixes the plugin's files, not its behaviour. The docs say "read-only files". The volume plants it can reach exist today; approval at least makes the plugin's own code visible.
 - [Plugin hooks see every credential the session's opt-ins expose] → Same as marketplace plugin hooks and `settings.docker.json` hooks today. Approval is what makes forwarded plugins no worse than those, and the security docs state it.
-- [The same plugin is both forwarded and enabled from a marketplace] → Docs tell users to drop the marketplace entries when they switch. Task 4.2 records what Claude Code does with a duplicate name.
-- [Agent-team teammates may not get `--plugin-dir`; re-attaching to an existing `--tmux` session doesn't pick up changes] → Task 4.3 checks teammates. If they lack the plugin, the requirement is narrowed to the lead session and the docs say so.
+- [The same plugin is both forwarded and enabled from a marketplace] → Docs tell users to drop the marketplace entries when they switch. Checked on 15 Dec 2026 (task 5.2): with both, `/plugin` lists only the forwarded copy, once, marked `inline`.
+- [Agent-team teammates may not get `--plugin-dir`; re-attaching to an existing `--tmux` session doesn't pick up changes] → Checked on 15 Dec 2026 (task 5.3): a `--tmux` teammate has the forwarded plugin. Re-attach is documented.
 - [Launch time and disk: large trees are copied and hashed every start, and a session can make a writable checkout huge] → A writable checkout is refused by the workspace check, so the size is under the user's control. Docs note the cost next to the existing 3 s per 500 files.
 
 ## Migration Plan
