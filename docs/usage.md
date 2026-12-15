@@ -222,7 +222,7 @@ Nothing on the host is affected, since the mount is read-only. Restart the sessi
 
 **Caveats:**
 
-- The overlay only applies to workspaces whose `.git` is a real directory (the main repo). If you mount only a worktree without its main repo, no overlay is created for it. Mount the main repo alongside if you need bidirectional worktree work.
+- The overlay only applies to workspaces whose `.git` is a real directory (the main repo). If you mount only a worktree without its main repo, no config or hooks overlay is created for it: git works there through the read-only mount offered above, but can't commit. Mount the main repo alongside to work in the worktree read-write.
 - Relative paths assume the worktree's location relative to the repo's `.git/` is the same in both environments. Nested layouts (e.g. `<repo>/.claude/worktrees/<name>`) always satisfy this; moving a worktree to a totally different parent dir breaks both relative and absolute setups.
 
 ## Networks without DNS

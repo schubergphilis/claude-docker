@@ -1844,7 +1844,7 @@ stage_worktree_gitdirs() {
       esac
       echo "claude-docker: mounting '$common' read-only for ${CONTAINER_PATHS[$i]}: git status, log and diff work there; commit on the host" >&2
     else
-      echo "claude-docker: warning: not mounting '$common': it changed since startup or holds a symlink, so git won't work in ${CONTAINER_PATHS[$i]}" >&2
+      echo "claude-docker: warning: could not prepare the read-only mount of '$common' (it changed since startup, holds a symlink, or its config couldn't be read), so git won't work in ${CONTAINER_PATHS[$i]}" >&2
     fi
     m=$((m + 1))
   done

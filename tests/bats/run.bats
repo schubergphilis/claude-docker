@@ -941,7 +941,7 @@ EOF
   setup_worktree_gitdirs "$WS"
   CLAUDE_DOCKER_WORKTREE_GITDIR=ro worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
   [ -z "$(gitdir_mounts)" ]
-  grep -q "warning: not mounting '$MAIN/.git'" "$BATS_TEST_TMPDIR/err"
+  grep -q "warning: could not prepare the read-only mount of '$MAIN/.git'" "$BATS_TEST_TMPDIR/err"
 }
 
 @test "stage_worktree_gitdirs: a symlinked objects directory mounts nothing" {
