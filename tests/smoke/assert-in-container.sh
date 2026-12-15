@@ -208,11 +208,11 @@ check_security() {
 }
 
 # ---------------------------------------------------------------------------
-# 3. PATH ordering and the exported Go environment
+# 3. PATH ordering
 # ---------------------------------------------------------------------------
 
 # Index of an entry in the colon-separated PATH, or -1 when absent. Matches
-# whole entries only, so /root/go/bin never matches inside /root/go/bin/foo.
+# whole entries only, so /root/.local/bin never matches inside /root/.local/bin/foo.
 path_index() {
   local want="$1" i=0 entry
   local IFS=:
@@ -245,31 +245,21 @@ assert_path_before() {
 check_path_order() {
   # The image PATH survives the privilege drop — entrypoint.sh execs
   # `runuser -u claude` (not -l), so what this script sees IS the shipped
-  # ordering. /root is the persistent claude-code-root volume, so both
-  # /root/.local/bin (pip --user / uv tool install prefix) and /root/go/bin
-  # (GOPATH default, `go install` target) are agent-writable and survive the
-  # session. Neither may precede a system path: a binary one session leaves
-  # there must not shadow git/gh/aws on a later run, in an unrelated workspace.
+  # ordering. /root is the persistent claude-code-root volume, so
+  # /root/.local/bin (pip --user / uv tool install prefix) is agent-writable and
+  # survives the session. It may not precede a system path: a binary one session
+  # leaves there must not shadow git/gh/aws on a later run, in an unrelated
+  # workspace.
   # /usr/bin stands in for "the system paths" — it is where git and gh live.
-  assert_path_before /usr/local/go/bin /usr/bin
   assert_path_before /usr/bin /root/.local/bin
-  assert_path_before /usr/bin /root/go/bin
 
   # And the resolution actually lands on the system copy, not merely earlier in
   # a string — this is the invariant the ordering exists to buy.
   assert_eq "path-git-resolves-system" "$(command -v git)" "/usr/bin/git"
-
-  # Go environment exported by the image (ENV), so it holds for docker run,
-  # docker exec, and non-login shells alike rather than relying on `go env`
-  # defaults. Spelled against a literal /root: Docker does not define HOME at
-  # build time.
-  assert_eq "GOROOT=/usr/local/go" "${GOROOT:-}" "/usr/local/go"
-  assert_eq "GOPATH=/root/go" "${GOPATH:-}" "/root/go"
-  assert_eq "GOBIN=/root/go/bin" "${GOBIN:-}" "/root/go/bin"
 }
 
 # ---------------------------------------------------------------------------
-# 3b. git ownership check — only the workspaces run.sh vouched for are trusted
+# 3a. git ownership check — only the workspaces run.sh vouched for are trusted
 # ---------------------------------------------------------------------------
 
 # Print "ok" when git opens the repo at $1, else git's error. The remaining
@@ -350,6 +340,29 @@ check_git_config_ro() {
     fail "git-config-ro: an in-place write to .git/config succeeded"
   else
     pass "git-config-ro: an in-place write to .git/config refused"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 3d. Repo hooks are read-only (#308): run.sh mounts a copy of the workspace
+#     repo's .git/hooks :ro, so a hook planted here can't run on the host.
+#     Under --ro the workspace itself is read-only and gets no hooks mount;
+#     the write must fail either way.
+# ---------------------------------------------------------------------------
+
+check_git_hooks_ro() {
+  local ws="${WORKSPACE:-/workspaces/smoke}"
+  if [ "${EXPECT_RO:-0}" = "1" ]; then
+    pass "git-hooks-ro: no hooks mount check (EXPECT_RO=1, workspace is :ro)"
+  else
+    assert_eq "git-hooks-ro: hooks mounted read-only" \
+      "$(awk -v p="$ws/.git/hooks" '$5 == p { split($6, o, ","); print o[1] }' "$PROC_MOUNTINFO")" "ro"
+  fi
+  if (printf '#!/bin/sh\nexit 0\n' >"$ws/.git/hooks/post-checkout") 2>/dev/null; then
+    rm -f "$ws/.git/hooks/post-checkout"
+    fail "git-hooks-ro: writing a hook succeeded"
+  else
+    pass "git-hooks-ro: writing a hook refused"
   fi
 }
 
@@ -611,10 +624,12 @@ check_api() {
 # the cell. Presence checks alone can't catch a dropped glab/tfe mask on a fresh
 # volume — the path is empty either way.
 check_mask_set() {
-  local expected="" actual optins=",${EXPECT_OPTINS:-},"
+  # Claude Code's per-session records stay per container, --ephemeral too
+  # (persistent-session-storage).
+  local expected="/root/.claude/sessions" actual optins=",${EXPECT_OPTINS:-},"
   if [ "${EXPECT_EPHEMERAL:-0}" = "0" ]; then
     # smoke never passes --gh, so the gh mask is always on.
-    expected="/root/.config/gh"
+    expected="$expected /root/.config/gh"
     case "$optins" in *,glab,*) ;; *) expected="$expected /root/.config/glab-cli" ;; esac
     case "$optins" in *,tfe,*)  ;; *) expected="$expected /root/.terraform.d" ;; esac
     case "$optins" in *,az,*)   ;; *) expected="$expected /root/.azure" ;; esac
@@ -938,6 +953,7 @@ main() {
   check_path_order
   check_git_trust
   check_git_config_ro
+  check_git_hooks_ro
   check_workspace_write
   check_credentials
   check_aws_state_masking

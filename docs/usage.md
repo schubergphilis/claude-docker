@@ -89,6 +89,20 @@ Sessions are listed per container path, `/workspaces/<basename>` of the first wo
 
 Conversation history persists in the shared `claude-code-home` volume. Under `--ephemeral` it doesn't, so there is nothing to resume.
 
+### Concurrent sessions
+
+Each container gets its own `~/.claude/sessions`, the directory where Claude Code keeps a record for each running session. PIDs come from each container's own PID namespace, so in a shared directory two sessions would overwrite each other's record (#306). This works around a Claude Code bug, records keyed by PID ([anthropics/claude-code#108495](https://github.com/anthropics/claude-code/issues/108495)), and can go once Claude Code keys them by session ID. As a result, Claude Code in one container can't see the sessions running in others: it doesn't warn about a conversation that is live elsewhere, and session names can repeat across containers.
+
+`claude-docker` makes up for that with its own session registry in the `claude-code-home` volume. While a session runs, its container copies the record to `~/.claude/sessions.d/<container-id>/`, under Claude Code's own filename (`<pid>.json` today), every 2 seconds:
+
+- `.heartbeat.json` next to the records holds `{"v":1,"container":"<container-id>","ts":<unix seconds>}`. Treat a directory whose `ts` is more than 10 seconds old as gone, and one whose `ts` isn't a plain integer or is in the future as having no heartbeat: any session can write it. The next container to start deletes directories over a minute old.
+- Only records whose process is alive are copied. The `.key` files beside them, which hold peer-messaging tokens, stay in the container.
+- The format is internal and best-effort: read it, for a dashboard say, but don't lock on it. A tool that listed `~/.claude/sessions/` should read `~/.claude/sessions.d/*/*.json` instead.
+
+The registry also guards resuming. A session started with `-- --continue` refuses to start when a session in another container is live in the same working directory, since `--continue` would likely pick that conversation. `-- --resume <session-id>` refuses when that session is live elsewhere. Two sessions writing one transcript corrupt it. To start anyway, add `--fork-session` (a new conversation from the old one) or set `CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1`. The guard can't check `--resume` without an ID (the picker), and two containers that start at the same moment can both pass it. It compares container paths: `~/a/api` and `~/b/api` both mount at `/workspaces/api`, so a live session in one blocks `--continue` in the other. Claude Code files conversations by that same path, so `--continue` would indeed pick that conversation.
+
+`--no-session-registry` turns off the registry and, with it, the guard. `--ephemeral` sessions have neither.
+
 ## Host config parity
 
 On every run, these items are copied at start and the copies are mounted read-only into the container at the equivalent `/root/.claude/` path:
@@ -193,7 +207,19 @@ To convert pre-existing absolute-path worktrees, ask Claude to run `git worktree
 
 `claude-docker` prints a line about this at start, and tells Claude the same, so it doesn't try to fix the errors.
 
-This keeps your repo config as you left it. It is not a security boundary: the rest of `.git` stays writable, and hooks or a nested repository's config can still run code on the host. See [Threat model](security.md#threat-model).
+**Repo hooks are read-only in a session.** A hook written to `.git/hooks` would run on your host the next time you run git there, with your SSH agent and signing keys. So for each read-write workspace whose `.git` is a directory, `claude-docker` copies `.git/hooks` at start and mounts the copy read-only over it. Existing hooks still run in the container, and the session can't add, change or remove one through that workspace. In practice:
+
+- Hook installers fail in a session: `pre-commit install`, or a `prepare` script that writes `.git/hooks`. Install hooks on the host; the next session copies them. (Husky v9 sets `core.hooksPath` instead, which the read-only repo config already refuses.)
+- A hook you add on the host during a session shows up in the next one.
+- A repo with no `.git/hooks` gets an empty one, created on the host as you, so the container engine doesn't create it owned by root.
+- A hook that is a symlink into the repo (`pre-commit -> ../../scripts/pre-commit`, or an absolute path inside the workspace) is kept as a link, pointing at the same file in the container, so it runs the repo's current script. A link to a file outside the workspace is left out with a warning at start: that file isn't in the container.
+- A `.git/hooks` that is a symlink is not followed: that workspace gets no read-only hooks, and `claude-docker` warns at start.
+- A repo that is also reachable through another read-write workspace, such as `claude-docker ~/git/repo ~/git`, keeps writable hooks under that other path (`/workspaces/git/repo/.git/hooks`). Pass the repo on its own, or the parent with `--ro`, when that matters.
+- A read-only workspace (`--ro`, `--ro=PATH`) is left alone, since it is read-only already.
+
+`claude-docker` prints a line about this at start, and tells Claude the same.
+
+This keeps your repo config and hooks as you left them in the common case. It is a guardrail, not a security boundary: the rest of `.git` stays writable, and a submodule's hooks or config, a nested repository, or the same repo reached through a parent workspace can still run code on the host. Making whole workspaces read-only would close those routes, but at too high a cost for everyday use; use `--ro` where a repo is untrusted. See [Threat model](security.md#threat-model).
 
 **Fallback — `git worktree repair` (no flag):** ask Claude to run it, or type `! git worktree repair`.
 
@@ -260,5 +286,50 @@ CLAUDE_DOCKER_IMAGE="$IMAGE" exec claude-docker "$@"
 ```
 
 The child Dockerfile uses `FROM claude-code:local` (locally-built tag) — assumes the base has been built once on the host. Every wrapper flag (`--aws`, `--gh`, `--ephemeral`, `--ro`, `--iterm`, …) keeps working because the child script just exec's into this one with a different image tag.
+
+### Example: Go
+
+Go is not in the base image: a project's language runtimes are fetched per project or go in a child image. This child image installs a pinned Go toolchain the way the base image once did, from the official `go.dev` tarball with its sha256 checked at build time:
+
+```dockerfile
+# .claude-docker/Dockerfile
+FROM claude-code:local
+
+# Keep this block above your frequently edited RUN and COPY lines, so the
+# Go download stays in the build cache.
+#
+# Bump the version and both hashes together. Take each sha256 from
+# https://go.dev/dl/ and confirm it equals the hash of a tarball you downloaded
+# yourself, ideally from another network: neither source alone is independent.
+ARG GO_VERSION=1.26.11
+ARG GO_SHA256_AMD64=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+ARG GO_SHA256_ARM64=6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+RUN ARCH=$(dpkg --print-architecture); \
+    case "$ARCH" in \
+      amd64) SHA="${GO_SHA256_AMD64}" ;; \
+      arm64) SHA="${GO_SHA256_ARM64}" ;; \
+      *) echo "Unsupported arch for go: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tar.gz \
+ && echo "${SHA}  /tmp/go.tar.gz" | sha256sum -c - \
+ && tar -C /usr/local -xzf /tmp/go.tar.gz \
+ && rm /tmp/go.tar.gz \
+ && rm -rf /usr/local/go/api /usr/local/go/test \
+ && find /usr/local/go/src -type d -name testdata -prune -exec rm -rf {} + \
+ && /usr/local/go/bin/go version
+
+# /usr/local/go/bin is root-owned, so it goes first: the pinned `go` wins over
+# anything in /root/.local/bin. /root/go/bin is on the persistent
+# claude-code-root volume and agent-writable, so it goes last, after the system
+# paths: a binary left there must not shadow git, gh or aws on a later run.
+ENV GOROOT=/usr/local/go \
+    GOPATH=/root/go \
+    GOBIN=/root/go/bin \
+    PATH="/usr/local/go/bin:${PATH}:/root/go/bin"
+```
+
+The PATH order covers binary shadowing only: the Go module cache (`GOPATH`) and Go's config file (`GOENV`, under `/root/.config/go`) live on the same persistent volume, as the rc files in the [threat model](security.md#threat-model) do. A child image can add `GOTOOLCHAIN=local` and `GOENV=off` to its `ENV` so a planted toolchain or `go env` file cannot take effect; the module cache itself stays on the volume (`go mod verify` checks it).
+
+The pin and its upkeep are the child image's: the base image no longer tracks Go releases or scans for Go CVEs. With `GOTOOLCHAIN` at its default `auto`, a `go.mod` that asks for a newer Go downloads that toolchain at runtime; set `GOTOOLCHAIN=local` to refuse it ([Go toolchains](https://go.dev/doc/toolchain)).
 
 Any extra package managers a child image installs (rustup, go, ruby, etc.) _add_ to the runtime code-fetch surface noted under [Threat model](security.md#threat-model) — they don't replace the existing `npx`/`pnpm dlx`/`uvx` primitives.

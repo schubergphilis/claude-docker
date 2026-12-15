@@ -20,7 +20,7 @@ setup() {
     CLAUDE_DOCKER_ADD_HOSTS CLAUDE_DOCKER_TMUX CLAUDE_DOCKER_TEST_ENTRY CLAUDE_DOCKER_FLAGS \
     ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_DOCKER_GLAB_UPSTREAM XDG_STATE_HOME \
     CLAUDE_DOCKER_EGRESS_PROXY_IMAGE CLAUDE_DOCKER_EGRESS_ALLOWLIST CLAUDE_DOCKER_GH_UPSTREAM \
-    CLAUDE_DOCKER_HOST_PATHS
+    CLAUDE_DOCKER_HOST_PATHS CLAUDE_DOCKER_ALLOW_SHARED_SESSION
   # Computed when run.sh was sourced, before HOME moved above.
   EGRESS_LOG_DIR="$HOME/.local/state/claude-docker/egress"
   RUNTIME=docker
@@ -2425,7 +2425,8 @@ approve_plugins() {
   SEEN_NAMES=(repo lib) SEEN_PATHS=("$WS" "$BATS_TEST_TMPDIR/lib")
   run --separate-stderr stage_git_overlays
   [ "$status" -eq 0 ]
-  [ "$stderr" = "claude-docker: repo config (.git/config) is read-only in the container; push with 'git push origin HEAD' (-u can't save tracking) and change repo config on the host" ]
+  [ "$stderr" = "claude-docker: repo config (.git/config) is read-only in the container; push with 'git push origin HEAD' (-u can't save tracking) and change repo config on the host
+claude-docker: repo hooks (.git/hooks) are read-only in the container; install or change hooks on the host" ]
   stage_git_overlays 2>/dev/null
   [ "$GIT_CONFIG_RO" = 1 ]
   [ "$(grep -c -- '/.git/config:ro$' < <(lines_of "${MOUNT_ARGS[@]}"))" = 2 ]
@@ -2439,6 +2440,7 @@ approve_plugins() {
   [ -z "$stderr" ]
   stage_git_overlays
   [ "$GIT_CONFIG_RO" = 0 ]
+  [ "$GIT_HOOKS_RO" = 0 ]
 }
 
 @test "stage_git_overlays: a symlinked .git/config is skipped" {
@@ -2446,9 +2448,9 @@ approve_plugins() {
   mkdir -p "$stage" "$WS/.git"
   ln -s /etc/hostname "$WS/.git/config"
   SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
-  stage_git_overlays
+  stage_git_overlays 2>/dev/null
   [ ! -e "$stage/git-config-repo" ]
-  [ "${#MOUNT_ARGS[@]}" -eq 0 ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/.git/config:ro"* ]]
 }
 
 @test "stage_git_overlays: a refused .git/config warns; no repo stays quiet" {
@@ -2458,7 +2460,8 @@ approve_plugins() {
   SEEN_NAMES=(repo norepo) SEEN_PATHS=("$WS" "$BATS_TEST_TMPDIR/norepo")
   run --separate-stderr stage_git_overlays
   [ "$status" -eq 0 ]
-  [ "$stderr" = "claude-docker: no .git/config overlay for $WS: it is a symlink, or changed while being read; git in the container uses the host file" ]
+  [[ "$stderr" == "claude-docker: no .git/config overlay for $WS: it is a symlink, or changed while being read; git in the container uses the host file"$'\n'* ]]
+  [[ "$stderr" != *"norepo"* ]]
 }
 
 @test "stage_git_overlays: a stage write error stops the launch, without the symlink warning" {
@@ -2494,6 +2497,233 @@ approve_plugins() {
   stage_git_overlays
   ! grep -q autocrlf "$stage/git-config-repo"
   ! grep -q alias "$stage/git-config-repo"
+}
+
+# --- stage_git_overlays: read-only .git/hooks (#308) ---
+
+@test "git hooks: copied and mounted read-only, executable bit kept" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  printf '#!/bin/sh\nexit 0\n' >"$WS/.git/hooks/pre-commit"
+  chmod 755 "$WS/.git/hooks/pre-commit"
+  echo sample >"$WS/.git/hooks/pre-push.sample"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/git-hooks-repo:/workspaces/repo/.git/hooks:ro"* ]]
+  cmp "$WS/.git/hooks/pre-commit" "$stage/git-hooks-repo/pre-commit"
+  [ -x "$stage/git-hooks-repo/pre-commit" ]
+  cmp "$WS/.git/hooks/pre-push.sample" "$stage/git-hooks-repo/pre-push.sample"
+}
+
+@test "git hooks: a missing hooks dir is created empty on the host and mounted" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ -d "$WS/.git/hooks" ] && [ ! -L "$WS/.git/hooks" ] && [ -O "$WS/.git/hooks" ]
+  [ -z "$(ls -A "$WS/.git/hooks")" ]
+  [ -d "$stage/git-hooks-repo" ] && [ -z "$(ls -A "$stage/git-hooks-repo")" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"/workspaces/repo/.git/hooks:ro"* ]]
+}
+
+@test "git hooks: a symlinked hooks dir is refused with a warning, its target not copied" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git" "$BATS_TEST_TMPDIR/elsewhere"
+  echo secret >"$BATS_TEST_TMPDIR/elsewhere/key"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$WS/.git/hooks"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 0 ]
+  [ "$stderr" = "claude-docker: no read-only .git/hooks for $WS: could not copy it; hooks there stay writable in the container" ]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 0 ]
+  [ ! -e "$stage/git-hooks-repo" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/.git/hooks"* ]]
+}
+
+@test "git hooks: a link inside hooks that leaves it is not copied" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  echo secret >"$BATS_TEST_TMPDIR/secret"
+  ln -s "$BATS_TEST_TMPDIR/secret" "$WS/.git/hooks/post-checkout"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ ! -e "$stage/git-hooks-repo/post-checkout" ] && [ ! -L "$stage/git-hooks-repo/post-checkout" ]
+}
+
+@test "git hooks: a relative link into the workspace is kept as a link, never read" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks/pre-commit.d" "$WS/scripts"
+  printf '#!/bin/sh\nexit 0\n' >"$WS/scripts/pre-commit"
+  ln -s ../../scripts/pre-commit "$WS/.git/hooks/pre-commit"
+  ln -s ../../../scripts/pre-commit "$WS/.git/hooks/pre-commit.d/lint"
+  ln -s ../shared-hook "$WS/.git/hooks/post-merge"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [[ "$stderr" != *"skipping"* ]]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit")" = ../../scripts/pre-commit ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit.d/lint")" = ../../../scripts/pre-commit ]
+  [ "$(readlink "$stage/git-hooks-repo/post-merge")" = ../shared-hook ]
+}
+
+@test "git hooks: a relative link out of the workspace is skipped with a warning" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks/pre-commit.d"
+  echo secret >"$BATS_TEST_TMPDIR/secret"
+  ln -s ../../../secret "$WS/.git/hooks/pre-commit"
+  ln -s ../../../../secret "$WS/.git/hooks/pre-commit.d/lint"
+  ln -s ../../scripts/../../secret "$WS/.git/hooks/post-merge"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"skipping $WS/.git/hooks/pre-commit: a symlink to ../../../secret, outside the copied directory"* ]]
+  [[ "$stderr" == *"skipping $WS/.git/hooks/pre-commit.d/lint: a symlink"* ]]
+  [[ "$stderr" == *"skipping $WS/.git/hooks/post-merge: a symlink"* ]]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ ! -L "$stage/git-hooks-repo/pre-commit" ] && [ ! -e "$stage/git-hooks-repo/pre-commit" ]
+  [ ! -L "$stage/git-hooks-repo/pre-commit.d/lint" ]
+  [ ! -L "$stage/git-hooks-repo/post-merge" ]
+  ! grep -rq secret "$stage/git-hooks-repo"
+}
+
+@test "git hooks: an absolute link into the workspace is rewritten to its mount" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks/pre-commit.d" "$WS/scripts"
+  printf '#!/bin/sh\nexit 0\n' >"$WS/scripts/pre-commit"
+  ln -s "$WS/scripts/pre-commit" "$WS/.git/hooks/pre-commit"
+  ln -s "$WS/scripts/pre-commit" "$WS/.git/hooks/pre-commit.d/lint"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit")" = /workspaces/repo/scripts/pre-commit ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit.d/lint")" = /workspaces/repo/scripts/pre-commit ]
+}
+
+@test "git hooks: an absolute link that only looks like it is in the workspace is skipped" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks" "$WS/scripts"
+  echo secret >"$BATS_TEST_TMPDIR/secret"
+  ln -s "$WS/scripts/../../secret" "$WS/.git/hooks/pre-commit"
+  ln -s "$WS/./scripts/x" "$WS/.git/hooks/post-merge"
+  ln -s "$WS-other/scripts/x" "$WS/.git/hooks/post-checkout"
+  ln -s "$WS" "$WS/.git/hooks/pre-push"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ -z "$(ls -A "$stage/git-hooks-repo")" ]
+}
+
+@test "copy_git_hooks: a stage write error returns 2, without the read warning" {
+  [ "$(id -u)" != 0 ] || skip "root can write a read-only directory"
+  mkdir -p "$WS/.git/hooks" "$BATS_TEST_TMPDIR/copy"
+  echo hook >"$WS/.git/hooks/pre-commit"
+  chmod 500 "$BATS_TEST_TMPDIR/copy"
+  run --separate-stderr copy_git_hooks "$WS" "$BATS_TEST_TMPDIR/copy" /workspaces/repo
+  chmod 700 "$BATS_TEST_TMPDIR/copy" 2>/dev/null || true
+  [ "$status" -eq 2 ]
+  [[ "$stderr" != *"changed while being read"* ]]
+}
+
+@test "git hooks: a stage write error in the copy stops the launch, without the warning" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  copy_git_hooks() { return 2; }
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 1 ]
+  [[ "$stderr" != *"no read-only .git/hooks"* ]]
+}
+
+@test "git hooks: a refused copy warns and mounts nothing" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  copy_git_hooks() { return 1; }
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 0 ]
+  [ "$stderr" = "claude-docker: no read-only .git/hooks for $WS: could not copy it; hooks there stay writable in the container" ]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 0 ]
+  [ ! -e "$stage/git-hooks-repo" ]
+}
+
+@test "copy_tree_nofollow: a stage write error returns 2 through nested directories" {
+  [ "$(id -u)" != 0 ] || skip "root can write a read-only directory"
+  mkdir -p "$BATS_TEST_TMPDIR/src/a/b" "$BATS_TEST_TMPDIR/dst/a/b"
+  echo x >"$BATS_TEST_TMPDIR/src/a/b/f"
+  chmod 500 "$BATS_TEST_TMPDIR/dst/a/b"
+  run copy_tree_nofollow "$BATS_TEST_TMPDIR/src" "$BATS_TEST_TMPDIR/dst" 0 0
+  chmod 700 "$BATS_TEST_TMPDIR/dst/a/b" 2>/dev/null || true
+  [ "$status" -eq 2 ]
+}
+
+@test "git hooks: a .git link, a .git pointer file and a read-only workspace get none" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$BATS_TEST_TMPDIR/elsewhere/hooks" "$BATS_TEST_TMPDIR/wt" "$BATS_TEST_TMPDIR/ro/.git"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$WS/.git"
+  echo "gitdir: $BATS_TEST_TMPDIR/elsewhere" >"$BATS_TEST_TMPDIR/wt/.git"
+  SEEN_NAMES=(repo wt ro) SEEN_PATHS=("$WS" "$BATS_TEST_TMPDIR/wt" "$BATS_TEST_TMPDIR/ro") SEEN_RO=("" "" 1)
+  run --separate-stderr stage_git_overlays
+  [[ "$stderr" != *"hooks"* ]]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/ro/.git/hooks" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/.git/hooks"* ]]
+}
+
+@test "copy_git_hooks: never copies through a .git swapped for a link mid-copy" {
+  sec="$BATS_TEST_TMPDIR/sec"
+  mkdir -p "$sec/hooks" "$WS/.git/hooks"
+  echo key >"$sec/hooks/pre-commit"
+  echo own >"$WS/.git/hooks/pre-commit"
+  # As for the .git/config race below: rename .git aside and back (same inode).
+  (
+    cd "$WS" || exit 1
+    while :; do
+      mv .git .git.keep && ln -s "$sec" .git
+      rm .git && mv .git.keep .git
+    done
+  ) 3>&- &
+  SWAPPER=$!
+  local leaks=0 copies=0 tries=0
+  while { [ "$tries" -lt 300 ] || [ "$copies" -lt 5 ]; } && [ "$tries" -lt 3000 ]; do
+    tries=$((tries + 1))
+    rm -rf "$BATS_TEST_TMPDIR/copy"
+    if copy_git_hooks "$WS" "$BATS_TEST_TMPDIR/copy" 2>/dev/null; then
+      copies=$((copies + 1))
+      ! grep -rq key "$BATS_TEST_TMPDIR/copy" || leaks=$((leaks + 1))
+    fi
+  done
+  kill "$SWAPPER"; wait "$SWAPPER" 2>/dev/null || true
+  echo "# hooks .git swap: copies=$copies/$tries leaks=$leaks" >&3
+  [ "$leaks" -eq 0 ] && [ "$copies" -gt 0 ]
+}
+
+@test "repo hooks note: follows the repo config note in the one flag" {
+  GIT_CONFIG_RO=1 GIT_HOOKS_RO=1
+  CONTAINER_PATHS=(/workspaces/a) SEEN_SHOWN=(/home/me/a) SEEN_RO=("")
+  CLAUDE_FLAGS=(--append-system-prompt "mine")
+  build_cmd
+  [ "$(grep -c -- '^--append-system-prompt$' < <(printf '%s\n' "${CMD[@]}"))" = 1 ]
+  run append_values
+  [[ "$output" == "# Repository config (claude-docker)"$'\n'* ]]
+  [[ "$output" == *"on the host."$'\n\n'"# Repository hooks (claude-docker)"$'\n'* ]]
+  [[ "$output" == *'`pre-commit install`'* ]]
+  [[ "$output" == *"on the host."$'\n\n'"mine"$'\n--' ]]
+}
+
+@test "repo hooks note: absent without a hooks mount" {
+  GIT_CONFIG_RO=1
+  CONTAINER_PATHS=(/workspaces/a) SEEN_SHOWN=(/home/me/a) SEEN_RO=("")
+  CLAUDE_FLAGS=()
+  build_cmd
+  run append_values
+  [[ "$output" != *"Repository hooks"* ]]
 }
 
 # --- cat_nofollow / link_stays_inside ---
@@ -2810,10 +3040,78 @@ append_values() {
 
 # --- build_volume_mounts ---
 
-@test "build_volume_mounts: --ephemeral mounts no volumes or masks" {
+@test "build_volume_mounts: --ephemeral mounts no volumes or masks, only the sessions tmpfs" {
   EPHEMERAL=1
   build_volume_mounts
-  [ "${#MOUNT_ARGS[@]}" -eq 0 ]
+  [ "${MOUNT_ARGS[*]}" = "--tmpfs /root/.claude/sessions:mode=0700" ]
+}
+
+@test "build_volume_mounts: session records get a per-container tmpfs" {
+  build_volume_mounts
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *$'--tmpfs\n/root/.claude/sessions:mode=0700'* ]]
+}
+
+# --- build_session_env ---
+
+UUID=0b4e6c1a-2f3d-4e5a-9b8c-7d6e5f4a3b2c
+
+@test "build_session_env: registry on by default, no guard without a resume flag" {
+  CLAUDE_FLAGS=(--model opus)
+  build_session_env
+  [ "${ENV_ARGS[*]}" = "-e TERM -e COLORTERM -e CLAUDE_DOCKER_SESSION_REGISTRY=1" ]
+}
+
+@test "build_session_env: --continue and -c guard on the working directory" {
+  for f in --continue -c; do
+    ENV_ARGS=() CLAUDE_FLAGS=("$f")
+    build_session_env
+    [ "${ENV_ARGS[*]}" = "-e CLAUDE_DOCKER_SESSION_REGISTRY=1 -e CLAUDE_DOCKER_RESUME_GUARD=continue" ]
+  done
+}
+
+@test "build_session_env: --resume with a session ID guards on that ID" {
+  for flags in "--resume $UUID" "-r $UUID" "--resume=$UUID"; do
+    ENV_ARGS=()
+    read -ra CLAUDE_FLAGS <<<"$flags"
+    build_session_env
+    [ "${ENV_ARGS[*]}" = "-e CLAUDE_DOCKER_SESSION_REGISTRY=1 -e CLAUDE_DOCKER_RESUME_GUARD=resume:$UUID" ]
+  done
+}
+
+@test "build_session_env: --resume without an ID or with a search term sets no guard" {
+  for flags in "--resume" "--resume auth-bug" "-r --model opus"; do
+    ENV_ARGS=()
+    read -ra CLAUDE_FLAGS <<<"$flags"
+    build_session_env
+    [ "${ENV_ARGS[*]}" = "-e CLAUDE_DOCKER_SESSION_REGISTRY=1" ]
+  done
+}
+
+@test "build_session_env: --fork-session sets no guard" {
+  CLAUDE_FLAGS=(--continue --fork-session)
+  build_session_env
+  [[ "${ENV_ARGS[*]}" != *RESUME_GUARD* ]]
+}
+
+@test "build_session_env: CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1 sets no guard" {
+  CLAUDE_FLAGS=(--continue)
+  CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1 build_session_env
+  [[ "${ENV_ARGS[*]}" == *SESSION_REGISTRY=1* ]]
+  [[ "${ENV_ARGS[*]}" != *RESUME_GUARD* ]]
+}
+
+@test "build_session_env: --no-session-registry and --ephemeral set neither" {
+  for f in "WITH_SESSION_REGISTRY=0 EPHEMERAL=0" "WITH_SESSION_REGISTRY=1 EPHEMERAL=1"; do
+    ENV_ARGS=() CLAUDE_FLAGS=(--continue)
+    eval "$f"
+    build_session_env
+    [ "${#ENV_ARGS[@]}" -eq 0 ]
+  done
+}
+
+@test "parse_args: --no-session-registry turns the registry off" {
+  parse_args --no-session-registry
+  [ "$WITH_SESSION_REGISTRY" = "0" ]
 }
 
 @test "build_volume_mounts: masks every credential dir with no opt-ins" {
@@ -2939,8 +3237,8 @@ YML
 
 @test "mount_dests: lists every -v and --tmpfs destination, colon-separated" {
   MOUNT_ARGS=(-v claude-code-root:/root --tmpfs /root/.azure -v "C:/Users/me/x:/root/.claude/skills:ro"
-    --network net -v "/h/ws:/workspaces/my repo" --add-host a:1.2.3.4)
-  [ "$(mount_dests)" = "/root:/root/.azure:/root/.claude/skills:/workspaces/my repo" ]
+    --network net -v "/h/ws:/workspaces/my repo" --add-host a:1.2.3.4 --tmpfs /root/.claude/sessions:mode=0700)
+  [ "$(mount_dests)" = "/root:/root/.azure:/root/.claude/skills:/workspaces/my repo:/root/.claude/sessions" ]
 }
 
 @test "run_container: passes the mount destinations for the entrypoint to check" {
