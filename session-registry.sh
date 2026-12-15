@@ -30,6 +30,7 @@ SESSIONS_DIR=/root/.claude/sessions
 REGISTRY_DIR=/root/.claude/sessions.d
 REGISTRY_INTERVAL=2
 REGISTRY_PRUNE_AGE=60
+REGISTRY_CLOCK_SKEW=5
 
 # The container ID: the hostname docker and podman give a container by default.
 registry_id() {
@@ -42,9 +43,13 @@ registry_id() {
 }
 
 # Delete sibling directories of containers that are gone: a heartbeat older
-# than REGISTRY_PRUNE_AGE, or no heartbeat and a directory that old. Safe
-# against concurrent starts: a live container rewrites its heartbeat every
-# REGISTRY_INTERVAL seconds, far inside the age.
+# than REGISTRY_PRUNE_AGE, or no usable heartbeat and a directory that old.
+# Safe against concurrent starts: a live container rewrites its heartbeat
+# every REGISTRY_INTERVAL seconds, far inside the age. Any session can write
+# a heartbeat, so its ts must be a plain integer no later than now plus a
+# little clock skew: anything else (1e30 would abort the arithmetic, a future
+# ts would never age) counts as no heartbeat. The jq read is under a timeout
+# against a heartbeat swapped for a FIFO.
 registry_prune() {
   local own=$1 now d ts mtime
   now=$(date +%s)
@@ -54,9 +59,9 @@ registry_prune() {
     [ "${d##*/}" = "$own" ] && continue
     ts=""
     if [ -f "$d/.heartbeat.json" ] && [ ! -L "$d/.heartbeat.json" ]; then
-      ts=$(jq -r 'select(type == "object") | .ts | numbers | floor' "$d/.heartbeat.json" 2>/dev/null) || ts=""
+      ts=$(timeout 2 jq -r 'select(type == "object") | .ts | numbers | floor' "$d/.heartbeat.json" 2>/dev/null) || ts=""
     fi
-    if [ -z "$ts" ]; then
+    if ! [[ $ts =~ ^[0-9]{1,10}$ ]] || [ "$ts" -gt $((now + REGISTRY_CLOCK_SKEW)) ]; then
       mtime=$(stat -c %Y "$d" 2>/dev/null) || continue
       ts=$mtime
     fi
@@ -99,7 +104,8 @@ registry_sync() {
     pid=$(record_pid "$f") || continue
     kill -0 "$pid" 2>/dev/null || continue
     keep[$name]=1
-    cmp -s "$f" "$dst/$name" && continue
+    # Under a timeout: a FIFO planted at the copy would block cmp for good.
+    timeout 2 cmp -s "$f" "$dst/$name" && continue
     registry_write "$dst/$name" <"$f" || true
   done
   for f in "$dst"/*.json; do

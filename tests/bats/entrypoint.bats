@@ -487,6 +487,25 @@ guard_setup() {
   [ "$status" -eq 0 ]
 }
 
+@test "resume_guard: a malformed or future heartbeat ts is skipped, not fatal" {
+  guard_setup
+  local d
+  for d in huge future; do
+    mkdir -p "$REGISTRY_DIR/$d"
+    printf '{"sessionId":"s1","cwd":"%s"}\n' "$PWD" >"$REGISTRY_DIR/$d/1204.json"
+  done
+  printf '{"v":1,"container":"huge","ts":1e30}\n' >"$REGISTRY_DIR/huge/.heartbeat.json"
+  printf '{"v":1,"container":"future","ts":%s}\n' "$(( $(date +%s) + 3600 ))" >"$REGISTRY_DIR/future/.heartbeat.json"
+  CLAUDE_DOCKER_RESUME_GUARD=continue run resume_guard
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  # A live container after the bad ones is still found.
+  registry_entry other 2 "{\"sessionId\":\"s2\",\"cwd\":\"$PWD\"}"
+  CLAUDE_DOCKER_RESUME_GUARD=continue run resume_guard
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"session s2 is live in container other"* ]]
+}
+
 @test "main: a refused resume never reaches the exec" {
   guard_setup
   registry_entry other 2 "{\"sessionId\":\"s1\",\"cwd\":\"$PWD\"}"

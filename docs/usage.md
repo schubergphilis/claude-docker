@@ -95,7 +95,7 @@ Each container gets its own `~/.claude/sessions`, the directory where Claude Cod
 
 `claude-docker` makes up for that with its own session registry in the `claude-code-home` volume. While a session runs, its container copies the record to `~/.claude/sessions.d/<container-id>/`, under Claude Code's own filename (`<pid>.json` today), every 2 seconds:
 
-- `.heartbeat.json` next to the records holds `{"v":1,"container":"<container-id>","ts":<unix seconds>}`. Treat a directory whose `ts` is more than 10 seconds old as gone. The next container to start deletes directories over a minute old.
+- `.heartbeat.json` next to the records holds `{"v":1,"container":"<container-id>","ts":<unix seconds>}`. Treat a directory whose `ts` is more than 10 seconds old as gone, and one whose `ts` isn't a plain integer or is in the future as having no heartbeat: any session can write it. The next container to start deletes directories over a minute old.
 - Only records whose process is alive are copied. The `.key` files beside them, which hold peer-messaging tokens, stay in the container.
 - The format is internal and best-effort: read it, for a dashboard say, but don't lock on it. A tool that listed `~/.claude/sessions/` should read `~/.claude/sessions.d/*/*.json` instead.
 

@@ -68,13 +68,19 @@ Unless `--no-session-registry` or `--ephemeral` is passed, the agent container S
 
 ### Requirement: Session registry expires dead containers
 
-Readers SHALL treat a registry directory whose heartbeat is more than 10 seconds old as gone. When the registry process starts, it SHALL delete sibling directories whose heartbeat is more than 60 seconds old, or that have none and were last modified more than 60 seconds ago.
+Readers SHALL treat a registry directory whose heartbeat is more than 10 seconds old as gone. A heartbeat whose `ts` is not a plain integer, or is more than 5 seconds in the future, SHALL count as no heartbeat. When the registry process starts, it SHALL delete sibling directories whose heartbeat is more than 60 seconds old, or that have none and were last modified more than 60 seconds ago.
 
 #### Scenario: A container that died is cleaned up
 
 - **GIVEN** a registry directory whose heartbeat is 5 minutes old
 - **WHEN** a new agent container starts with the registry on
 - **THEN** that directory is deleted
+
+#### Scenario: A forged heartbeat is ignored
+
+- **GIVEN** a registry directory last modified 5 minutes ago whose heartbeat `ts` is `1e30` or an hour in the future
+- **WHEN** a new agent container starts with the registry on and `-- --continue` in that directory's working directory
+- **THEN** the session starts, and that directory is deleted
 
 ### Requirement: Resume guard across containers
 

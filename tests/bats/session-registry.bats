@@ -74,6 +74,33 @@ setup() {
   [ -d "$DST" ]
 }
 
+@test "registry_prune: a malformed or future heartbeat falls back to the directory's age" {
+  local now d
+  now=$(date +%s)
+  for d in huge future float string; do mkdir -p "$REGISTRY_DIR/$d"; done
+  printf '{"v":1,"ts":1e30}\n' >"$REGISTRY_DIR/huge/.heartbeat.json"
+  printf '{"v":1,"ts":%s}\n' $((now + 3600)) >"$REGISTRY_DIR/future/.heartbeat.json"
+  printf '{"v":1,"ts":-1e30}\n' >"$REGISTRY_DIR/float/.heartbeat.json"
+  printf '{"v":1,"ts":"%s"}\n' "$now" >"$REGISTRY_DIR/string/.heartbeat.json"
+  touch -d "@$((now - 300))" "$REGISTRY_DIR/huge" "$REGISTRY_DIR/future" "$REGISTRY_DIR/float"
+  run registry_prune self
+  [ "$status" -eq 0 ]
+  [ ! -e "$REGISTRY_DIR/huge" ]
+  [ ! -e "$REGISTRY_DIR/future" ]
+  [ ! -e "$REGISTRY_DIR/float" ]
+  # Recent mtime, unusable ts: kept until the directory itself is old.
+  [ -d "$REGISTRY_DIR/string" ]
+}
+
+@test "registry_sync: a FIFO planted at a copy doesn't block the pass" {
+  printf '{"pid":%s,"sessionId":"s1"}\n' "$$" >"$SESSIONS_DIR/$$.json"
+  mkfifo "$DST/$$.json"
+  run timeout 10 bash -c "source '${BATS_TEST_DIRNAME}/../../session-registry.sh'; SESSIONS_DIR='$SESSIONS_DIR'; registry_sync '$DST' self"
+  [ "$status" -eq 0 ]
+  [ -f "$DST/$$.json" ]
+  [ "$(jq -r .sessionId "$DST/$$.json")" = s1 ]
+}
+
 @test "registry_prune: a symlinked directory is not followed" {
   mkdir -p "$BATS_TEST_TMPDIR/target"
   touch "$BATS_TEST_TMPDIR/target/keep"

@@ -16,6 +16,7 @@ GIT_SYSTEM_CONFIG=/etc/gitconfig
 REGISTRY_DIR=/root/.claude/sessions.d
 REGISTRY_SCRIPT=/usr/local/bin/session-registry.sh
 REGISTRY_LIVE_AGE=10
+REGISTRY_CLOCK_SKEW=5
 
 # Seed /root/.claude/settings.json from the host settings.docker.json that
 # run.sh forwards at the seed path. A copy, not a bind mount at the real path:
@@ -215,7 +216,9 @@ set_git_identity() {
 # whose heartbeat is older than REGISTRY_LIVE_AGE counts as gone. Symlinks are
 # skipped: another session can write this directory, and this runs as root.
 # Each read is under a timeout: a file swapped for a FIFO after the -f check
-# would otherwise block the start for good. Two containers starting at the
+# would otherwise block the start for good. A heartbeat ts that isn't a plain
+# integer no later than now plus a little clock skew is skipped: 1e30 would
+# abort the arithmetic and with it the start, and a future ts would never age. Two containers starting at the
 # same moment can both pass; that's accepted.
 resume_guard() {
   local mode="${CLAUDE_DOCKER_RESUME_GUARD:-}" own="${HOSTNAME:-}" now d ts f hit
@@ -228,7 +231,8 @@ resume_guard() {
     [ -d "$d" ] && [ ! -L "$d" ] && [ "${d##*/}" != "$own" ] || continue
     [ -f "$d/.heartbeat.json" ] && [ ! -L "$d/.heartbeat.json" ] || continue
     ts=$(timeout 2 jq -r 'select(type == "object") | .ts | numbers | floor' "$d/.heartbeat.json" 2>/dev/null) || continue
-    [ -n "$ts" ] && [ $((now - ts)) -le "$REGISTRY_LIVE_AGE" ] || continue
+    [[ $ts =~ ^[0-9]{1,10}$ ]] && [ "$ts" -le $((now + REGISTRY_CLOCK_SKEW)) ] || continue
+    [ $((now - ts)) -le "$REGISTRY_LIVE_AGE" ] || continue
     # Any record name, not just <pid>.json (see record_pid in
     # session-registry.sh); the glob skips .heartbeat.json.
     for f in "$d"/*.json; do
