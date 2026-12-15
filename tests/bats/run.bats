@@ -3200,25 +3200,55 @@ YML
   run stage_glab_config
   [ "$status" -eq 0 ] && [ -z "$output" ]
   stage_glab_config 2>/dev/null
-  run ! grep -Eq 'glpat-one|refresh-one|glcbt-two' "$stage/glab-config.yml"
-  grep -qx '        token: ""' "$stage/glab-config.yml"
-  grep -qx '        use_keyring: false' "$stage/glab-config.yml"
-  grep -qx '        api_host: gl.example.com' "$stage/glab-config.yml"
-  [ "$(wc -l <"$stage/glab-config.yml")" -eq "$(wc -l <"$GLAB_SRC/config.yml")" ]
+  run ! grep -Eq 'glpat-one|refresh-one|glcbt-two' "$stage/glab-cli/config.yml"
+  grep -qx '        token: ""' "$stage/glab-cli/config.yml"
+  grep -qx '        use_keyring: false' "$stage/glab-cli/config.yml"
+  grep -qx '        api_host: gl.example.com' "$stage/glab-cli/config.yml"
+  [ "$(wc -l <"$stage/glab-cli/config.yml")" -eq "$(wc -l <"$GLAB_SRC/config.yml")" ]
 }
 
 @test "stage_glab_config: --glab without a found token still blanks them" {
   glab_config_setup
   WITH_GLAB=1 GLAB_SIDECAR_ACTIVE=0
   stage_glab_config
-  run ! grep -Eq 'glpat-one|refresh-one|glcbt-two' "$stage/glab-config.yml"
+  run ! grep -Eq 'glpat-one|refresh-one|glcbt-two' "$stage/glab-cli/config.yml"
 }
 
 @test "stage_glab_config: --glab-direct keeps the tokens" {
   glab_config_setup
   stage_glab_config
-  grep -q glpat-one "$stage/glab-config.yml"
-  grep -qx '        use_keyring: false' "$stage/glab-config.yml"
+  grep -q glpat-one "$stage/glab-cli/config.yml"
+  grep -qx '        use_keyring: false' "$stage/glab-cli/config.yml"
+}
+
+@test "stage_glab_config: the folder is one staged mount, with no file mount inside it" {
+  glab_config_setup
+  echo 'ci: pipeline ci' >"$GLAB_SRC/aliases.yml"
+  stage_glab_config
+  [ "$(cat "$stage/glab-cli/aliases.yml")" = 'ci: pipeline ci' ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/glab-cli:/root/.config/glab-cli:ro"* ]]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/root/.config/glab-cli/config.yml"* ]]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"$GLAB_SRC:"* ]]
+}
+
+@test "stage_glab_config: a config.yml linked into a dotfiles repo is copied, not left a link" {
+  glab_config_setup
+  mkdir -p "$BATS_TEST_TMPDIR/dotfiles"
+  mv "$GLAB_SRC/config.yml" "$BATS_TEST_TMPDIR/dotfiles/config.yml"
+  ln -s "$BATS_TEST_TMPDIR/dotfiles/config.yml" "$GLAB_SRC/config.yml"
+  WITH_GLAB=1
+  stage_glab_config
+  [ ! -L "$stage/glab-cli/config.yml" ]
+  run ! grep -Eq 'glpat-one|refresh-one|glcbt-two' "$stage/glab-cli/config.yml"
+  grep -qx '        use_keyring: false' "$stage/glab-cli/config.yml"
+}
+
+@test "stage_glab_config: a folder without config.yml is still mounted" {
+  GLAB_SRC="$BATS_TEST_TMPDIR/glab-cli" stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$GLAB_SRC" "$stage"
+  echo x >"$GLAB_SRC/aliases.yml"
+  stage_glab_config
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/glab-cli:/root/.config/glab-cli:ro"* ]]
 }
 
 @test "stage_glab_config: warns when api_host is not the proxied host" {

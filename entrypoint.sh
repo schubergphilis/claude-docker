@@ -33,7 +33,9 @@ MOUNTINFO=/proc/self/mountinfo
 # parent taken over first, as in seed_settings; the chown walk of the next
 # start hands it back), so starting again works. A link anywhere else is in a
 # host bind mount, such as a workspace's .git: it is reported and left alone,
-# since changing it would change the user's host files.
+# since changing it would change the user's host files. Host binds under /root
+# (~/.aws/config, ~/.npmrc and the like) are all read-only, so a link inside
+# one only fails to be removed.
 verify_mounts() {
   local list="${CLAUDE_DOCKER_MOUNTS:-}" d p q c rest esc bad=0 dests=()
   unset CLAUDE_DOCKER_MOUNTS
@@ -60,7 +62,7 @@ verify_mounts() {
       if chown root "${q%/*}" && rm -f "$q"; then
         printf 'entrypoint: removed it; start claude-docker again.\n' >&2
       else
-        printf 'entrypoint: could not remove it; remove it from the volume before starting again.\n' >&2
+        printf 'entrypoint: could not remove it (read-only, or not on a volume); remove it where it lives before starting again.\n' >&2
       fi
       bad=1
       continue 2

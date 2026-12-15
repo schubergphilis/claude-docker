@@ -1599,7 +1599,7 @@ build_cred_mounts() {
     elif [ -d "$HOME/.config/glab-cli" ]; then
       GLAB_SRC="$HOME/.config/glab-cli"
     fi
-    [ -n "$GLAB_SRC" ] && MOUNT_ARGS+=("-v" "$(hostpath "$GLAB_SRC"):/root/.config/glab-cli:ro")
+    # Mounted by stage_glab_config, as a staged copy.
   fi
 
   # Scoped AWS mount: only non-secret config + short-lived SSO bearer cache.
@@ -3410,13 +3410,30 @@ copy_git_hooks() {
 # placeholder GITLAB_TOKEN env wins over config in glab, so nothing reads them.
 # glab refuses a config.yml that others can read, so write the copy as 0600
 # rather than whatever the umask gives (#168).
+# Stage the host's glab config folder and mount the copy read-only as
+# /root/.config/glab-cli: one mount, with no file mount nested inside it. A
+# config.yml that is a link (into a dotfiles repo, say) gets one hop, like an
+# entry of skills/; mounted live, it would be a link to a host path the
+# container doesn't have, which the entrypoint's mount check refuses. In the
+# copy, config.yml has the keyring off, and under --glab its tokens blanked.
 stage_glab_config() {
-  local token_expr api_host
-  [ -n "$GLAB_SRC" ] && [ -f "$GLAB_SRC/config.yml" ] || return 0
-  token_expr='s/x/x/'
-  [ "$WITH_GLAB" = "1" ] && token_expr='s/^\([[:space:]]*[A-Za-z0-9_]*token:\).*/\1 ""/'
-  (umask 077 && sed -e 's/^\([[:space:]]*use_keyring:\).*/\1 false/' -e "$token_expr" "$GLAB_SRC/config.yml" >"$stage/glab-config.yml") || exit 1
-  MOUNT_ARGS+=("-v" "$(hostpath "$stage/glab-config.yml"):/root/.config/glab-cli/config.yml:ro")
+  local token_expr api_host rc=0 dir="$stage/glab-cli"
+  [ -n "$GLAB_SRC" ] || return 0
+  (umask 077 && copy_tree_nofollow "$GLAB_SRC" "$dir" 1 0) || rc=$?
+  [ "$rc" != 2 ] || exit 2
+  if [ "$rc" != 0 ]; then
+    rm -r -f -- "$dir"
+    echo "claude-docker: not mounting glab config from $GLAB_SRC: it could not be copied" >&2
+    return 0
+  fi
+  if [ -f "$dir/config.yml" ]; then
+    token_expr='s/x/x/'
+    [ "$WITH_GLAB" = "1" ] && token_expr='s/^\([[:space:]]*[A-Za-z0-9_]*token:\).*/\1 ""/'
+    { (umask 077 && sed -e 's/^\([[:space:]]*use_keyring:\).*/\1 false/' -e "$token_expr" "$dir/config.yml" >"$dir/config.yml.new") \
+      && mv -f "$dir/config.yml.new" "$dir/config.yml"; } || exit 1
+  fi
+  MOUNT_ARGS+=("-v" "$(hostpath "$dir"):/root/.config/glab-cli:ro")
+  [ -f "$dir/config.yml" ] || return 0
   # glab sends API calls to the host's api_host, not the host itself. A
   # different api_host is not intercepted, so those calls would carry only the
   # placeholder and fail 401. Host keys sit at the indent of the first line
@@ -3431,7 +3448,7 @@ stage_glab_config() {
         if (cur == ind) { k = $1; sub(/:$/, "", k); gsub(/["'"'"']/, "", k); in_host = (k == h); next }
       }
       in_host && $1 == "api_host:" { v = $2; gsub(/["'"'"']/, "", v); print v; exit }
-    ' "$GLAB_SRC/config.yml" 2>/dev/null) || true
+    ' "$dir/config.yml" 2>/dev/null) || true
     if [ -n "$api_host" ] && [ "$api_host" != "$GLAB_PROXY_HOST" ] && [ "$api_host" != "${GLAB_PROXY_HOST%%:*}" ] \
        && [ "$api_host" != "$GLAB_PROXY_HOST:443" ]; then
       echo "claude-docker: --glab: glab's api_host for $GLAB_PROXY_HOST is '$api_host', which the auth proxy does not intercept; API calls will fail. Use --glab-direct, or drop api_host from host glab's config" >&2
