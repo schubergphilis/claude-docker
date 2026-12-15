@@ -322,6 +322,18 @@ mountinfo_line() { echo "100 50 0:42 / $1 rw,relatime - tmpfs tmpfs rw" >> "$MOU
   [[ "$output" == *"$MOUNT_ROOT/root/.claude/plugins/data is a symlink"* ]]
 }
 
+@test "verify_mounts: a link in a host bind mount is reported, not removed" {
+  mkdir -p "$MOUNT_ROOT/workspaces/repo" "$MOUNT_ROOT/elsewhere"
+  ln -s "$MOUNT_ROOT/elsewhere" "$MOUNT_ROOT/workspaces/repo/.git"
+  mountinfo_line "$MOUNT_ROOT/elsewhere/config"
+  CLAUDE_DOCKER_MOUNTS=/workspaces/repo/.git/config run verify_mounts
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$MOUNT_ROOT/workspaces/repo/.git is a symlink"* ]]
+  [[ "$output" == *"not removing it: it is on the host"* ]]
+  [[ "$output" != *chown* ]]
+  [ -L "$MOUNT_ROOT/workspaces/repo/.git" ]
+}
+
 @test "verify_mounts: a link it can't remove still stops the session" {
   mkdir -p "$MOUNT_ROOT/root/.aws/cli"
   ln -s /tmp "$MOUNT_ROOT/root/.aws/cli/cache"

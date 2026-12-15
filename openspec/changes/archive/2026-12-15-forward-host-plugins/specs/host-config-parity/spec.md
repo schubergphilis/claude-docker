@@ -259,7 +259,7 @@ For each plugin it mounts, `run.sh` SHALL mount an empty tmpfs at the data direc
 
 ### Requirement: Mounts land where run.sh put them
 
-`run.sh` SHALL pass the container paths of its `-v` and `--tmpfs` mounts to the entrypoint. Before it seeds settings or starts `claude`, the entrypoint SHALL refuse to start the session when any of those paths has a symlink in it or is not a mountpoint, and SHALL remove such a symlink so the next start works. A link a session plants on a volume would otherwise move a later session's mount, such as a plugin data tmpfs over the settings seed.
+`run.sh` SHALL pass the container paths of its `-v` and `--tmpfs` mounts to the entrypoint. Before it seeds settings or starts `claude`, the entrypoint SHALL refuse to start the session when any of those paths has a symlink in it or is not a mountpoint, and SHALL remove such a symlink when it is under `/root` (on the volumes) so the next start works; a symlink elsewhere, in a host bind mount, SHALL be reported and left unchanged.
 
 #### Scenario: Planted link at a plugin data dir
 
@@ -273,3 +273,9 @@ For each plugin it mounts, `run.sh` SHALL mount an empty tmpfs at the data direc
 - **GIVEN** a session replaced `/root/.aws/cli/cache` on the volume with a symlink
 - **WHEN** user next runs `claude-docker --aws ~/repo`
 - **THEN** the session does not start, and the entrypoint names the symlink and removes it
+
+#### Scenario: Link in a host bind mount is left alone
+
+- **GIVEN** another session swapped a workspace's `.git` for a symlink after `run.sh` checked it
+- **WHEN** the container starts
+- **THEN** the session does not start, and the entrypoint names the symlink but neither removes it nor changes its folder's owner

@@ -3070,6 +3070,7 @@ plugin_ask() {
     echo "claude-docker: plugin '$1' in $CLAUDE_CONFIG_DIR/plugins.docker is new or changed since you last approved it."
     sed 's/^/  /' "$2"
     echo "claude-docker: to review exactly what would be loaded, look in $3"
+    echo "claude-docker: approval covers these files, not code they fetch or run from elsewhere (npx, uvx, a script on a volume or in a workspace)."
     printf 'claude-docker: its hooks, MCP, LSP and monitor processes run without asking, with this session'"'"'s credentials. Load it? [y/N] '
   } >&2
   read -r ans || ans=""
@@ -3082,7 +3083,7 @@ plugin_ask() {
 # data dir, and sets PLUGINS_MOUNTED=1 for build_cmd. main runs it before any
 # sidecar starts, so a prompt left waiting holds up nothing but the launch.
 stage_plugins() {
-  local item="$CLAUDE_CONFIG_DIR/plugins.docker" src hop e n t dest name data ws state man chg
+  local item="$CLAUDE_CONFIG_DIR/plugins.docker" src hop e n t dest name data ws state man chg rc
   local datas=() mounted=0 i dup
   PLUGINS_MOUNTED=0
   [ -e "$item" ] || [ -L "$item" ] || return 0
@@ -3129,7 +3130,19 @@ stage_plugins() {
       continue
     fi
     dest="$stage/plugins.docker/$n"
-    copy_tree_nofollow "$t" "$dest" 0 0 || continue
+    # A failed copy may be partial; --plugin-dir loads every child of the
+    # mounted folder, so it must not stay there.
+    rc=0
+    copy_tree_nofollow "$t" "$dest" 0 0 || rc=$?
+    if [ "$rc" != 0 ]; then
+      plugin_drop "$dest"
+      if [ "$rc" = 2 ]; then
+        echo "claude-docker: could not copy plugin '$n' into $stage (disk full, or no permission); stopping" >&2
+        exit 2
+      fi
+      echo "claude-docker: skipping plugin '$n': it could not be copied" >&2
+      continue
+    fi
     if ! name=$(plugin_name "$dest"); then
       echo "claude-docker: skipping plugin '$n': .claude-plugin/plugin.json needs exactly one top-level \"name\" of letters a-z, digits, '.', '_' and '-', and no escapes in its top-level keys" >&2
       plugin_drop "$dest"

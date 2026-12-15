@@ -28,10 +28,12 @@ MOUNTINFO=/proc/self/mountinfo
 # moves the mount elsewhere in the container, e.g. a plugin data tmpfs over
 # /run/claude-docker, hiding the settings seed so that session's settings.json
 # hooks survive. So each destination must have no symlink in its path and be a
-# mountpoint. A planted link is removed (its parent taken over first, as in
-# seed_settings; the chown walk of the next start hands it back) and the
-# session refused: the misplaced mount is already in place. Starting again
-# then works.
+# mountpoint. The session is refused either way: the misplaced mount is
+# already in place. A planted link under /root, on the volumes, is removed (its
+# parent taken over first, as in seed_settings; the chown walk of the next
+# start hands it back), so starting again works. A link anywhere else is in a
+# host bind mount, such as a workspace's .git: it is reported and left alone,
+# since changing it would change the user's host files.
 verify_mounts() {
   local list="${CLAUDE_DOCKER_MOUNTS:-}" d p q c rest esc bad=0 dests=()
   unset CLAUDE_DOCKER_MOUNTS
@@ -48,6 +50,13 @@ verify_mounts() {
       q="$q/$c"
       [ -L "$q" ] || continue
       printf 'entrypoint: ERROR %s is a symlink, so the mount for %s landed elsewhere; an earlier session may have planted it.\n' "$q" "$d" >&2
+      case ${q#"$MOUNT_ROOT"} in
+        /root/*) ;;
+        *)
+          printf 'entrypoint: not removing it: it is on the host, not on a volume; check it there before starting again.\n' >&2
+          bad=1
+          continue 2 ;;
+      esac
       if chown root "${q%/*}" && rm -f "$q"; then
         printf 'entrypoint: removed it; start claude-docker again.\n' >&2
       else

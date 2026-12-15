@@ -2061,6 +2061,7 @@ approve_plugins() {
   [[ "$stderr" != *"README.md (may run code)"* ]]
   [[ "$stderr" == *"8 file(s) or folder(s) differ, 3 of them may run code"* ]]
   [[ "$stderr" == *"to review exactly what would be loaded, look in $stage/plugins.docker/demo"* ]]
+  [[ "$stderr" == *"approval covers these files, not code they fetch or run from elsewhere"* ]]
   [[ "$stderr" == *"[y/N]"* ]]
   stage_plugins <<<y 2>/dev/null
   [ "$PLUGINS_MOUNTED" = 1 ]
@@ -2282,6 +2283,39 @@ approve_plugins() {
   run --separate-stderr stage_plugins <<<y
   [[ "$stderr" == *"skipping plugin 'demo': a file name has a character other than printable ASCII"* ]]
   [[ "$stderr" != *"[y/N]"* ]]
+}
+
+@test "stage_plugins: links that leave the plugin are not in the copy" {
+  setup_plugin
+  echo secret >"$BATS_TEST_TMPDIR/outside"
+  ln -s "$BATS_TEST_TMPDIR/outside" "$PLUG/hooks/x.sh"
+  ln -s ../../outside "$PLUG/hooks/y.sh"
+  ln -s hooks.json "$PLUG/hooks/z.json"
+  plugin_tty() { return 0; }
+  stage_plugins <<<y 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 1 ]
+  [ ! -e "$stage/plugins.docker/demo/hooks/x.sh" ] && [ ! -L "$stage/plugins.docker/demo/hooks/x.sh" ]
+  [ ! -e "$stage/plugins.docker/demo/hooks/y.sh" ] && [ ! -L "$stage/plugins.docker/demo/hooks/y.sh" ]
+  # A link that stays inside is kept, and its target is in the copy and hashed.
+  [ "$(readlink "$stage/plugins.docker/demo/hooks/z.json")" = hooks.json ]
+}
+
+@test "stage_plugins: a write error while copying stops the launch and leaves no partial copy" {
+  setup_plugin
+  copy_tree_nofollow() { mkdir -p "$2/.claude-plugin" && : >"$2/.claude-plugin/plugin.json"; return 2; }
+  run --separate-stderr stage_plugins
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"could not copy plugin 'demo'"*"stopping"* ]]
+  [ ! -e "$stage/plugins.docker/demo" ]
+}
+
+@test "stage_plugins: a copy that fails otherwise skips the plugin and leaves no partial copy" {
+  setup_plugin
+  copy_tree_nofollow() { mkdir -p "$2/hooks" && : >"$2/hooks/run.sh"; return 1; }
+  run --separate-stderr stage_plugins
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"skipping plugin 'demo': it could not be copied"* ]]
+  [ ! -e "$stage/plugins.docker/demo" ]
 }
 
 @test "stage_plugins: a C1 control or bidi override in a file name is refused too" {
