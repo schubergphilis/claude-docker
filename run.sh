@@ -3400,22 +3400,20 @@ copy_git_hooks() {
   )
 }
 
-# The in-container glab reads job_token through the OS keyring whenever the
-# host's config.yml says use_keyring: true, even with GITLAB_TOKEN set (no env
-# var covers job_token), and that read fails hard without D-Bus. Overlay a copy
-# with the keyring turned off; the token itself arrives as GITLAB_TOKEN. Under
-# --glab, proxied or not (no token found), the copy also has every *token value
-# blanked (token, job_token, oauth2_refresh_token — for every host, since
-# tokens for other hosts have no business in the container either); the
-# placeholder GITLAB_TOKEN env wins over config in glab, so nothing reads them.
-# glab refuses a config.yml that others can read, so write the copy as 0600
-# rather than whatever the umask gives (#168).
 # Stage the host's glab config folder and mount the copy read-only as
 # /root/.config/glab-cli: one mount, with no file mount nested inside it. A
 # config.yml that is a link (into a dotfiles repo, say) gets one hop, like an
 # entry of skills/; mounted live, it would be a link to a host path the
-# container doesn't have, which the entrypoint's mount check refuses. In the
-# copy, config.yml has the keyring off, and under --glab its tokens blanked.
+# container doesn't have, which the entrypoint's mount check refuses.
+# In the copy, config.yml has the keyring off: the in-container glab reads
+# job_token through the OS keyring whenever use_keyring is true, even with
+# GITLAB_TOKEN set (no env var covers job_token), and that read fails hard
+# without D-Bus. The token itself arrives as GITLAB_TOKEN. Under --glab,
+# proxied or not (no token found), every *token value is blanked too (token,
+# job_token, oauth2_refresh_token, for every host, since tokens for other hosts
+# have no business in the container either); the placeholder GITLAB_TOKEN env
+# wins over config in glab, so nothing reads them. glab refuses a config.yml
+# that others can read, so the copy is made under umask 077 (#168).
 stage_glab_config() {
   local token_expr api_host rc=0 dir="$stage/glab-cli"
   [ -n "$GLAB_SRC" ] || return 0

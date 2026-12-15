@@ -50,7 +50,7 @@ fi
 printf '%s\\n' "$@" > "$STUB_LOG/argv"
 printf '%s' "${GITLAB_TOKEN:-}" > "$STUB_LOG/token"
 printf '%s' "${GITLAB_HOST:-}" > "$STUB_LOG/host"
-for a; do case "$a" in *:/root/.config/glab-cli/config.yml:ro) cp -p "${a%%:*}" "$STUB_LOG/glab-config.yml" ;; esac; done
+for a; do case "$a" in *:/root/.config/glab-cli:ro) [ ! -f "${a%%:*}/config.yml" ] || cp -p "${a%%:*}/config.yml" "$STUB_LOG/glab-config.yml" ;; esac; done
 """
 # Host glab: answers `config get host` from GITLAB_HOST (as real glab does) and
 # holds tokens for gl.example.com and other.example.com, returned solely via
@@ -131,10 +131,12 @@ class GlabTokenDiscovery(unittest.TestCase):
         self._run()
         self.assertEqual((self.log / "glab-config.yml").stat().st_mode & 0o777, 0o600)
 
-    def test_no_host_config_skips_overlay(self):
+    def test_no_host_config_mounts_the_folder_without_one(self):
         (self.home / ".config" / "glab-cli" / "config.yml").unlink()
         argv, _ = self._run()
+        self.assertTrue(any(a.endswith(":/root/.config/glab-cli:ro") for a in argv))
         self.assertFalse(any(a.endswith(":/root/.config/glab-cli/config.yml:ro") for a in argv))
+        self.assertFalse((self.log / "glab-config.yml").exists())
 
     def test_explicit_token_wins(self):
         _, token = self._run(GITLAB_TOKEN="glpat-explicit")
