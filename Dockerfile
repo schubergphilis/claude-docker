@@ -405,7 +405,7 @@ ENV CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 \
 
 WORKDIR /workspaces
 
-COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --chmod=0755 entrypoint.sh session-registry.sh /usr/local/bin/
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["claude"]

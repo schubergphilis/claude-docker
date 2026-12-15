@@ -89,6 +89,20 @@ Sessions are listed per container path, `/workspaces/<basename>` of the first wo
 
 Conversation history persists in the shared `claude-code-home` volume. Under `--ephemeral` it doesn't, so there is nothing to resume.
 
+### Concurrent sessions
+
+Each container gets its own `~/.claude/sessions`, the directory where Claude Code keeps a record for each running session. PIDs come from each container's own PID namespace, so in a shared directory two sessions would overwrite each other's record (#306). This works around a Claude Code bug, records keyed by PID ([anthropics/claude-code#108495](https://github.com/anthropics/claude-code/issues/108495)), and can go once Claude Code keys them by session ID. As a result, Claude Code in one container can't see the sessions running in others: it doesn't warn about a conversation that is live elsewhere, and session names can repeat across containers.
+
+`claude-docker` makes up for that with its own session registry in the `claude-code-home` volume. While a session runs, its container copies the record to `~/.claude/sessions.d/<container-id>/`, under Claude Code's own filename (`<pid>.json` today), every 2 seconds:
+
+- `.heartbeat.json` next to the records holds `{"v":1,"container":"<container-id>","ts":<unix seconds>}`. Treat a directory whose `ts` is more than 10 seconds old as gone, and one whose `ts` isn't a plain integer or is in the future as having no heartbeat: any session can write it. The next container to start deletes directories over a minute old.
+- Only records whose process is alive are copied. The `.key` files beside them, which hold peer-messaging tokens, stay in the container.
+- The format is internal and best-effort: read it, for a dashboard say, but don't lock on it. A tool that listed `~/.claude/sessions/` should read `~/.claude/sessions.d/*/*.json` instead.
+
+The registry also guards resuming. A session started with `-- --continue` refuses to start when a session in another container is live in the same working directory, since `--continue` would likely pick that conversation. `-- --resume <session-id>` refuses when that session is live elsewhere. Two sessions writing one transcript corrupt it. To start anyway, add `--fork-session` (a new conversation from the old one) or set `CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1`. The guard can't check `--resume` without an ID (the picker), and two containers that start at the same moment can both pass it. It compares container paths: `~/a/api` and `~/b/api` both mount at `/workspaces/api`, so a live session in one blocks `--continue` in the other. Claude Code files conversations by that same path, so `--continue` would indeed pick that conversation.
+
+`--no-session-registry` turns off the registry and, with it, the guard. `--ephemeral` sessions have neither.
+
 ## Host config parity
 
 On every run, these items are copied at start and the copies are mounted read-only into the container at the equivalent `/root/.claude/` path:

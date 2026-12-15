@@ -185,6 +185,15 @@ jobs:
           #     dropped process lands in exactly that primary group).
           run_cell --uid=501 --gid=501 --volstate=cold --ephemeral=0
 
+      - name: Session registry smoke (run.sh end-to-end)
+        # Several containers at once on shared throwaway volumes: per-container
+        # session records, the sessions.d registry, the resume guard, the
+        # opt-outs and pruning (#306). Needs the image loaded above.
+        run: |
+          set -euo pipefail
+          IMAGE=claude-docker:ci bash tests/smoke/session-registry.sh
+          IMAGE=claude-docker:ci bash tests/smoke/session-registry.sh --uid=0
+
       - name: Auth-proxy integration harness
         # Drives run.sh end to end against mock GitHub, GitLab and API
         # upstreams with fake credentials. Lives in docker-build for the same

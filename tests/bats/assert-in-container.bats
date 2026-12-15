@@ -268,14 +268,14 @@ write_mounts() {
 }
 
 @test "check_mask_set: no opt-ins expects every mask" {
-  write_mounts /root/.config/gh /root/.config/glab-cli /root/.terraform.d /root/.azure /root/.aws
+  write_mounts /root/.claude/sessions /root/.config/gh /root/.config/glab-cli /root/.terraform.d /root/.azure /root/.aws
   run check_mask_set
   [[ "$output" == "PASS: mask-set:"* ]]
 }
 
 @test "check_mask_set: aws narrows its mask to the cli cache" {
   export EXPECT_OPTINS=aws,glab
-  write_mounts /root/.config/gh /root/.terraform.d /root/.azure /root/.aws/cli/cache
+  write_mounts /root/.claude/sessions /root/.config/gh /root/.terraform.d /root/.azure /root/.aws/cli/cache
   run check_mask_set
   [[ "$output" == "PASS: mask-set:"* ]]
 }
@@ -296,9 +296,16 @@ write_mounts() {
 @test "check_mask_set: a mountpoint that only regex-matches is not a mask" {
   EXPECT_EPHEMERAL=1
   # '.' would match any char as an ERE.
-  write_mounts /rootxaws
+  write_mounts /root/.claude/sessions /rootxaws
   run check_mask_set
   [[ "$output" == "PASS: mask-set:"* ]]
+}
+
+@test "check_mask_set: a missing sessions tmpfs fails, --ephemeral too" {
+  EXPECT_EPHEMERAL=1
+  write_mounts
+  run check_mask_set
+  [[ "$output" == "FAIL: mask-set:"* ]]
 }
 
 # --- check_aws_state_masking -------------------------------------------------
