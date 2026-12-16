@@ -66,6 +66,26 @@ CVE-2026-87018 exp:2026-11-25
 # to rebuild that layer, then drop this entry.
 CVE-2026-78661 exp:2026-11-25
 
+# golang.org/x/net CVE-2026-97044 (Unicode-hostname ASCII conversion without a
+# size limit), flagged from 2026-12-16. Fixed in x/net v0.64.0 (tagged
+# 2026-12-08). In the image it is carried only by the prebuilt gh binary at
+# /usr/bin/gh — the scan's sole target for this ID — so per-ID suppression
+# hides nothing fixable elsewhere. gh floats from the cli.github.com apt
+# repo (see the Dockerfile), so there is no pin to bump; the latest release,
+# v2.107.0 (2026-12-10), still vendors x/net v0.63.0, but cli/cli's trunk
+# moved to v0.64.0, so the next release is expected to carry the fix — none
+# does today, and a bump cannot clear this yet. grype already accepts the
+# finding via .grype.yaml's /usr/bin/** go-module rule. Expiry bounds the
+# wait at the 12-21 and 12-28 Monday scans: at expiry, check the latest gh
+# release's go.mod for x/net >= v0.64.0 and, if fixed, touch the gh RUN in
+# the Dockerfile to rebuild the apt layer (the scan builds with cache-from
+# gha, so the layer can keep serving the old deb), then drop this entry.
+CVE-2026-97044 exp:2026-12-30
+# golang.org/x/net CVE-2026-97047 (a malicious backend returning a very
+# large number of HTTP trailers). Same carrier, fix, expiry and reason as
+# CVE-2026-97044.
+CVE-2026-97047 exp:2026-12-30
+
 # node-tar: 22 HIGH CVEs (CVE-2026-140118 and the rest below), flagged from
 # 2026-12-12. All are fixed only in tar 8.x (8.0.0; 8.0.2 for CVE-2026-140240),
 # a major release, except CVE-2026-140242 (fixed in 7.5.24). Two copies in the
