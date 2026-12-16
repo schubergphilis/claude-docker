@@ -29,7 +29,12 @@ setup() {
   # stopped-container list, STUB_ALIVE the running sidecar id, STUB_LOGS what
   # `logs` prints (what the sidecar has logged so far), STUB_LOGS_ERR what it
   # prints on stderr (the container's stderr, e.g. squid's cache_log).
+  # Orphan reaping: STUB_RUNNING is the running-sidecar list, STUB_LABELS what
+  # inspect prints for its labels and networks, STUB_ATTACHED the containers on
+  # a network. STUB_STATE is a sidecar's "<status> <exit code>", STUB_WAIT
+  # what `wait` prints (an exit code).
   STUB_FAIL="" STUB_PS="" STUB_ALIVE="cid" STUB_IP="10.0.0.2"
+  STUB_RUNNING="" STUB_LABELS="" STUB_ATTACHED="" STUB_STATE="running 0" STUB_WAIT="137"
   STUB_LOGS="serving initial configuration" STUB_LOGS_ERR=""
   # What the --egress-allowlist DNS probes print, and where the stub copies
   # the squid config the proxy is started with.
@@ -41,10 +46,20 @@ setup() {
     case "$1" in
       ps)
         if [ "$2" = "-aq" ]; then [ -z "$STUB_PS" ] || printf '%s\n' $STUB_PS
-        else echo "$STUB_ALIVE"; fi ;;
+        else case "$*" in
+          *status=running*) [ -z "$STUB_RUNNING" ] || printf '%s\n' $STUB_RUNNING ;;
+          *network=*) [ -z "$STUB_ATTACHED" ] || printf '%s\n' $STUB_ATTACHED ;;
+          *) echo "$STUB_ALIVE" ;;
+        esac; fi ;;
       network) [ "$2" = "ls" ] && echo "net1"; return 0 ;;
       cp) echo "CA" >"$3" ;;
-      inspect) echo "$STUB_IP" ;;
+      inspect)
+        case "$*" in
+          *claude-docker.started*) echo "$STUB_LABELS" ;;
+          *.State.Status*) echo "$STUB_STATE" ;;
+          *) echo "$STUB_IP" ;;
+        esac ;;
+      wait) echo "$STUB_WAIT" ;;
       run)
         local a
         case "$*" in
@@ -90,6 +105,7 @@ lines_of() { printf '%s\n' "$@"; }
 export_stubs() {
   export -f docker podman gh glab git sleep
   export CALLS STUB_FAIL STUB_PS STUB_ALIVE STUB_IP STUB_LOGS STUB_LOGS_ERR \
+    STUB_RUNNING STUB_LABELS STUB_ATTACHED STUB_STATE STUB_WAIT \
     STUB_PROBE_CONTROL STUB_PROBE_CHECK STUB_SQUID_CONF
 }
 run_script() {
@@ -483,7 +499,8 @@ http_access allow all" ]
     grep -qx "docker ps -aq --filter name=^$prefix-proxy- --filter status=exited --filter status=created --filter status=dead" "$CALLS"
     grep -qx "docker network ls -q --filter name=^$prefix-" "$CALLS"
   done
-  run ! grep -q "status=running" "$CALLS"
+  # The unconditional removal lists stopped containers only.
+  run ! grep -q "^docker ps -aq .*status=running" "$CALLS"
 }
 
 @test "prune_stale_auth_proxy: also sweeps stopped egress proxies and egress networks" {
@@ -498,6 +515,114 @@ http_access allow all" ]
   STUB_PS="old1" STUB_FAIL="rm ps network"
   run prune_stale_auth_proxy
   [ "$status" -eq 0 ]
+}
+
+# --- reap_orphaned_sidecars ---
+
+# A PID that is not running: a finished background job's.
+dead_pid() { sh -c 'exit 0' & wait "$!"; echo "$!"; }
+
+@test "reap_orphaned_sidecars: removes a sidecar whose run.sh on this host is gone and nothing else is attached" {
+  STUB_RUNNING="orphan" STUB_ATTACHED="claude-auth-proxy-x"
+  STUB_LABELS="$(date +%s) $(uname -n):$(dead_pid) claude-auth-x"
+  reap_orphaned_sidecars claude-auth
+  grep -qx "docker ps -a --filter network=claude-auth-x --format {{.Names}}" "$CALLS"
+  grep -qx "docker rm -f orphan" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: keeps a sidecar whose run.sh is still running (session still starting)" {
+  STUB_RUNNING="starting" STUB_ATTACHED=""
+  STUB_LABELS="$(( $(date +%s) - 86400 )) $(uname -n):$$ claude-auth-x"
+  reap_orphaned_sidecars claude-auth
+  run ! grep -q "rm -f starting" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: keeps a days-old sidecar with its agent attached" {
+  STUB_RUNNING="live" STUB_ATTACHED="claude-auth-proxy-x sleepy_agent"
+  STUB_LABELS="$(( $(date +%s) - 3 * 86400 )) $(uname -n):$(dead_pid) claude-auth-x claude-egress-x"
+  reap_orphaned_sidecars claude-auth
+  run ! grep -q "rm -f live" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: keeps unlabelled sidecars from older versions" {
+  STUB_RUNNING="legacy" STUB_LABELS="  claude-gh-x"
+  reap_orphaned_sidecars claude-gh
+  run ! grep -q "rm -f legacy" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: a sidecar from another host goes only after the grace" {
+  STUB_RUNNING="remote" STUB_ATTACHED="claude-egress-proxy-x"
+  STUB_LABELS="$(( $(date +%s) - 60 )) other-host.invalid:1 claude-egress-x"
+  reap_orphaned_sidecars claude-egress
+  run ! grep -q "rm -f remote" "$CALLS"
+  STUB_LABELS="$(( $(date +%s) - ORPHAN_GRACE - 60 )) other-host.invalid:1 claude-egress-x"
+  reap_orphaned_sidecars claude-egress
+  grep -qx "docker rm -f remote" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: a failed attachment lookup keeps the sidecar" {
+  STUB_RUNNING="unsure" STUB_FAIL="ps:-a"
+  STUB_LABELS="$(date +%s) $(uname -n):$(dead_pid) claude-auth-x"
+  run reap_orphaned_sidecars claude-auth
+  grep -q "^docker ps -a --filter network=claude-auth-x" "$CALLS"
+  run ! grep -q "rm -f unsure" "$CALLS"
+}
+
+@test "prune_stale_auth_proxy: reaps running orphans for every prefix" {
+  prune_stale_auth_proxy
+  for prefix in claude-auth claude-gh claude-egress; do
+    grep -qx "docker ps -q --filter name=^$prefix-proxy- --filter status=running" "$CALLS"
+  done
+}
+
+@test "set_sidecar_labels: start time and owning run.sh" {
+  set_sidecar_labels
+  [ "${SIDECAR_LABELS[0]}" = --label ]
+  [[ "${SIDECAR_LABELS[1]}" =~ ^claude-docker\.started=[0-9]+$ ]]
+  [ "${SIDECAR_LABELS[3]}" = "claude-docker.owner=$(uname -n):$$" ]
+}
+
+# --- watch_sidecar / report_sidecar_exit ---
+
+@test "watch_sidecar: a sidecar exit is announced" {
+  SIDECAR_WATCHERS=()
+  watch_sidecar claude-auth-proxy-x "auth-proxy sidecar" "gh access through it fails from here on" 2>"$BATS_TEST_TMPDIR/err"
+  wait "${SIDECAR_WATCHERS[0]}"
+  grep -q "the auth-proxy sidecar claude-auth-proxy-x stopped (exit code 137); gh access through it fails from here on" "$BATS_TEST_TMPDIR/err"
+  grep -qx "docker wait claude-auth-proxy-x" "$CALLS"
+}
+
+@test "watch_sidecar: a failed wait (sidecar removed) prints nothing" {
+  SIDECAR_WATCHERS=() STUB_FAIL="wait"
+  watch_sidecar claude-auth-proxy-x "auth-proxy sidecar" "x" 2>"$BATS_TEST_TMPDIR/err"
+  wait "${SIDECAR_WATCHERS[0]}"
+  [ ! -s "$BATS_TEST_TMPDIR/err" ]
+}
+
+@test "report_sidecar_exit: prints the exit code and last log lines of a stopped sidecar" {
+  SESSION_STARTED=1 STUB_STATE="exited 2" STUB_LOGS="panic: boom"
+  run report_sidecar_exit claude-auth-proxy-x "auth-proxy sidecar"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the auth-proxy sidecar claude-auth-proxy-x stopped during the session (exited, exit code 2)"* ]]
+  [[ "$output" == *"  | panic: boom"* ]]
+}
+
+@test "report_sidecar_exit: silent for a running sidecar or before the session started" {
+  SESSION_STARTED=1 STUB_STATE="running 0"
+  run report_sidecar_exit claude-auth-proxy-x "auth-proxy sidecar"
+  [ -z "$output" ]
+  SESSION_STARTED=0 STUB_STATE="exited 2"
+  run report_sidecar_exit claude-auth-proxy-x "auth-proxy sidecar"
+  [ -z "$output" ]
+}
+
+@test "watch_sidecars: watches the auth proxy and the egress proxy that are active" {
+  SIDECAR_WATCHERS=() AUTH_PROXY_SERVICES="gh" WITH_EGRESS_LOCK=1
+  AUTH_PROXY_SIDECAR=claude-auth-proxy-x EGRESS_SIDECAR=claude-egress-proxy-x
+  watch_sidecars 2>/dev/null
+  [ "${#SIDECAR_WATCHERS[@]}" = 2 ]
+  [ "$SESSION_STARTED" = 1 ]
+  wait
 }
 
 # --- detect_msys / hostpath ---
@@ -1377,6 +1502,8 @@ sidecar_setup() {
   [[ "$(lines_of "${ENV_ARGS[@]}")" == *"GH_TOKEN=claude-docker-proxy"* ]]
   [[ "$(lines_of "${ENV_ARGS[@]}")" == *"UV_SYSTEM_CERTS=1"* ]]
   grep -q "^docker run -d --name claude-auth-proxy-x --network claude-auth-x .* -v $stage/auth-proxy/caddy:/etc/caddy:ro" "$CALLS"
+  # Labelled for the orphan prune: start time and the owning run.sh.
+  grep -q "^docker run -d --name claude-auth-proxy-x .* --label claude-docker.started=[0-9]* --label claude-docker.owner=$(uname -n):$$ " "$CALLS"
   # The real token is passed by name, never on argv.
   run ! grep -q gho_secret "$CALLS"
   run ! grep -rq gho_secret "$stage"
@@ -1616,6 +1743,7 @@ egress_setup() {
   run ! grep -q "^docker build" "$CALLS"
   grep -q "^docker run -d --name claude-egress-proxy-x --network claude-egress-out-x --user squid --cap-drop ALL --security-opt no-new-privileges .*--entrypoint /usr/sbin/squid claude-docker-egress-proxy:[0-9]* -N$" "$CALLS"
   grep -qx "docker network connect claude-egress-x claude-egress-proxy-x" "$CALLS"
+  grep -q "^docker run -d --name claude-egress-proxy-x .* --label claude-docker.started=[0-9]* --label claude-docker.owner=$(uname -n):$$ " "$CALLS"
   grep -qx "acl egress_model_endpoint dstdomain -n llm.example.eu" "$stage/egress-squid.conf"
   # The internal network, and Claude Code's managed settings, read-only.
   [ "$(lines_of "${MOUNT_ARGS[@]}")" = "--network

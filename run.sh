@@ -801,21 +801,23 @@ select_runtime() {
   fi
 }
 
+# Seconds a running sidecar from another host must be old before the prune
+# may treat it as orphaned (see reap_orphaned_sidecars).
+ORPHAN_GRACE=1800
+
 prune_stale_auth_proxy() {
   local stale_prefix stale_cid stale_nid
   # Best-effort prune of auth-proxy resources stranded by a prior run.sh that
   # died before its EXIT trap could run — the trap installed below (right after
   # this session's own stage dir exists) is the primary teardown path; this is
-  # only insurance. Containers: STOPPED states only (exited/created/dead) — a
-  # running claude-auth-proxy-* almost certainly belongs to a concurrent live
-  # session, and `rm -f` would sever its access mid-flight, so running
-  # strays (hard-killed run.sh whose sidecar lives on) are deliberately left
-  # for manual cleanup; the name prefix makes them easy to spot. Networks:
-  # removal of an in-use network fails and is swallowed, so live sessions are
-  # safe; an empty network belonging to a session inside its create→sidecar-run
-  # window can race and lose, which fails that session closed with a clear
-  # error — rare, safe, retry succeeds. Every failure here is swallowed: a
-  # stale resource that resists removal must never abort this run.
+  # only insurance. Containers: stopped ones (exited/created/dead) go
+  # unconditionally; running ones only when reap_orphaned_sidecars can tell
+  # their session is gone. Networks: removal of an in-use network fails and is
+  # swallowed, so live sessions are safe; an empty network belonging to a
+  # session inside its create→sidecar-run window can race and lose, which fails
+  # that session closed with a clear error — rare, safe, retry succeeds. Every
+  # failure here is swallowed: a stale resource that resists removal must never
+  # abort this run.
   # claude-gh-* is the pre-rename prefix (the sidecar served only --gh then);
   # swept too so strays from an older version still get cleaned up. The
   # --egress-lock proxy (claude-egress-proxy-*, claude-egress-* networks)
@@ -827,11 +829,61 @@ prune_stale_auth_proxy() {
       [ -z "$stale_cid" ] && continue
       "$RUNTIME" rm -f "$stale_cid" >/dev/null 2>&1 || true
     done || true
+    reap_orphaned_sidecars "$stale_prefix" || true
     "$RUNTIME" network ls -q --filter "name=^$stale_prefix-" 2>/dev/null | while IFS= read -r stale_nid; do
       [ -z "$stale_nid" ] && continue
       "$RUNTIME" network rm "$stale_nid" >/dev/null 2>&1 || true
     done || true
   done
+}
+
+# Remove running <prefix>-proxy-* sidecars whose session is gone (#9). A
+# hard-killed run.sh never runs its EXIT trap, and its auth-proxy sidecar
+# would otherwise hold the real credentials indefinitely. Age alone is no
+# signal (sessions run for days), and neither is attachment alone: the agent
+# joins the network last, after image pulls and the egress image build. So a
+# sidecar goes only when
+#   - nothing but session sidecars is attached to any of its networks, and
+#   - the run.sh that started it (claude-docker.owner=<host>:<pid>) is on this
+#     host and no longer running, or, owned from another host sharing the
+#     engine, it started (claude-docker.started) over ORPHAN_GRACE ago.
+# Unlabelled sidecars (older versions) are left alone. Any lookup that fails
+# keeps the sidecar: a wrong removal cuts a live session off mid-flight.
+reap_orphaned_sidecars() {
+  local prefix="$1" cid info started owner nets net names name attached now me pid
+  now=$(date +%s)
+  me=$(uname -n 2>/dev/null) || me=""
+  "$RUNTIME" ps -q --filter "name=^$prefix-proxy-" --filter "status=running" 2>/dev/null |
+    while IFS= read -r cid; do
+      [ -n "$cid" ] || continue
+      # shellcheck disable=SC2016  # Go template, not shell
+      info=$("$RUNTIME" inspect --format '{{index .Config.Labels "claude-docker.started"}} {{index .Config.Labels "claude-docker.owner"}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null) || continue
+      read -r started owner nets <<<"$info"
+      [[ $started =~ ^[0-9]{1,10}$ ]] || continue
+      [[ $owner =~ ^[^:[:space:]]+:[0-9]+$ ]] || continue
+      [ -n "$nets" ] || continue
+      attached=0
+      for net in $nets; do
+        names=$("$RUNTIME" ps -a --filter "network=$net" --format '{{.Names}}' 2>/dev/null) || { attached=1; break; }
+        for name in $names; do
+          case "$name" in
+            claude-auth-proxy-*|claude-gh-proxy-*|claude-egress-proxy-*) ;;
+            *) attached=1 ;;
+          esac
+        done
+        [ "$attached" = 0 ] || break
+      done
+      [ "$attached" = 0 ] || continue
+      pid="${owner##*:}"
+      if [ -n "$me" ] && [ "${owner%:*}" = "$me" ]; then
+        # kill -0 fails with EPERM for another user's live process; ps -p
+        # still sees it.
+        if kill -0 "$pid" 2>/dev/null || ps -p "$pid" >/dev/null 2>&1; then continue; fi
+      else
+        [ $((now - started)) -gt "$ORPHAN_GRACE" ] || continue
+      fi
+      "$RUNTIME" rm -f "$cid" >/dev/null 2>&1 || true
+    done
 }
 
 detect_msys() {
@@ -2045,7 +2097,8 @@ create_stage() {
   EGRESS_NETWORK="claude-egress-$proxy_sid"
   EGRESS_OUT_NETWORK="claude-egress-out-$proxy_sid"
   EGRESS_SIDECAR="claude-egress-proxy-$proxy_sid"
-  # Under the stopped-only prune's claude-egress-proxy- prefix.
+  # Under the prune's claude-egress-proxy- prefix; unlabelled, so only a stopped
+  # one is removed there (they run with --rm anyway).
   EGRESS_PROBE_CONTROL="$EGRESS_SIDECAR-probe-control"
   EGRESS_PROBE_CHECK="$EGRESS_SIDECAR-probe-check"
 
@@ -2061,7 +2114,11 @@ create_stage() {
   # egress_save_log only warns, but `|| true` keeps a failure in it from
   # skipping the removals under set -e. The --egress-allowlist DNS probes run
   # with --rm, so removing them is normally a no-op.
+  SIDECAR_WATCHERS=() SESSION_STARTED=0 AUTH_PROXY_SERVICES=""
   trap '
+  [ "${#SIDECAR_WATCHERS[@]}" = 0 ] || kill "${SIDECAR_WATCHERS[@]}" 2>/dev/null || true
+  report_sidecar_exit "$AUTH_PROXY_SIDECAR" "auth-proxy sidecar" || true
+  [ "$WITH_EGRESS_LOCK" = "1" ] && { report_sidecar_exit "$EGRESS_SIDECAR" "--egress-lock proxy" || true; }
   case "$stage" in "$HOME/.cache/claude-docker/host."*) rm -rf "$stage" ;; esac
   egress_save_log || true
   if [ "$WITH_EGRESS_ALLOWLIST" = "1" ]; then
@@ -2411,6 +2468,15 @@ http://claude-docker-api-proxy:8080 {
 CADDY
 }
 
+# The labels reap_orphaned_sidecars decides by, in SIDECAR_LABELS: when the
+# sidecar started and which run.sh (host name and PID) owns it.
+set_sidecar_labels() {
+  SIDECAR_LABELS=(
+    --label "claude-docker.started=$(date +%s)"
+    --label "claude-docker.owner=$(uname -n 2>/dev/null || echo unknown):$$"
+  )
+}
+
 start_auth_sidecar() {
   local proxy_dir caddy_dir cfg_loaded ca_ready proxy_exited proxy_logs i entry agent_network
   local tls_active=0 services="" direct_hint="" sidecar_env sidecar_hosts
@@ -2487,18 +2553,20 @@ start_auth_sidecar() {
   # the container *starts*, so a Caddy that exits immediately (most often an
   # invalid policy snippet) needs its logs to diagnose — with --rm the
   # container, and its logs, would already be gone by the time we notice. The
-  # EXIT trap removes it on session end; a stopped stray from a hard-killed
-  # run.sh is swept by the stopped-only prune at the next start.
+  # EXIT trap removes it on session end; a stray from a hard-killed run.sh is
+  # swept by the next start's prune (set_sidecar_labels says how it knows).
   # The sidecar dials the upstreams itself, so it needs the static entries too.
   sidecar_hosts=()
   for entry in ${ADD_HOSTS[@]+"${ADD_HOSTS[@]}"}; do
     sidecar_hosts+=("--add-host" "$entry")
   done
+  set_sidecar_labels
   if ! "$RUNTIME" run -d \
       --name "$AUTH_PROXY_SIDECAR" \
       --network "$AUTH_PROXY_NETWORK" \
       --cap-drop ALL --cap-add NET_BIND_SERVICE \
       --security-opt no-new-privileges \
+      "${SIDECAR_LABELS[@]}" \
       "${sidecar_env[@]}" \
       ${sidecar_hosts[@]+"${sidecar_hosts[@]}"} \
       -v "$(hostpath "$caddy_dir"):/etc/caddy:ro" \
@@ -2614,6 +2682,7 @@ start_auth_sidecar() {
       "-e" "UV_SYSTEM_CERTS=1"
     )
   fi
+  AUTH_PROXY_SERVICES="$services"
   echo "claude-docker: auth-proxy sidecar '$AUTH_PROXY_SIDECAR' is active for $services — view the audit log with: $RUNTIME logs $AUTH_PROXY_SIDECAR" >&2
 }
 
@@ -2754,12 +2823,14 @@ start_egress_sidecar() {
     # needs none, and the proxy holds no secret. egress_started, which makes
     # the EXIT trap save a log, is set only once the container exists: a proxy
     # that never started has no log to save.
+    set_sidecar_labels
     if ! "$RUNTIME" run -d \
         --name "$EGRESS_SIDECAR" \
         --network "$EGRESS_OUT_NETWORK" \
         --user squid \
         --cap-drop ALL \
         --security-opt no-new-privileges \
+        "${SIDECAR_LABELS[@]}" \
         ${EGRESS_SIDECAR_ARGS[@]+"${EGRESS_SIDECAR_ARGS[@]}"} \
         -v "$(hostpath "$stage/egress-squid.conf"):/etc/squid/squid.conf:ro" \
         --entrypoint /usr/sbin/squid \
@@ -3299,6 +3370,45 @@ run_container() {
     "${CMD[@]}"
 }
 
+# While the agent runs, report a sidecar that exits (#9): without this a crash
+# shows up only as `connection refused` from gh, glab, git or Claude Code,
+# because --add-host still points at the dead address. No --restart policy: a
+# restarted container is not guaranteed its old address on the network, so the
+# agent's --add-host entries could point nowhere. One background `wait` per
+# sidecar; stdin is /dev/null so it never competes with the agent's -it
+# terminal. The EXIT trap kills the watchers before teardown removes the
+# sidecars, so a normal exit prints nothing.
+watch_sidecars() {
+  SESSION_STARTED=1
+  if [ -n "$AUTH_PROXY_SERVICES" ]; then
+    watch_sidecar "$AUTH_PROXY_SIDECAR" "auth-proxy sidecar" "$AUTH_PROXY_SERVICES access through it fails from here on"
+  fi
+  if [ "$WITH_EGRESS_LOCK" = "1" ]; then
+    watch_sidecar "$EGRESS_SIDECAR" "--egress-lock proxy" "outbound connections fail from here on"
+  fi
+}
+
+watch_sidecar() {
+  local name="$1" what="$2" effect="$3"
+  (
+    code=$("$RUNTIME" wait "$name" 2>/dev/null) || exit 0
+    printf '\r\nclaude-docker: the %s %s stopped (exit code %s); %s. Its log follows when this session ends.\r\n' \
+      "$what" "$name" "${code:-unknown}" "$effect" >&2
+  ) </dev/null &
+  SIDECAR_WATCHERS+=("$!")
+}
+
+# From the EXIT trap, before the sidecar is removed: if the session ran and
+# sidecar $1 is no longer running, print its exit code and last log lines.
+report_sidecar_exit() {
+  local name="$1" what="$2" state
+  [ "${SESSION_STARTED:-0}" = 1 ] || return 0
+  state=$("$RUNTIME" inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$name" 2>/dev/null) || return 0
+  case "$state" in ''|running*) return 0 ;; esac
+  echo "claude-docker: the $what $name stopped during the session (${state%% *}, exit code ${state#* }). Its last log lines:" >&2
+  "$RUNTIME" logs "$name" 2>&1 | tail -15 | sed 's/^/  | /' >&2 || true
+}
+
 main() {
   set -euo pipefail
   init_shell
@@ -3328,6 +3438,7 @@ main() {
   build_cmd
   build_volume_mounts
   build_session_env
+  watch_sidecars
   run_container
 }
 
