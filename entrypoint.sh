@@ -85,14 +85,16 @@ verify_mounts() {
 # mounted read-only at PLUGINS_SRC, and CLAUDE_DOCKER_PLUGINS lists each
 # approved plugin as <name>=<SHA-256 of its manifest>, colon-separated. The
 # stage dir is on the host, where another session's workspace may reach it,
-# so claude never loads from it: each listed plugin is copied to PLUGINS_DIR,
-# on the container's own filesystem and owned by root, and kept only if the
-# copy's manifest hashes to what was approved. Nothing else in PLUGINS_SRC is
+# so claude never loads from it: each listed plugin is copied to PLUGINS_TMP,
+# on the container's own filesystem and owned by root, and moved to
+# PLUGINS_DIR, the folder claude loads, only if the copy is a real folder
+# whose manifest hashes to what was approved. Nothing else in PLUGINS_SRC is
 # copied. A plugin that doesn't match is left out with an error and the
 # session starts without it. sha256_cmd, sha256_stdin and plugin_manifest are
 # copies of run.sh's; a bats test keeps them identical.
 PLUGINS_SRC=/run/claude-docker/plugins.src
 PLUGINS_DIR=/run/claude-docker/plugins
+PLUGINS_TMP=/run/claude-docker/plugins.tmp
 
 # The SHA-256 command: sha256sum (Linux, Git Bash) or shasum (macOS).
 sha256_cmd() {
@@ -139,10 +141,17 @@ plugin_manifest() {
 }
 
 install_plugins() {
-  local list="${CLAUDE_DOCKER_PLUGINS:-}" e n want got man entries=()
+  local list="${CLAUDE_DOCKER_PLUGINS:-}" e n want got man t entries=()
   unset CLAUDE_DOCKER_PLUGINS
   [ -n "$list" ] || return 0
-  { rm -r -f -- "$PLUGINS_DIR" && mkdir -p -- "$PLUGINS_DIR" && chmod 755 "$PLUGINS_DIR"; } || return
+  plugin_scrap "$PLUGINS_TMP"
+  plugin_scrap "$PLUGINS_DIR"
+  # A folder that couldn't be cleared may hold something claude would load.
+  if [ -e "$PLUGINS_DIR" ] || [ -L "$PLUGINS_DIR" ] || [ -e "$PLUGINS_TMP" ] || [ -L "$PLUGINS_TMP" ]; then
+    printf 'entrypoint: ERROR could not clear %s or %s.\n' "$PLUGINS_DIR" "$PLUGINS_TMP" >&2
+    return 1
+  fi
+  { mkdir -p -- "$PLUGINS_DIR" "$PLUGINS_TMP" && chmod 755 "$PLUGINS_DIR" && chmod 700 "$PLUGINS_TMP"; } || return
   IFS=: read -ra entries <<<"$list"
   for e in "${entries[@]}"; do
     n=${e%%=*}
@@ -152,18 +161,40 @@ install_plugins() {
         printf 'entrypoint: ERROR ignoring a plugin entry with an invalid name.\n' >&2
         continue ;;
     esac
-    # The manifest is taken before chmod, which could otherwise add an owner
-    # execute bit (a+X on a file only group or others could execute).
-    if [ -L "$PLUGINS_SRC/$n" ] || [ ! -d "$PLUGINS_SRC/$n" ] \
-       || ! cp -RP -- "$PLUGINS_SRC/$n" "$PLUGINS_DIR/$n" \
-       || ! man=$(plugin_manifest "$PLUGINS_DIR/$n") \
-       || ! got=$(printf '%s\n' "$man" | sha256_stdin) \
-       || [ "$got" != "$want" ] \
-       || ! chmod -R a+rX -- "$PLUGINS_DIR/$n"; then
-      rm -r -f -- "${PLUGINS_DIR:?}/$n"
-      printf 'entrypoint: ERROR not loading plugin %s: its staged files changed after you approved them, or could not be copied; start claude-docker again to review it.\n' "$n" >&2
+    # Copied and checked in PLUGINS_TMP, which claude never loads, and moved
+    # into PLUGINS_DIR only once it matches: a copy that fails is never in
+    # PLUGINS_DIR, even if it can't be deleted (container root has no
+    # CAP_DAC_OVERRIDE, so a 0555 folder from the stage resists rm). The
+    # checks are on the copy, which nothing outside the container can change,
+    # not on PLUGINS_SRC, which another session may swap for a link between a
+    # check and the cp. The manifest is taken before chmod, which could
+    # otherwise add an owner execute bit (a+X on a file only group or others
+    # could execute).
+    t="$PLUGINS_TMP/$n"
+    if cp -RP -- "$PLUGINS_SRC/$n" "$t" \
+       && [ ! -L "$t" ] && [ -d "$t" ] \
+       && man=$(plugin_manifest "$t") \
+       && got=$(printf '%s\n' "$man" | sha256_stdin) \
+       && [ "$got" = "$want" ] \
+       && chmod -R u+w,a+rX -- "$t" \
+       && mv -T -- "$t" "$PLUGINS_DIR/$n"; then
+      continue
     fi
+    printf 'entrypoint: ERROR not loading plugin %s: its staged files changed after you approved them, or could not be copied; start claude-docker again to review it.\n' "$n" >&2
   done
+  plugin_scrap "$PLUGINS_TMP"
+  return 0
+}
+
+# Remove $1, including folders its owner can't write (cp keeps a 0555 mode
+# from the stage, and root without CAP_DAC_OVERRIDE can't empty those). A
+# link at $1 is removed, never followed.
+plugin_scrap() {
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    chmod -R u+rwX -- "$1" 2>/dev/null
+  fi
+  rm -r -f -- "$1" 2>/dev/null
+  return 0
 }
 
 # Seed /root/.claude/settings.json from the host settings.docker.json that

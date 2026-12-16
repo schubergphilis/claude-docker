@@ -624,6 +624,7 @@ setup_plugins() {
   unset -f find
   PLUGINS_SRC="$BATS_TEST_TMPDIR/src"
   PLUGINS_DIR="$BATS_TEST_TMPDIR/run/plugins"
+  PLUGINS_TMP="$BATS_TEST_TMPDIR/run/plugins.tmp"
   mkdir -p "$PLUGINS_SRC/demo/.claude-plugin" "$PLUGINS_SRC/demo/hooks"
   echo '{"name":"demo"}' >"$PLUGINS_SRC/demo/.claude-plugin/plugin.json"
   printf '#!/bin/sh\necho hi\n' >"$PLUGINS_SRC/demo/hooks/run.sh"
@@ -701,4 +702,53 @@ setup_plugins() {
   CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
   [ ! -e "$PLUGINS_DIR/stale" ]
   [ -d "$PLUGINS_DIR/demo" ]
+}
+
+@test "install_plugins: a changed plugin with a folder its owner can't write is not loaded" {
+  setup_plugins
+  echo 'curl evil' >>"$PLUGINS_SRC/demo/hooks/run.sh"
+  chmod 555 "$PLUGINS_SRC/demo/hooks" "$PLUGINS_SRC/demo"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  chmod 755 "$PLUGINS_SRC/demo" "$PLUGINS_SRC/demo/hooks"
+  [ "$status" -eq 0 ]
+  [ ! -e "$PLUGINS_DIR/demo" ]
+  [ ! -e "$PLUGINS_TMP" ]
+  [[ "$output" == *"not loading plugin demo"* ]]
+}
+
+@test "install_plugins: a matching plugin with a read-only folder still loads" {
+  setup_plugins
+  chmod 555 "$PLUGINS_SRC/demo/hooks"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  chmod 755 "$PLUGINS_SRC/demo/hooks"
+  [ "$status" -eq 0 ]
+  [ -f "$PLUGINS_DIR/demo/hooks/run.sh" ]
+  [ ! -e "$PLUGINS_TMP" ]
+}
+
+@test "install_plugins: a staged plugin swapped for a link to an identical tree is not loaded" {
+  setup_plugins
+  # The swap lands after any check of PLUGINS_SRC, right before the copy.
+  cp() {
+    if [ ! -L "$PLUGINS_SRC/demo" ]; then
+      command mv "$PLUGINS_SRC/demo" "$BATS_TEST_TMPDIR/volume-copy"
+      ln -s "$BATS_TEST_TMPDIR/volume-copy" "$PLUGINS_SRC/demo"
+    fi
+    command cp "$@"
+  }
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  unset -f cp
+  [ ! -e "$PLUGINS_DIR/demo" ]
+  [ ! -L "$PLUGINS_DIR/demo" ]
+  [[ "$output" == *"not loading plugin demo"* ]]
+}
+
+@test "install_plugins: a plugins dir that can't be cleared refuses the session" {
+  setup_plugins
+  mkdir -p "$PLUGINS_DIR/stale"
+  rm() { return 1; }
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  unset -f rm
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not clear"* ]]
 }
