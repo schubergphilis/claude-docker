@@ -91,7 +91,7 @@ The host's `plugins/` directory is NOT carried over: it is Claude Code's own mar
 
 ### Requirement: Load forwarded plugins
 
-When at least one plugin from `plugins.docker/` is approved, `run.sh` SHALL mount the approved ones read-only at `/run/claude-docker/plugins`, outside `/root`, and pass `--plugin-dir /run/claude-docker/plugins` to `claude`. Loading SHALL need no marketplace registration, no `enabledPlugins` entry, no clone and no forge credential. When no plugin is mounted, `run.sh` SHALL add no `--plugin-dir`. `--plugin-dir` flags the user gives after `--` SHALL still be passed.
+When a plugin from `plugins.docker/` is approved, `run.sh` SHALL mount the staged copies of the approved ones read-only at `/run/claude-docker/plugins.src`, pass their approved manifest hashes to the entrypoint, and pass `--plugin-dir /run/claude-docker/plugins` to `claude`. Loading SHALL need no marketplace, clone or forge credential. When no plugin is mounted, `run.sh` SHALL add no `--plugin-dir`. `--plugin-dir` flags the user gives after `--` SHALL still be passed.
 
 #### Scenario: Forwarded plugin is available in the session
 
@@ -118,11 +118,21 @@ When at least one plugin from `plugins.docker/` is approved, `run.sh` SHALL moun
 - **WHEN** user runs `claude-docker ~/repo -- --plugin-dir /workspaces/repo/my-plugin`
 - **THEN** `claude` is started with both `--plugin-dir /run/claude-docker/plugins` and `--plugin-dir /workspaces/repo/my-plugin`
 
-#### Scenario: The mounted plugin cannot be changed from the session
+### Requirement: The entrypoint loads only a verified copy
 
-- **GIVEN** a plugin was loaded from `/run/claude-docker/plugins/`
-- **WHEN** a session tries to write a file under `/run/claude-docker/plugins/`
+The entrypoint SHALL copy each plugin `run.sh` lists, and nothing else, from `/run/claude-docker/plugins.src` into `/run/claude-docker/plugins` on the container's own filesystem, outside `/root` and owned by root. It SHALL keep a plugin there only when its copy's manifest hashes to the approved hash. A plugin that doesn't match SHALL be left out with an error, and the session SHALL start without it.
+
+#### Scenario: The loaded plugin cannot be changed from the session
+
+- **GIVEN** a plugin was loaded from `/run/claude-docker/plugins/` in a session running as a non-root user
+- **WHEN** the session tries to write a file under `/run/claude-docker/plugins/`
 - **THEN** the write fails
+
+#### Scenario: The stage folder changes after approval
+
+- **GIVEN** the user approved `my-plugin` at the prompt
+- **WHEN** a file in its staged copy on the host is changed, added or removed before the entrypoint copies it
+- **THEN** the entrypoint does not put `my-plugin` in `/run/claude-docker/plugins/`, prints an error naming it, and the session starts without it
 
 ### Requirement: Forwarded plugins need approval on the host
 
@@ -163,7 +173,7 @@ When at least one plugin from `plugins.docker/` is approved, `run.sh` SHALL moun
 
 ### Requirement: The approval prompt shows every change truthfully
 
-The approval prompt SHALL list changed folders as well as files, mark every changed file except a README, licence, notice, changelog or image as one that may run code, list those first, print at most 40 entries with a count of the rest, and name the staged copy to review. A plugin with anything but printable ASCII, or a backslash, in a file name SHALL be left out with a warning and never listed, so no name can rewrite what the prompt shows.
+The approval prompt SHALL list changed folders as well as files, mark every changed file as one that may run code except a non-executable image or a file named exactly `README`, `LICENSE`, `LICENCE`, `COPYING`, `NOTICE` or `CHANGELOG` (bare, `.md` or `.txt`), list those first, print at most 40 entries with a count of the rest, and name the staged copy to review. A plugin with a file name holding anything but printable ASCII, or a backslash, SHALL be left out with a warning and never listed.
 
 #### Scenario: Escape sequence in a file name
 
@@ -182,6 +192,12 @@ The approval prompt SHALL list changed folders as well as files, mark every chan
 - **GIVEN** a plugin update changes `skills/x/SKILL.md` and `README.md`
 - **WHEN** user runs `claude-docker ~/repo` at a terminal
 - **THEN** the prompt marks `skills/x/SKILL.md` as a file that may run code, and does not mark `README.md`
+
+#### Scenario: A script named like a README
+
+- **GIVEN** a plugin update adds `hooks/README.sh`
+- **WHEN** user runs `claude-docker ~/repo` at a terminal
+- **THEN** the prompt marks `hooks/README.sh` as a file that may run code
 
 #### Scenario: Only a folder changed
 
@@ -219,15 +235,35 @@ The approval prompt SHALL list changed folders as well as files, mark every chan
 
 #### Scenario: Approvals in a writable workspace
 
-- **GIVEN** `~/.local` is opened as a writable workspace
+- **GIVEN** `~/.local` holds the approval store
 - **WHEN** user runs `claude-docker ~/.local`
-- **THEN** no plugin from `plugins.docker/` is mounted or loaded, and `run.sh` prints a warning
+- **THEN** `run.sh` does not start the session, and says which workspace overlaps which folder (see "No session can reach the stage or state folders")
 
 #### Scenario: Path written in another case
 
 - **GIVEN** a case-insensitive host filesystem, and `~/.claude/plugins.docker/p` links to `~/git-work/p`
 - **WHEN** user runs `claude-docker ~/Git-Work/P`
 - **THEN** the plugin is not mounted or loaded
+
+### Requirement: No session can reach the stage or state folders
+
+`run.sh` SHALL refuse to start a session when a writable workspace overlaps (is, lies inside, or contains) the stage root `~/.cache/claude-docker` or the state folder `$XDG_STATE_HOME/claude-docker` (default `~/.local/state/claude-docker`), compared by device and inode, before anything is staged. It SHALL also refuse when either folder is a symlink, or exists and is not a directory owned by the user. A read-only workspace SHALL NOT count. There SHALL be no override.
+
+#### Scenario: Home folder as a writable workspace
+
+- **WHEN** user runs `claude-docker ~`
+- **THEN** `run.sh` does not start the session, names the workspace and the folder it overlaps, and suggests a narrower folder or `--ro=PATH`
+
+#### Scenario: Home folder read-only
+
+- **WHEN** user runs `claude-docker ~/repo --ro=~`
+- **THEN** the session starts
+
+#### Scenario: Planted stage root link
+
+- **GIVEN** `~/.cache/claude-docker` is a symlink
+- **WHEN** user runs `claude-docker ~/repo`
+- **THEN** `run.sh` does not start the session, and says the folder must be a directory owned by the user
 
 ### Requirement: Per-session data for forwarded plugins
 

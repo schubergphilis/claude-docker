@@ -668,7 +668,22 @@ check_plugin() {
     fail "plugin-present: ${dir}/.claude-plugin/plugin.json missing (approved plugin not mounted)"
     return
   fi
-  assert_write_fails_ro "plugin-ro" "${dir}"
+  # The entrypoint's verified copy on the container's own filesystem, not the
+  # host's stage dir mounted in: no mount there, owned by root, and closed to
+  # a non-root session. A root session can write anywhere in its own container.
+  if awk -v m="$PLUGINS_DIR" '$2 == m { f = 1 } END { exit !f }' "$PROC_MOUNTS"; then
+    fail "plugin-copy: ${PLUGINS_DIR} is a mount (the host's stage dir is loaded, not the entrypoint's verified copy)"
+  else
+    pass "plugin-copy: ${PLUGINS_DIR} is the container's own copy"
+  fi
+  if [ "$(id -u)" = 0 ]; then
+    pass "plugin-ro: root session (its own container's copy)"
+  elif touch "${dir}/__smoke_write_test" 2>/dev/null; then
+    rm -f "${dir}/__smoke_write_test"
+    fail "plugin-ro: the session can write ${dir}"
+  else
+    pass "plugin-ro: the session can't write ${dir}"
+  fi
   if awk -v m="$data" '$2 == m && $3 == "tmpfs" { f = 1 } END { exit !f }' "$PROC_MOUNTS"; then
     pass "plugin-data: ${data} is a tmpfs"
   else

@@ -2030,7 +2030,7 @@ setup_plugin() {
   echo '{"hooks":{}}' >"$PLUG/hooks/hooks.json"
   echo obj >"$PLUG/.git/HEAD"
   ln -s "$PLUG" "$CLAUDE_CONFIG_DIR/plugins.docker/demo"
-  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=() MOUNT_ARGS=()
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=() MOUNT_ARGS=() ENV_ARGS=()
   plugin_tty() { return 1; }
 }
 # Add workspace $1 (made if missing) as build_workspace_mounts would record
@@ -2045,7 +2045,7 @@ approve_plugins() {
   stage_plugins <<<y >/dev/null 2>&1
   plugin_tty() { return 1; }
   rm -rf "$stage" && mkdir -p "$stage"
-  MOUNT_ARGS=() PLUGINS_MOUNTED=0
+  MOUNT_ARGS=() ENV_ARGS=() PLUGINS_MOUNTED=0
 }
 
 @test "stage_plugins: a new plugin is asked about, and yes loads it read-only and records it" {
@@ -2067,7 +2067,11 @@ approve_plugins() {
   [ "$PLUGINS_MOUNTED" = 1 ]
   [ "$(cat "$stage/plugins.docker/demo/skills/hello/SKILL.md")" = "say hello" ]
   [ ! -e "$stage/plugins.docker/demo/.git" ]
-  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/plugins.docker:/run/claude-docker/plugins:ro"* ]]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/plugins.docker:/run/claude-docker/plugins.src:ro"* ]]
+  # The entrypoint gets the hash of what was approved, and loads only a copy
+  # that hashes the same.
+  sum=$(printf '%s\n' "$(plugin_manifest "$stage/plugins.docker/demo")" | sha256_stdin)
+  [[ "$(lines_of "${ENV_ARGS[@]}")" == *$'-e\nCLAUDE_DOCKER_PLUGINS=demo='"$sum"* ]]
   [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *$'--tmpfs\n/root/.claude/plugins/data/demo-inline'* ]]
   ls "$HOME/.local/state/claude-docker/plugins/"*/demo.manifest
 }
@@ -2394,6 +2398,92 @@ approve_plugins() {
   [ "${lines[0]}" = "51 file(s) or folder(s) differ, 1 of them may run code:" ]
   [ "${lines[1]}" = $'added\thook.js (may run code)' ]
   [ "${lines[$((PLUGINS_LIST_MAX + 1))]}" = "... and 11 more" ]
+}
+
+@test "plugin_changes: only exact documentation names and images are not code" {
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d/hooks"
+  docs="README README.md README.txt LICENSE LICENCE.md COPYING NOTICE CHANGELOG.md logo.png"
+  code="hooks/README.sh hooks/CHANGELOG-hook.js LICENSE-hook.py README.md.sh"
+  for f in $docs $code; do echo x >"$d/$f"; done
+  plugin_manifest "$d" >"$BATS_TEST_TMPDIR/new"
+  run plugin_changes "$BATS_TEST_TMPDIR/none" "$BATS_TEST_TMPDIR/new"
+  [ "${lines[0]}" = "14 file(s) or folder(s) differ, 4 of them may run code:" ]
+  for f in $code; do printf '%s\n' "$output" | grep -qxF "added	$f (may run code)"; done
+  for f in $docs; do printf '%s\n' "$output" | grep -qxF "added	$f"; done
+}
+
+@test "plugin_manifest: an entry that is not a file, folder or link fails" {
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d"
+  echo x >"$d/a"
+  plugin_manifest "$d" >/dev/null
+  mkfifo "$d/pipe"
+  run plugin_manifest "$d"
+  [ "$status" -ne 0 ]
+}
+
+@test "entrypoint.sh carries the same manifest functions as run.sh" {
+  a=$(declare -f sha256_cmd sha256_stdin plugin_manifest)
+  b=$(bash -c 'source "$1" && declare -f sha256_cmd sha256_stdin plugin_manifest' _ "$BATS_TEST_DIRNAME/../../entrypoint.sh")
+  [ -n "$a" ]
+  [ "$a" = "$b" ]
+}
+
+# --- guard_host_dirs (stage root and state dir out of reach) ---
+
+@test "guard_host_dirs: a writable workspace containing the stage root refuses to start" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  add_ws "$HOME"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"not starting: writable workspace '$HOME' overlaps $HOME/.cache/claude-docker"*"--ro=PATH"* ]]
+}
+
+@test "guard_host_dirs: a workspace inside the stage root, or one holding the state dir, refuses to start" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  add_ws "$HOME/.cache/claude-docker/host.other"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker"
+  [ "$status" -eq 1 ]
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  add_ws "$HOME/.local"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker" "$HOME/.local/state/claude-docker"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"overlaps $HOME/.local/state/claude-docker"* ]]
+}
+
+@test "guard_host_dirs: a workspace reached through a symlink is matched by inode" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  ln -s "$HOME" "$BATS_TEST_TMPDIR/home-link"
+  add_ws "$BATS_TEST_TMPDIR/home-link"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker"
+  [ "$status" -eq 1 ]
+}
+
+@test "guard_host_dirs: read-only and unrelated workspaces start, and the folders are made" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  add_ws "$HOME" 1
+  add_ws "$BATS_TEST_TMPDIR/repo"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker" "$HOME/.local/state/claude-docker"
+  [ "$status" -eq 0 ]
+  [ -d "$HOME/.cache/claude-docker" ]
+  [ -d "$HOME/.local/state/claude-docker" ]
+}
+
+@test "guard_host_dirs: a symlinked stage root refuses to start" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  mkdir -p "$HOME/.cache" "$BATS_TEST_TMPDIR/elsewhere"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$HOME/.cache/claude-docker"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"must be a directory owned by you, not a symlink"* ]]
+}
+
+@test "guard_host_dirs: a folder that can't be created is skipped" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  : >"$BATS_TEST_TMPDIR/file"
+  run --separate-stderr guard_host_dirs "$BATS_TEST_TMPDIR/file/state/claude-docker"
+  [ "$status" -eq 0 ]
 }
 
 @test "plugin_name: only the one top-level name counts" {

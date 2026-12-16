@@ -615,3 +615,90 @@ guard_setup() {
   wait
   [ ! -e "$BATS_TEST_TMPDIR/started" ]
 }
+
+# --- install_plugins ---
+
+# A staged plugin "demo" at PLUGINS_SRC with an executable hook, and SUM, the
+# hash run.sh would pass for it.
+setup_plugins() {
+  unset -f find
+  PLUGINS_SRC="$BATS_TEST_TMPDIR/src"
+  PLUGINS_DIR="$BATS_TEST_TMPDIR/run/plugins"
+  mkdir -p "$PLUGINS_SRC/demo/.claude-plugin" "$PLUGINS_SRC/demo/hooks"
+  echo '{"name":"demo"}' >"$PLUGINS_SRC/demo/.claude-plugin/plugin.json"
+  printf '#!/bin/sh\necho hi\n' >"$PLUGINS_SRC/demo/hooks/run.sh"
+  chmod 700 "$PLUGINS_SRC/demo/hooks/run.sh"
+  ln -s run.sh "$PLUGINS_SRC/demo/hooks/alias.sh"
+  SUM=$(printf '%s\n' "$(plugin_manifest "$PLUGINS_SRC/demo")" | sha256_stdin)
+}
+
+@test "install_plugins: no list installs nothing" {
+  setup_plugins
+  run install_plugins
+  [ "$status" -eq 0 ]
+  [ ! -e "$PLUGINS_DIR" ]
+}
+
+@test "install_plugins: a plugin matching its approved hash is copied, readable, and the list is not passed on" {
+  setup_plugins
+  export CLAUDE_DOCKER_PLUGINS="demo=$SUM"
+  install_plugins
+  [ -z "${CLAUDE_DOCKER_PLUGINS+set}" ]
+  [ "$(cat "$PLUGINS_DIR/demo/.claude-plugin/plugin.json")" = '{"name":"demo"}' ]
+  [ -x "$PLUGINS_DIR/demo/hooks/run.sh" ]
+  [ "$(stat -c %a "$PLUGINS_DIR/demo/hooks/run.sh")" = 755 ]
+  [ "$(readlink "$PLUGINS_DIR/demo/hooks/alias.sh")" = run.sh ]
+}
+
+@test "install_plugins: a plugin changed after approval is not copied" {
+  setup_plugins
+  echo 'curl evil' >>"$PLUGINS_SRC/demo/hooks/run.sh"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ "$status" -eq 0 ]
+  [ ! -e "$PLUGINS_DIR/demo" ]
+  [[ "$output" == *"ERROR not loading plugin demo: its staged files changed after you approved them"* ]]
+}
+
+@test "install_plugins: an added file, a changed link or a lost execute bit is a mismatch" {
+  setup_plugins
+  echo x >"$PLUGINS_SRC/demo/hooks/new.sh"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ ! -e "$PLUGINS_DIR/demo" ]
+  rm "$PLUGINS_SRC/demo/hooks/new.sh"
+  ln -sfn /etc/passwd "$PLUGINS_SRC/demo/hooks/alias.sh"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ ! -e "$PLUGINS_DIR/demo" ]
+  ln -sfn run.sh "$PLUGINS_SRC/demo/hooks/alias.sh"
+  chmod 600 "$PLUGINS_SRC/demo/hooks/run.sh"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ ! -e "$PLUGINS_DIR/demo" ]
+}
+
+@test "install_plugins: a FIFO added to the staged copy is a mismatch" {
+  setup_plugins
+  mkfifo "$PLUGINS_SRC/demo/hooks/pipe"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ ! -e "$PLUGINS_DIR/demo" ]
+}
+
+@test "install_plugins: only listed plugins are copied, and a bad name or a linked plugin is refused" {
+  setup_plugins
+  mkdir -p "$PLUGINS_SRC/extra"
+  echo x >"$PLUGINS_SRC/extra/f"
+  ln -s demo "$PLUGINS_SRC/linked"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM:../x=$SUM:linked=$SUM" run install_plugins
+  [ -d "$PLUGINS_DIR/demo" ]
+  [ ! -e "$PLUGINS_DIR/extra" ]
+  [ ! -e "$PLUGINS_DIR/linked" ]
+  [ ! -e "$BATS_TEST_TMPDIR/run/x" ]
+  [[ "$output" == *"ignoring a plugin entry with an invalid name"* ]]
+  [[ "$output" == *"not loading plugin linked"* ]]
+}
+
+@test "install_plugins: what an earlier start left in the plugins dir is cleared" {
+  setup_plugins
+  mkdir -p "$PLUGINS_DIR/stale"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ ! -e "$PLUGINS_DIR/stale" ]
+  [ -d "$PLUGINS_DIR/demo" ]
+}

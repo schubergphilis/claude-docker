@@ -25,7 +25,7 @@ SECRET = "glpat-from-host-glab"
 # a PATH without glab. Listed rather than copied from /usr/bin, so the test
 # doesn't depend on what the runner image ships. If run.sh starts calling
 # another command, the run fails with "command not found": add it here.
-RUN_SH_TOOLS = ("basename", "bash", "cp", "git", "id", "mkdir", "mktemp", "rm", "sed", "uname")
+RUN_SH_TOOLS = ("basename", "bash", "cp", "dirname", "git", "id", "mkdir", "mktemp", "rm", "sed", "stat", "uname")
 
 # Records the agent `run --rm`: argv plus the values docker would read for
 # GITLAB_TOKEN / GITLAB_HOST. The sidecar `run -d` is recorded separately, and

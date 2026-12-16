@@ -299,11 +299,29 @@ write_mounts() {
     "$ROOT_HOME/.claude/plugins/data/smoke-plugin-inline"
   echo '{}' >"$PLUGINS_DIR/smoke-plugin/.claude-plugin/plugin.json"
   echo "tmpfs $ROOT_HOME/.claude/plugins/data/smoke-plugin-inline tmpfs rw 0 0" >"$PROC_MOUNTS"
+  id() { echo 1000; }
+  touch() { case "$1" in "$PLUGINS_DIR"/*) return 1 ;; esac; command touch "$@"; }
   run check_plugin
   [[ "$output" == *"PASS: plugin-present"* ]]
+  [[ "$output" == *"PASS: plugin-copy"* ]]
+  [[ "$output" == *"PASS: plugin-ro: the session can't write"* ]]
   [[ "$output" == *"PASS: plugin-data:"* ]]
   [[ "$output" == *"PASS: plugin-data-write"* ]]
   [[ "$output" != *FAIL* ]]
+}
+
+@test "check_plugin: a plugin dir that is a mount, or writable by the session, fails" {
+  export EXPECT_PLUGIN=1
+  mkdir -p "$PLUGINS_DIR/smoke-plugin/.claude-plugin" \
+    "$ROOT_HOME/.claude/plugins/data/smoke-plugin-inline"
+  echo '{}' >"$PLUGINS_DIR/smoke-plugin/.claude-plugin/plugin.json"
+  printf '%s\n' "/dev/x $PLUGINS_DIR ext4 ro 0 0" \
+    "tmpfs $ROOT_HOME/.claude/plugins/data/smoke-plugin-inline tmpfs rw 0 0" >"$PROC_MOUNTS"
+  id() { echo 1000; }
+  run check_plugin
+  [[ "$output" == *"FAIL: plugin-copy"* ]]
+  [[ "$output" == *"FAIL: plugin-ro: the session can write"* ]]
+  [ ! -e "$PLUGINS_DIR/smoke-plugin/__smoke_write_test" ]
 }
 
 @test "check_plugin: a missing plugin or a data dir on the volume fails" {

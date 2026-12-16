@@ -81,6 +81,91 @@ verify_mounts() {
   [ "$bad" = 0 ]
 }
 
+# Forwarded plugins (run.sh's stage_plugins). The host's staged copy is
+# mounted read-only at PLUGINS_SRC, and CLAUDE_DOCKER_PLUGINS lists each
+# approved plugin as <name>=<SHA-256 of its manifest>, colon-separated. The
+# stage dir is on the host, where another session's workspace may reach it,
+# so claude never loads from it: each listed plugin is copied to PLUGINS_DIR,
+# on the container's own filesystem and owned by root, and kept only if the
+# copy's manifest hashes to what was approved. Nothing else in PLUGINS_SRC is
+# copied. A plugin that doesn't match is left out with an error and the
+# session starts without it. sha256_cmd, sha256_stdin and plugin_manifest are
+# copies of run.sh's; a bats test keeps them identical.
+PLUGINS_SRC=/run/claude-docker/plugins.src
+PLUGINS_DIR=/run/claude-docker/plugins
+
+# The SHA-256 command: sha256sum (Linux, Git Bash) or shasum (macOS).
+sha256_cmd() {
+  if command -v sha256sum >/dev/null 2>&1; then echo sha256sum
+  elif command -v shasum >/dev/null 2>&1; then echo "shasum -a 256"
+  else return 1
+  fi
+}
+
+# SHA-256 of stdin as bare hex.
+sha256_stdin() {
+  local cmd out
+  cmd=$(sha256_cmd) || return 1
+  # shellcheck disable=SC2086  # "shasum -a 256" is meant to split
+  out=$($cmd) || return 1
+  printf '%s\n' "${out%% *}"
+}
+
+plugin_manifest() {
+  (
+    set -o pipefail
+    cd -- "$1" || exit 1
+    cmd=$(sha256_cmd) || exit 1
+    tab=$(printf '\t')
+    bad=$(LC_ALL=C find . -mindepth 1 \( -name '*[! -~]*' -o -name '*\\*' -o \( ! -type f ! -type d ! -type l \) \) -print -quit) || exit 1
+    [ -z "$bad" ] || exit 1
+    {
+      LC_ALL=C find . -mindepth 1 -type d -print | sed 's|^\./||' | awk '{ print "d\t-\t-\t" $0 }' || exit 1
+      LC_ALL=C find . -type l -print | while IFS= read -r p; do
+        # ./-prefixed, so a name starting with - is not read as an option.
+        t=$(readlink "$p") || exit 1
+        printf 'l\t-\t%s\t%s\n' "$(printf '%s' "$t" | sha256_stdin)" "${p#./}"
+      done || exit 1
+      # shellcheck disable=SC2086  # "shasum -a 256" is meant to split
+      LC_ALL=C awk '
+        FILENAME == ARGV[1] { x[$0] = 1; next }
+        { h = $1; p = substr($0, length(h) + 2)
+          # sha256sum -b and Git Bash mark binary mode with "*".
+          if (substr(p, 1, 1) == " " || substr(p, 1, 1) == "*") p = substr(p, 2)
+          print "f\t" ((p in x) ? "x" : "-") "\t" h "\t" substr(p, 3) }
+      ' <(LC_ALL=C find . -type f -perm -100 -print) <(LC_ALL=C find . -type f -exec $cmd {} +) || exit 1
+    } | LC_ALL=C sort -t "$tab" -k4
+  )
+}
+
+install_plugins() {
+  local list="${CLAUDE_DOCKER_PLUGINS:-}" e n want got man entries=()
+  unset CLAUDE_DOCKER_PLUGINS
+  [ -n "$list" ] || return 0
+  { rm -r -f -- "$PLUGINS_DIR" && mkdir -p -- "$PLUGINS_DIR" && chmod 755 "$PLUGINS_DIR"; } || return
+  IFS=: read -ra entries <<<"$list"
+  for e in "${entries[@]}"; do
+    n=${e%%=*}
+    want=${e#*=}
+    case $n in
+      "" | . | .. | *[!A-Za-z0-9._-]*)
+        printf 'entrypoint: ERROR ignoring a plugin entry with an invalid name.\n' >&2
+        continue ;;
+    esac
+    # The manifest is taken before chmod, which could otherwise add an owner
+    # execute bit (a+X on a file only group or others could execute).
+    if [ -L "$PLUGINS_SRC/$n" ] || [ ! -d "$PLUGINS_SRC/$n" ] \
+       || ! cp -RP -- "$PLUGINS_SRC/$n" "$PLUGINS_DIR/$n" \
+       || ! man=$(plugin_manifest "$PLUGINS_DIR/$n") \
+       || ! got=$(printf '%s\n' "$man" | sha256_stdin) \
+       || [ "$got" != "$want" ] \
+       || ! chmod -R a+rX -- "$PLUGINS_DIR/$n"; then
+      rm -r -f -- "${PLUGINS_DIR:?}/$n"
+      printf 'entrypoint: ERROR not loading plugin %s: its staged files changed after you approved them, or could not be copied; start claude-docker again to review it.\n' "$n" >&2
+    fi
+  done
+}
+
 # Seed /root/.claude/settings.json from the host settings.docker.json that
 # run.sh forwards at the seed path. A copy, not a bind mount at the real path:
 # Claude Code persists settings by renaming a tmp file over settings.json, and
@@ -336,6 +421,7 @@ main() {
   # an ||/if context or under bats `run`, and a failed step must not
   # fall through to the exec.
   verify_mounts || return
+  install_plugins || return
   seed_settings || return
   install_cas || return
   trust_workspaces || return

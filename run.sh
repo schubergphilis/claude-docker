@@ -249,7 +249,9 @@ on every run; the regular settings.json is never forwarded automatically.
 Each plugin in <config-dir>/plugins.docker/ (a directory, or one symlink to a
 checkout) is copied read-only into the container and loaded with
 --plugin-dir, after you approve it at a terminal prompt; a new or changed
-plugin asks again. A plugin inside a writable workspace is not loaded.
+plugin asks again. A plugin inside a writable workspace is not loaded. A
+writable workspace that overlaps ~/.cache/claude-docker or claude-docker's
+state folder (for example ~ itself) refuses to start: open it with --ro=PATH.
 EOF
 }
 
@@ -594,15 +596,10 @@ validate_allowlist() {
   fi
   read_host_file "$f" "$src"
   egress_allowlist_file="$HOST_FILE_PATH"
-  if command -v sha256sum >/dev/null 2>&1; then
-    h=$(printf '%s' "$HOST_FILE_CONTENT" | sha256sum) || exit 1
-  elif command -v shasum >/dev/null 2>&1; then
-    h=$(printf '%s' "$HOST_FILE_CONTENT" | shasum -a 256) || exit 1
-  else
+  if ! egress_allowlist_sha256=$(printf '%s' "$HOST_FILE_CONTENT" | sha256_stdin); then
     echo "claude-docker: --egress-allowlist needs sha256sum or shasum to hash the allowlist for the evidence; neither is on PATH" >&2
     exit 1
   fi
-  egress_allowlist_sha256="${h%% *}"
   parse_allowlist "$egress_allowlist_file"
   if [ "$WITH_GH" = "1" ] && [ -n "${CLAUDE_DOCKER_GH_POLICY:-}" ]; then
     read_host_file "$CLAUDE_DOCKER_GH_POLICY" CLAUDE_DOCKER_GH_POLICY
@@ -2027,6 +2024,39 @@ build_flags_env() {
   fi
 }
 
+# Refuse to start when a host folder that other sessions rely on, $1 and on,
+# is within reach of this session: the stage root (each session's staged
+# config, plugins and proxy configs, mounted from there) and claude-docker's
+# state dir (plugin approvals, egress evidence). A session whose writable
+# workspace contains one, or lies inside one, could change what another
+# session loads, or approve a plugin for it; read-only stops only this
+# session's own mount from writing, not another one's. Compared by device and
+# inode (ws_overlap), so a symlink or a different letter case doesn't hide
+# it. Each folder must also be a real directory owned by the user: a link an
+# earlier session planted there would move every later stage.
+guard_host_dirs() {
+  local d ws rc
+  for d in "$@"; do
+    if [ -L "$d" ] || { [ -e "$d" ] && { [ ! -d "$d" ] || [ ! -O "$d" ]; }; }; then
+      echo "claude-docker: not starting: $d must be a directory owned by you, not a symlink; remove it and start again" >&2
+      exit 1
+    fi
+    # One that can't be created holds nothing to protect, and no session
+    # running as the user can create it either; whatever needs it says so.
+    mkdir -p "$d" 2>/dev/null || continue
+    rc=0
+    ws=$(ws_overlap "$d") || rc=$?
+    case $rc in
+      0)
+        echo "claude-docker: not starting: writable workspace $ws overlaps $d, which other claude-docker sessions load from or keep plugin approvals in, so this session could change what they run. Open a narrower folder, or open this one read-only with --ro=PATH" >&2
+        exit 1 ;;
+      2)
+        echo "claude-docker: not starting: can't resolve $d to check it against the workspaces" >&2
+        exit 1 ;;
+    esac
+  done
+}
+
 create_stage() {
   local stage_root
   # Host Claude config parity: mount host config items read-only into the container.
@@ -2039,7 +2069,10 @@ create_stage() {
   # the container. $TMPDIR on macOS is /var/folders/... (not shared by either
   # runtime); /tmp is shared by Docker Desktop only.
   stage_root="$HOME/.cache/claude-docker"
-  mkdir -p "$stage_root" || exit 1
+  guard_host_dirs "$stage_root"
+  case ${XDG_STATE_HOME:-$HOME/.local/state} in
+    /*) guard_host_dirs "${XDG_STATE_HOME:-$HOME/.local/state}/claude-docker" ;;
+  esac
   stage=$(mktemp -d "$stage_root/host.XXXXXX") || exit 1
 
   # Auth-proxy sidecar session identity, derived from the stage-dir
@@ -2840,10 +2873,16 @@ start_egress_sidecar() {
 # store overlaps a writable workspace of this session, and (2) its staged copy
 # matches what the user last approved on the host. (1) protects the session
 # that has the checkout open; (2) covers sessions that had it earlier.
-# Approved plugins are mounted outside /root, so nothing they resolve by
-# walking up parent directories (Node's node_modules lookup) lands on a volume
-# a session writes.
+# The stage dir is on the host, so the staged copy is mounted read-only at
+# PLUGINS_SRC only for the entrypoint, which copies each approved plugin into
+# the container's own filesystem at PLUGINS_MOUNT and keeps it only when the
+# copy's manifest hash matches the approved one run.sh passes in
+# CLAUDE_DOCKER_PLUGINS. claude loads that copy, which nothing outside the
+# container can change. PLUGINS_MOUNT is outside /root, so nothing a plugin
+# resolves by walking up parent directories (Node's node_modules lookup) lands
+# on a volume a session writes.
 PLUGINS_MOUNT=/run/claude-docker/plugins
+PLUGINS_SRC=/run/claude-docker/plugins.src
 # Most files the approval prompt lists one by one; the rest are counted.
 PLUGINS_LIST_MAX=40
 
@@ -2882,19 +2921,24 @@ plugin_state_dir() {
 
 # Manifest of staged plugin dir $1: one line per entry, sorted by path,
 # tab-separated type, executable bit, SHA-256 of contents or link target,
-# relative path. Run on the staged copy, which nothing else writes, so what is
-# approved is what gets mounted. Files are hashed in batches (one process per
-# few thousand files, not per file). Fails on a name with anything but
-# printable ASCII (an escape sequence, a C1 control or a bidi override in a
+# relative path. run.sh hashes the staged copy for the approval; the
+# entrypoint hashes its own copy inside the container again and loads the
+# plugin only when the two match, so a change to the stage dir after approval
+# (another session can reach it through a workspace) is never loaded. The
+# entrypoint keeps an identical copy of this function and of sha256_cmd and
+# sha256_stdin (a bats test compares them). Files are hashed in batches (one
+# process per few thousand files, not per file). Fails on a name with anything
+# but printable ASCII (an escape sequence, a C1 control or a bidi override in a
 # name could redraw or reorder the approval prompt) or a backslash (sha256sum
-# escapes those in its output), and on any read error.
+# escapes those in its output), on an entry that is not a file, folder or
+# link, and on any read error.
 plugin_manifest() {
   (
     set -o pipefail
     cd -- "$1" || exit 1
     cmd=$(sha256_cmd) || exit 1
     tab=$(printf '\t')
-    bad=$(LC_ALL=C find . -mindepth 1 \( -name '*[! -~]*' -o -name '*\\*' \) -print -quit) || exit 1
+    bad=$(LC_ALL=C find . -mindepth 1 \( -name '*[! -~]*' -o -name '*\\*' -o \( ! -type f ! -type d ! -type l \) \) -print -quit) || exit 1
     [ -z "$bad" ] || exit 1
     {
       LC_ALL=C find . -mindepth 1 -type d -print | sed 's|^\./||' | awk '{ print "d\t-\t-\t" $0 }' || exit 1
@@ -2919,18 +2963,20 @@ plugin_manifest() {
 # new manifest $2. Prints a summary line, then one
 # "added|removed|changed<TAB>path" line per entry (a folder with a trailing /),
 # those that may run code first and marked " (may run code)", at most
-# PLUGINS_LIST_MAX of them. Every file but a README, a licence or notice, a
-# changelog and an image may run code: a plugin.json can point hooks, MCP, LSP
-# and monitor config at any path, a hook can run any file with an interpreter,
-# a SKILL.md can declare hooks and commands, and a hook can print any file into
-# the session's context.
+# PLUGINS_LIST_MAX of them. Every file may run code except a non-executable
+# image and one named exactly README, LICENSE, LICENCE, COPYING, NOTICE or
+# CHANGELOG, bare or with .md or .txt: a plugin.json can point hooks, MCP, LSP
+# and monitor config at any path, a hook can run any file with an interpreter
+# (so hooks/README.sh is code, whatever its name starts with), a SKILL.md can
+# declare hooks and commands, and a hook can print any file into the session's
+# context.
 plugin_changes() {
   local old=$1
   [ -f "$old" ] || old=/dev/null
   awk -F '\t' -v max="$PLUGINS_LIST_MAX" '
     function code(t, x, p) {
       if (t == "d") return 0
-      return x == "x" || p !~ /(^|\/)(README|LICEN[CS]E|COPYING|NOTICE|CHANGELOG)[^\/]*$|\.(png|jpe?g|gif|webp|ico)$/
+      return x == "x" || p !~ /(^|\/)(README|LICEN[CS]E|COPYING|NOTICE|CHANGELOG)(\.(md|txt))?$|\.(png|jpe?g|gif|webp|ico)$/
     }
     function add(what, t, x, p) {
       n++
@@ -3079,12 +3125,13 @@ plugin_ask() {
 }
 
 # Stage, check and approve the plugins in $CLAUDE_CONFIG_DIR/plugins.docker.
-# Mounts the approved ones read-only at $PLUGINS_MOUNT, gives each a tmpfs
-# data dir, and sets PLUGINS_MOUNTED=1 for build_cmd. main runs it before any
+# Mounts the approved ones read-only at $PLUGINS_SRC with their hashes in
+# CLAUDE_DOCKER_PLUGINS (the entrypoint copies them to $PLUGINS_MOUNT), gives
+# each a tmpfs data dir, and sets PLUGINS_MOUNTED=1 for build_cmd. main runs it before any
 # sidecar starts, so a prompt left waiting holds up nothing but the launch.
 stage_plugins() {
-  local item="$CLAUDE_CONFIG_DIR/plugins.docker" src hop e n t dest name data ws state man chg rc
-  local datas=() mounted=0 i dup
+  local item="$CLAUDE_CONFIG_DIR/plugins.docker" src hop e n t dest name data ws state man chg rc sum
+  local datas=() mounted=0 i dup sums=""
   PLUGINS_MOUNTED=0
   [ -e "$item" ] || [ -L "$item" ] || return 0
   if ! src=$(one_hop "$item") || [ ! -d "$src" ]; then
@@ -3162,7 +3209,7 @@ stage_plugins() {
       plugin_drop "$dest"
       continue
     fi
-    if ! man=$(plugin_manifest "$dest"); then
+    if ! man=$(plugin_manifest "$dest") || ! sum=$(printf '%s\n' "$man" | sha256_stdin); then
       echo "claude-docker: skipping plugin '$n': a file name has a character other than printable ASCII, or a backslash, in it, or a file could not be read" >&2
       plugin_drop "$dest"
       continue
@@ -3187,9 +3234,13 @@ stage_plugins() {
     fi
     mounted=1
     datas+=("$data")
+    # The hash of what was approved, computed before the prompt: the
+    # entrypoint loads the plugin only if its own copy hashes the same.
+    sums="$sums${sums:+:}$n=$sum"
   done
   [ "$mounted" = 1 ] || return 0
-  MOUNT_ARGS+=("-v" "$(hostpath "$stage/plugins.docker"):$PLUGINS_MOUNT:ro")
+  MOUNT_ARGS+=("-v" "$(hostpath "$stage/plugins.docker"):$PLUGINS_SRC:ro")
+  ENV_ARGS+=("-e" "CLAUDE_DOCKER_PLUGINS=$sums")
   # Claude Code keeps a --plugin-dir plugin's data (${CLAUDE_PLUGIN_DATA}) on
   # the volume a session can write: a fresh tmpfs per session keeps it from
   # carrying anything forward.
