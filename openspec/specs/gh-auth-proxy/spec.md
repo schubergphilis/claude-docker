@@ -190,7 +190,7 @@ The default policy SHALL block, on `api.github.com`, the REST calls that leave a
 
 ### Requirement: Orphaned sidecars are reaped
 
-At startup `run.sh` SHALL remove a running `claude-auth-proxy-*` container whose session is gone: no container other than a session sidecar is attached to its networks, and its `run.sh` is no longer running on this host or, if started from another host, it is over 30 minutes old. Owner and start time come from labels `run.sh` sets on the sidecar. A sidecar without them, or one that is only old, SHALL NOT be removed.
+At startup `run.sh` SHALL remove a running `claude-auth-proxy-*` container whose session is gone: no container other than a session sidecar is attached to its networks, and either its `run.sh` is no longer running in this host's PID namespace, or it was started from another host or PID namespace and is over 30 minutes old. Owner and start time come from labels `run.sh` sets on the sidecar. A sidecar without them, or one that is only old, SHALL NOT be removed.
 
 #### Scenario: Sidecar of a killed session is removed
 
@@ -208,6 +208,12 @@ At startup `run.sh` SHALL remove a running `claude-auth-proxy-*` container whose
 
 - **GIVEN** a running `claude-auth-proxy-<id>` with no agent attached yet, whose `run.sh` on this host is still running
 - **WHEN** another `run.sh` starts
+- **THEN** that sidecar keeps running
+
+#### Scenario: A PID from another namespace is not trusted
+
+- **GIVEN** a running `claude-auth-proxy-<id>` with no agent attached yet, started 2 minutes ago by `run.sh` in another WSL distro on the same Windows machine (same host name, separate PIDs)
+- **WHEN** `run.sh` starts
 - **THEN** that sidecar keeps running
 
 ### Requirement: A sidecar exit during the session is reported

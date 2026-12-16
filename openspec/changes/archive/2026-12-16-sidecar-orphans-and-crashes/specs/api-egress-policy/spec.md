@@ -2,13 +2,14 @@
 
 ### Requirement: Orphaned egress proxies are reaped
 
-The startup prune SHALL remove a running `claude-egress-proxy-*` container under the auth-proxy sidecar's orphan rule: nothing but session sidecars attached to its networks, and its `run.sh` no longer running on this host or, if started from another host, over 30 minutes old. The proxy SHALL carry the same owner and start-time labels.
+The startup prune SHALL remove a running `claude-egress-proxy-*` container under the auth-proxy sidecar's orphan rule, after saving its log to the egress log directory under its session's base name. A proxy whose log can't be saved SHALL be kept.
 
 #### Scenario: Proxy of a killed session is removed
 
 - **GIVEN** a running `claude-egress-proxy-<id>` whose `run.sh` on this host was killed and whose agent container is gone
 - **WHEN** `run.sh` starts
-- **THEN** that proxy is removed
+- **THEN** its log is saved as `<start>-<id>.log` in the egress log directory
+- **AND** that proxy is removed
 
 ### Requirement: An egress proxy exit during the session is reported
 

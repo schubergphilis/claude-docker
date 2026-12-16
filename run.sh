@@ -801,9 +801,27 @@ select_runtime() {
   fi
 }
 
-# Seconds a running sidecar from another host must be old before the prune
-# may treat it as orphaned (see reap_orphaned_sidecars).
+# Seconds a running sidecar from another host (or PID namespace) must be old
+# before the prune may treat it as orphaned (see reap_orphaned_sidecars).
 ORPHAN_GRACE=1800
+
+# Which PID space this shell's $$ lives in, so a PID check is only trusted
+# from the same one. Same host name doesn't mean same PIDs: WSL2 distros and
+# Git Bash on one Windows machine all report the Windows host name. Linux
+# (WSL included): the PID namespace inode. Git Bash / MSYS / Cygwin: a hash of
+# the installation root, since each installation keeps its own PID table.
+# Elsewhere (macOS) one PID space per host: 0.
+pid_ns() {
+  local ns
+  ns=$(readlink "/proc/$$/ns/pid" 2>/dev/null) || ns=""
+  if [ -z "$ns" ]; then
+    case "$(uname -s 2>/dev/null)" in
+      MINGW*|MSYS*|CYGWIN*) ns=$(cygpath -m / 2>/dev/null | cksum) || ns="" ;;
+    esac
+  fi
+  ns=${ns//[!0-9]/}
+  printf '%s' "${ns:-0}"
+}
 
 prune_stale_auth_proxy() {
   local stale_prefix stale_cid stale_nid
@@ -844,29 +862,34 @@ prune_stale_auth_proxy() {
 # joins the network last, after image pulls and the egress image build. So a
 # sidecar goes only when
 #   - nothing but session sidecars is attached to any of its networks, and
-#   - the run.sh that started it (claude-docker.owner=<host>:<pid>) is on this
-#     host and no longer running, or, owned from another host sharing the
-#     engine, it started (claude-docker.started) over ORPHAN_GRACE ago.
+#   - the run.sh that started it (claude-docker.owner=<host>:<pid ns>:<pid>)
+#     shares this host and PID namespace and is no longer running, or, owned
+#     from elsewhere, it started (claude-docker.started) over ORPHAN_GRACE ago.
 # Unlabelled sidecars (older versions) are left alone. Any lookup that fails
-# keeps the sidecar: a wrong removal cuts a live session off mid-flight.
+# keeps the sidecar: a wrong removal cuts a live session off mid-flight. An
+# egress proxy's log is the session's evidence: it is saved first
+# (save_orphan_egress_log), and a proxy whose log can't be saved is kept.
 reap_orphaned_sidecars() {
-  local prefix="$1" cid info started owner nets net names name attached now me pid
+  local prefix="$1" cid info name started owner log nets net names n attached now here pid
   now=$(date +%s)
-  me=$(uname -n 2>/dev/null) || me=""
+  here="$(uname -n 2>/dev/null):$(pid_ns)"
   "$RUNTIME" ps -q --filter "name=^$prefix-proxy-" --filter "status=running" 2>/dev/null |
     while IFS= read -r cid; do
       [ -n "$cid" ] || continue
+      # |-separated: a missing label leaves its field empty instead of shifting
+      # the rest. Docker prefixes .Name with /, podman doesn't.
       # shellcheck disable=SC2016  # Go template, not shell
-      info=$("$RUNTIME" inspect --format '{{index .Config.Labels "claude-docker.started"}} {{index .Config.Labels "claude-docker.owner"}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null) || continue
-      read -r started owner nets <<<"$info"
+      info=$("$RUNTIME" inspect --format '{{.Name}}|{{index .Config.Labels "claude-docker.started"}}|{{index .Config.Labels "claude-docker.owner"}}|{{index .Config.Labels "claude-docker.log"}}|{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null) || continue
+      IFS='|' read -r name started owner log nets <<<"$info"
+      name=${name#/}
       [[ $started =~ ^[0-9]{1,10}$ ]] || continue
-      [[ $owner =~ ^[^:[:space:]]+:[0-9]+$ ]] || continue
+      [[ $owner =~ ^[^:[:space:]]+:[0-9]+:[0-9]+$ ]] || continue
       [ -n "$nets" ] || continue
       attached=0
       for net in $nets; do
         names=$("$RUNTIME" ps -a --filter "network=$net" --format '{{.Names}}' 2>/dev/null) || { attached=1; break; }
-        for name in $names; do
-          case "$name" in
+        for n in $names; do
+          case "$n" in
             claude-auth-proxy-*|claude-gh-proxy-*|claude-egress-proxy-*) ;;
             *) attached=1 ;;
           esac
@@ -875,15 +898,42 @@ reap_orphaned_sidecars() {
       done
       [ "$attached" = 0 ] || continue
       pid="${owner##*:}"
-      if [ -n "$me" ] && [ "${owner%:*}" = "$me" ]; then
+      if [ "${owner%:*}" = "$here" ]; then
         # kill -0 fails with EPERM for another user's live process; ps -p
         # still sees it.
         if kill -0 "$pid" 2>/dev/null || ps -p "$pid" >/dev/null 2>&1; then continue; fi
       else
         [ $((now - started)) -gt "$ORPHAN_GRACE" ] || continue
       fi
-      "$RUNTIME" rm -f "$cid" >/dev/null 2>&1 || true
+      case "$name" in
+        claude-egress-proxy-*) save_orphan_egress_log "$cid" "$name" "$log" || continue ;;
+      esac
+      if "$RUNTIME" rm -f "$cid" >/dev/null 2>&1; then
+        echo "claude-docker: removed ${name:-$cid}, left running by a session whose run.sh was killed" >&2
+      fi
     done
+}
+
+# Save the log of orphaned egress proxy $1 ($2 its name) as
+# $EGRESS_LOG_DIR/<$3>.log, beside the .conf/.meta its session wrote under the
+# same base name (claude-docker.log label). Fails, so the proxy is kept, when
+# the label is unusable or the copy fails: losing the evidence is worse than a
+# proxy that holds no secret staying up.
+save_orphan_egress_log() {
+  local cid="$1" name="$2" base="$3" old_umask rc=0
+  [[ $base =~ ^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]+$ ]] || return 1
+  base="$EGRESS_LOG_DIR/$base"
+  [ ! -e "$base.log" ] || base="$base.orphan"
+  old_umask=$(umask)
+  umask 077
+  { mkdir -p "$EGRESS_LOG_DIR" && chmod 700 "$EGRESS_LOG_DIR" \
+    && "$RUNTIME" logs "$cid" >"$base.log" 2>&1; } 2>/dev/null || rc=1
+  umask "$old_umask"
+  if [ "$rc" != 0 ]; then
+    echo "claude-docker: kept ${name:-$cid}, left running by a killed session: its egress log could not be saved to $base.log" >&2
+    return 1
+  fi
+  echo "claude-docker: saved the egress log of ${name:-$cid} (its session's run.sh was killed) to $base.log" >&2
 }
 
 detect_msys() {
@@ -2469,11 +2519,11 @@ CADDY
 }
 
 # The labels reap_orphaned_sidecars decides by, in SIDECAR_LABELS: when the
-# sidecar started and which run.sh (host name and PID) owns it.
+# sidecar started and which run.sh (host name, PID namespace and PID) owns it.
 set_sidecar_labels() {
   SIDECAR_LABELS=(
     --label "claude-docker.started=$(date +%s)"
-    --label "claude-docker.owner=$(uname -n 2>/dev/null || echo unknown):$$"
+    --label "claude-docker.owner=$(uname -n 2>/dev/null || echo unknown):$(pid_ns):$$"
   )
 }
 
@@ -2823,7 +2873,10 @@ start_egress_sidecar() {
     # needs none, and the proxy holds no secret. egress_started, which makes
     # the EXIT trap save a log, is set only once the container exists: a proxy
     # that never started has no log to save.
+    # Plus the base name of this session's evidence files, so the prune can
+    # save the log of a proxy whose run.sh was killed under the same name.
     set_sidecar_labels
+    SIDECAR_LABELS+=(--label "claude-docker.log=$started-$proxy_sid")
     if ! "$RUNTIME" run -d \
         --name "$EGRESS_SIDECAR" \
         --network "$EGRESS_OUT_NETWORK" \

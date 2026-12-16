@@ -1439,7 +1439,8 @@ phase7_orphan_reap() {
   sh -c 'exit 0' &
   dead=$!
   wait "$dead" || true
-  owner="$(uname -n):$dead"
+  # shellcheck source=../../run.sh
+  owner="$(uname -n):$(source "$RUN_SH"; pid_ns):$dead"
   orphan="claude-auth-proxy-${sid}o" live="claude-auth-proxy-${sid}l" agent="ghtest-agent-$sid"
   if ! { docker network create "claude-auth-${sid}o" >/dev/null &&
          docker network create "claude-auth-${sid}l" >/dev/null &&
@@ -1454,6 +1455,7 @@ phase7_orphan_reap() {
     record_fail "7 could not set up the stand-in sidecars"
   else
     # shellcheck source=../../run.sh
+    # shellcheck disable=SC2034  # RUNTIME is read by the sourced prune
     ( source "$RUN_SH"; RUNTIME=docker; prune_stale_auth_proxy )
     if [ -z "$(docker ps -aq --filter "name=^$orphan$")" ]; then
       record_pass "7 a running sidecar of a dead run.sh with nothing attached is removed"

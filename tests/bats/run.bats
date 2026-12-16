@@ -521,51 +521,92 @@ http_access allow all" ]
 
 # A PID that is not running: a finished background job's.
 dead_pid() { sh -c 'exit 0' & wait "$!"; echo "$!"; }
+# The owner label for PID $1 in this shell's host and PID namespace.
+owner_here() { echo "$(uname -n):$(pid_ns):$1"; }
+# What the stub's inspect prints: name|started|owner|log label|networks.
+labels() { STUB_LABELS="$1|$2|$3|$4|$5"; }
 
-@test "reap_orphaned_sidecars: removes a sidecar whose run.sh on this host is gone and nothing else is attached" {
+@test "reap_orphaned_sidecars: removes a sidecar whose run.sh here is gone and nothing else is attached" {
   STUB_RUNNING="orphan" STUB_ATTACHED="claude-auth-proxy-x"
-  STUB_LABELS="$(date +%s) $(uname -n):$(dead_pid) claude-auth-x"
-  reap_orphaned_sidecars claude-auth
+  labels /claude-auth-proxy-x "$(date +%s)" "$(owner_here "$(dead_pid)")" "" "claude-auth-x "
+  run reap_orphaned_sidecars claude-auth
   grep -qx "docker ps -a --filter network=claude-auth-x --format {{.Names}}" "$CALLS"
   grep -qx "docker rm -f orphan" "$CALLS"
+  [ "$output" = "claude-docker: removed claude-auth-proxy-x, left running by a session whose run.sh was killed" ]
 }
 
 @test "reap_orphaned_sidecars: keeps a sidecar whose run.sh is still running (session still starting)" {
   STUB_RUNNING="starting" STUB_ATTACHED=""
-  STUB_LABELS="$(( $(date +%s) - 86400 )) $(uname -n):$$ claude-auth-x"
+  labels claude-auth-proxy-x "$(( $(date +%s) - 86400 ))" "$(owner_here $$)" "" "claude-auth-x "
   reap_orphaned_sidecars claude-auth
   run ! grep -q "rm -f starting" "$CALLS"
 }
 
 @test "reap_orphaned_sidecars: keeps a days-old sidecar with its agent attached" {
   STUB_RUNNING="live" STUB_ATTACHED="claude-auth-proxy-x sleepy_agent"
-  STUB_LABELS="$(( $(date +%s) - 3 * 86400 )) $(uname -n):$(dead_pid) claude-auth-x claude-egress-x"
+  labels claude-auth-proxy-x "$(( $(date +%s) - 3 * 86400 ))" "$(owner_here "$(dead_pid)")" "" "claude-auth-x claude-egress-x "
   reap_orphaned_sidecars claude-auth
   run ! grep -q "rm -f live" "$CALLS"
 }
 
 @test "reap_orphaned_sidecars: keeps unlabelled sidecars from older versions" {
-  STUB_RUNNING="legacy" STUB_LABELS="  claude-gh-x"
+  STUB_RUNNING="legacy"
+  labels claude-gh-proxy-x "" "" "" "claude-gh-x "
   reap_orphaned_sidecars claude-gh
   run ! grep -q "rm -f legacy" "$CALLS"
 }
 
+@test "reap_orphaned_sidecars: same host, other PID namespace: the PID is not trusted, only the grace" {
+  # WSL2 distros and Git Bash share the Windows host name but not PIDs: our
+  # own live PID means nothing there.
+  STUB_RUNNING="wsl" STUB_ATTACHED=""
+  labels claude-auth-proxy-x "$(( $(date +%s) - 60 ))" "$(uname -n):999999999:$(dead_pid)" "" "claude-auth-x "
+  reap_orphaned_sidecars claude-auth 2>/dev/null
+  run ! grep -q "rm -f wsl" "$CALLS"
+  labels claude-auth-proxy-x "$(( $(date +%s) - ORPHAN_GRACE - 60 ))" "$(uname -n):999999999:$$" "" "claude-auth-x "
+  reap_orphaned_sidecars claude-auth 2>/dev/null
+  grep -qx "docker rm -f wsl" "$CALLS"
+}
+
 @test "reap_orphaned_sidecars: a sidecar from another host goes only after the grace" {
-  STUB_RUNNING="remote" STUB_ATTACHED="claude-egress-proxy-x"
-  STUB_LABELS="$(( $(date +%s) - 60 )) other-host.invalid:1 claude-egress-x"
-  reap_orphaned_sidecars claude-egress
+  STUB_RUNNING="remote" STUB_ATTACHED="claude-auth-proxy-x"
+  labels claude-auth-proxy-x "$(( $(date +%s) - 60 ))" "other-host.invalid:0:1" "" "claude-auth-x "
+  reap_orphaned_sidecars claude-auth 2>/dev/null
   run ! grep -q "rm -f remote" "$CALLS"
-  STUB_LABELS="$(( $(date +%s) - ORPHAN_GRACE - 60 )) other-host.invalid:1 claude-egress-x"
-  reap_orphaned_sidecars claude-egress
+  labels claude-auth-proxy-x "$(( $(date +%s) - ORPHAN_GRACE - 60 ))" "other-host.invalid:0:1" "" "claude-auth-x "
+  reap_orphaned_sidecars claude-auth 2>/dev/null
   grep -qx "docker rm -f remote" "$CALLS"
 }
 
 @test "reap_orphaned_sidecars: a failed attachment lookup keeps the sidecar" {
   STUB_RUNNING="unsure" STUB_FAIL="ps:-a"
-  STUB_LABELS="$(date +%s) $(uname -n):$(dead_pid) claude-auth-x"
+  labels claude-auth-proxy-x "$(date +%s)" "$(owner_here "$(dead_pid)")" "" "claude-auth-x "
   run reap_orphaned_sidecars claude-auth
   grep -q "^docker ps -a --filter network=claude-auth-x" "$CALLS"
   run ! grep -q "rm -f unsure" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: an orphaned egress proxy's log is saved under its session's name first" {
+  STUB_RUNNING="egress" STUB_LOGS="1.000 5 10.0.0.3 TCP_TUNNEL/200 0 CONNECT example.org:443"
+  labels /claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" 20260101T000000Z-abc "claude-egress-abc claude-egress-out-abc "
+  run reap_orphaned_sidecars claude-egress
+  [ "$(cat "$EGRESS_LOG_DIR/20260101T000000Z-abc.log")" = "$STUB_LOGS" ]
+  [ "$(stat -c %a "$EGRESS_LOG_DIR/20260101T000000Z-abc.log" 2>/dev/null || stat -f %Lp "$EGRESS_LOG_DIR/20260101T000000Z-abc.log")" = 600 ]
+  [ "$(grep -n "^docker logs egress" "$CALLS" | cut -d: -f1)" -lt "$(grep -n "^docker rm -f egress" "$CALLS" | cut -d: -f1)" ]
+  [[ "$output" == *"saved the egress log of claude-egress-proxy-abc"* ]]
+}
+
+@test "reap_orphaned_sidecars: an egress proxy whose log can't be saved is kept" {
+  STUB_RUNNING="egress" STUB_FAIL="logs"
+  labels claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" 20260101T000000Z-abc "claude-egress-abc "
+  run reap_orphaned_sidecars claude-egress
+  run ! grep -q "rm -f egress" "$CALLS"
+  # A label that isn't a session base name (no path tricks) keeps it too.
+  STUB_FAIL=""
+  labels claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" "../../x" "claude-egress-abc "
+  reap_orphaned_sidecars claude-egress 2>/dev/null
+  run ! grep -q "rm -f egress" "$CALLS"
+  [ ! -e "$EGRESS_LOG_DIR/../../x.log" ]
 }
 
 @test "prune_stale_auth_proxy: reaps running orphans for every prefix" {
@@ -579,7 +620,19 @@ dead_pid() { sh -c 'exit 0' & wait "$!"; echo "$!"; }
   set_sidecar_labels
   [ "${SIDECAR_LABELS[0]}" = --label ]
   [[ "${SIDECAR_LABELS[1]}" =~ ^claude-docker\.started=[0-9]+$ ]]
-  [ "${SIDECAR_LABELS[3]}" = "claude-docker.owner=$(uname -n):$$" ]
+  [ "${SIDECAR_LABELS[3]}" = "claude-docker.owner=$(owner_here $$)" ]
+}
+
+@test "pid_ns: a number; Git Bash keys it by the installation root" {
+  [[ "$(pid_ns)" =~ ^[0-9]+$ ]]
+  readlink() { return 1; }
+  uname() { echo MINGW64_NT-10.0; }
+  cygpath() { echo "C:/Program Files/Git"; }
+  local a b
+  a=$(pid_ns)
+  cygpath() { echo "C:/msys64"; }
+  b=$(pid_ns)
+  [[ "$a" =~ ^[0-9]+$ ]] && [ "$a" != "$b" ]
 }
 
 # --- watch_sidecar / report_sidecar_exit ---
@@ -1295,6 +1348,38 @@ TABLE
   grep -q "docker network rm claude-auth-" "$CALLS"
 }
 
+@test "create_stage: once the session ran, the EXIT trap reports a stopped sidecar before removing it" {
+  STUB_STATE="exited 2" STUB_LOGS="panic: boom"
+  (
+    create_stage
+    SESSION_STARTED=1
+  ) 2>"$BATS_TEST_TMPDIR/stderr"
+  grep -q "the auth-proxy sidecar claude-auth-proxy-.* stopped during the session (exited, exit code 2)" "$BATS_TEST_TMPDIR/stderr"
+  [ "$(grep -n "^docker logs claude-auth-proxy-" "$CALLS" | head -1 | cut -d: -f1)" -lt \
+    "$(grep -n "^docker rm -f claude-auth-proxy-" "$CALLS" | cut -d: -f1)" ]
+}
+
+@test "create_stage: the EXIT trap stops the watchers first, so a normal exit prints no notice" {
+  STUB_STATE="running 0"
+  (
+    create_stage
+    AUTH_PROXY_SERVICES=gh
+    # A watcher whose `wait` would only return once teardown removed the sidecar.
+    docker() { echo "docker $*" >>"$CALLS"; [ "$1" = wait ] && { command sleep 5; echo 0; }; return 0; }
+    watch_sidecars
+    echo "${SIDECAR_WATCHERS[0]}" >"$BATS_TEST_TMPDIR/watcher"
+  ) 2>"$BATS_TEST_TMPDIR/stderr"
+  command sleep 0.2
+  run ! kill -0 "$(cat "$BATS_TEST_TMPDIR/watcher")" 2>/dev/null
+  run ! grep -q "stopped" "$BATS_TEST_TMPDIR/stderr"
+}
+
+@test "main: the sidecars are watched from just before the agent starts" {
+  local body
+  body=$(declare -f main)
+  [[ "$body" == *$'watch_sidecars;\n    run_container'* ]]
+}
+
 @test "create_stage: an unwritable cache dir aborts" {
   : >"$HOME/.cache"
   run create_stage
@@ -1503,7 +1588,7 @@ sidecar_setup() {
   [[ "$(lines_of "${ENV_ARGS[@]}")" == *"UV_SYSTEM_CERTS=1"* ]]
   grep -q "^docker run -d --name claude-auth-proxy-x --network claude-auth-x .* -v $stage/auth-proxy/caddy:/etc/caddy:ro" "$CALLS"
   # Labelled for the orphan prune: start time and the owning run.sh.
-  grep -q "^docker run -d --name claude-auth-proxy-x .* --label claude-docker.started=[0-9]* --label claude-docker.owner=$(uname -n):$$ " "$CALLS"
+  grep -q "^docker run -d --name claude-auth-proxy-x .* --label claude-docker.started=[0-9]* --label claude-docker.owner=$(uname -n):$(pid_ns):$$ " "$CALLS"
   # The real token is passed by name, never on argv.
   run ! grep -q gho_secret "$CALLS"
   run ! grep -rq gho_secret "$stage"
@@ -1737,13 +1822,14 @@ egress_setup() {
 
 @test "start_egress_sidecar: wires the agent to the proxy on the internal network only" {
   egress_setup
+  proxy_sid=x
   start_egress_sidecar 2>/dev/null
   # squid from its own image (cached here: inspect succeeds, so no build),
   # unprivileged, on the outbound network, then attached to the internal one.
   run ! grep -q "^docker build" "$CALLS"
   grep -q "^docker run -d --name claude-egress-proxy-x --network claude-egress-out-x --user squid --cap-drop ALL --security-opt no-new-privileges .*--entrypoint /usr/sbin/squid claude-docker-egress-proxy:[0-9]* -N$" "$CALLS"
   grep -qx "docker network connect claude-egress-x claude-egress-proxy-x" "$CALLS"
-  grep -q "^docker run -d --name claude-egress-proxy-x .* --label claude-docker.started=[0-9]* --label claude-docker.owner=$(uname -n):$$ " "$CALLS"
+  grep -q "^docker run -d --name claude-egress-proxy-x .* --label claude-docker.started=[0-9]* --label claude-docker.owner=$(uname -n):$(pid_ns):$$ --label claude-docker.log=[0-9]*T[0-9]*Z-x " "$CALLS"
   grep -qx "acl egress_model_endpoint dstdomain -n llm.example.eu" "$stage/egress-squid.conf"
   # The internal network, and Claude Code's managed settings, read-only.
   [ "$(lines_of "${MOUNT_ARGS[@]}")" = "--network

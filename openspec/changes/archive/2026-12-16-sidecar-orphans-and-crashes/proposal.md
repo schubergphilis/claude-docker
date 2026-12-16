@@ -15,12 +15,16 @@ sidecar is the cause (#9, point 2).
 ## What Changes
 
 - Both sidecars get two labels at `run` time: `claude-docker.started` (Unix
-  seconds) and `claude-docker.owner` (`<uname -n>:<run.sh PID>`).
+  seconds) and `claude-docker.owner` (`<uname -n>:<PID namespace>:<run.sh
+  PID>`). The namespace key matters on Windows: WSL2 distros and Git Bash
+  all report the Windows host name but have separate PID spaces. The egress
+  proxy also gets `claude-docker.log`, its session's evidence base name.
 - The startup prune also removes a **running** labelled sidecar when its
   session is gone: no container other than a session sidecar is attached to
-  any of its networks, **and** either its owner `run.sh` is on this host and
-  no longer running, or (owner on another host) it started over 30 minutes
-  ago. Age alone is never enough: sessions run for days. Attachment alone is
+  any of its networks, **and** either its owner `run.sh` is in this host's
+  PID namespace and no longer running, or (owner elsewhere) it started over
+  30 minutes ago. An egress proxy's log is saved first; one whose log can't
+  be saved is kept. Age alone is never enough: sessions run for days. Attachment alone is
   not enough either: the agent joins last, after image pulls and the egress
   image build. Unlabelled sidecars (older versions) stay manual.
 - While the agent container runs, `run.sh` watches each sidecar
