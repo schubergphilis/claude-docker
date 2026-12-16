@@ -261,6 +261,15 @@ trusted() { command git config --file "$GIT_SYSTEM_CONFIG" --get-all safe.direct
   [ "$(command git config --file "$GIT_SYSTEM_CONFIG" --get-all core.checkStat)" = minimal ]
 }
 
+@test "relax_git_stat: runs from / so a dangling worktree cwd doesn't stop it" {
+  mkdir -p "$BATS_TEST_TMPDIR/wt"
+  echo "gitdir: /nonexistent/.git/worktrees/wt" >"$BATS_TEST_TMPDIR/wt/.git"
+  cd "$BATS_TEST_TMPDIR/wt"
+  run relax_git_stat
+  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$(command git -C / config --file "$GIT_SYSTEM_CONFIG" core.checkStat)" = minimal ]
+}
+
 @test "relax_git_stat: a failed write warns and main still execs" {
   git() { return 1; }
   run main echo hello

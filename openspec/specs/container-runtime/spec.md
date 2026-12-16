@@ -338,7 +338,7 @@ Git's ownership check misfires inside the container, so `run.sh` SHALL decide on
 
 ### Requirement: In-container git compares minimal stat data
 
-As root, before the privilege drop, the entrypoint SHALL set `core.checkStat = minimal` in `/etc/gitconfig`, on every host, so git in the container decides whether a file changed from its mtime in whole seconds, its size and its mode only. `run.sh` SHALL NOT pass the setting through `GIT_CONFIG_*` env and SHALL NOT write it to a workspace's `.git/config` or its overlay. A failed write SHALL print a warning and SHALL NOT stop the entrypoint.
+As root, before the privilege drop, the entrypoint SHALL set `core.checkStat = minimal` in `/etc/gitconfig`, on every host, so git in the container decides whether a file changed from its mtime and ctime in whole seconds, its size and its mode only. `run.sh` SHALL NOT pass the setting through `GIT_CONFIG_*` env and SHALL NOT write it to a workspace's `.git/config` or its overlay. A failed write SHALL print a warning and SHALL NOT stop the entrypoint.
 
 #### Scenario: the system scope carries the setting
 

@@ -266,8 +266,9 @@ start_session_registry() {
   fi
 }
 
-# Compare only mtime seconds, size and mode when git checks whether a file
-# changed. On a virtualised bind mount (Docker Desktop on macOS) the other stat
+# Compare only mtime and ctime in whole seconds, size and mode when git checks
+# whether a file changed (ctime because core.trustCtime stays at its default,
+# true). On a virtualised bind mount (Docker Desktop on macOS) the other stat
 # fields can differ between two reads of an untouched file, so git sees files
 # it has just written as locally modified, and rebase and cherry-pick abort on
 # a clean tree (#229). System scope, like trust_workspaces: a GIT_CONFIG_*
