@@ -167,16 +167,16 @@ install_plugins() {
     # CAP_DAC_OVERRIDE, so a 0555 folder from the stage resists rm). The
     # checks are on the copy, which nothing outside the container can change,
     # not on PLUGINS_SRC, which another session may swap for a link between a
-    # check and the cp. The manifest is taken before chmod, which could
-    # otherwise add an owner execute bit (a+X on a file only group or others
-    # could execute).
+    # check and the cp. The manifest records only the owner execute bit, so
+    # chmod first drops group and other write and execute (go-wx): a+X then
+    # makes a file executable only if its owner bit, which was hashed, is set.
     t="$PLUGINS_TMP/$n"
     if cp -RP -- "$PLUGINS_SRC/$n" "$t" \
        && [ ! -L "$t" ] && [ -d "$t" ] \
        && man=$(plugin_manifest "$t") \
        && got=$(printf '%s\n' "$man" | sha256_stdin) \
        && [ "$got" = "$want" ] \
-       && chmod -R u+w,a+rX -- "$t" \
+       && chmod -R u+w,go-wx,a+rX -- "$t" \
        && mv -T -- "$t" "$PLUGINS_DIR/$n"; then
       continue
     fi

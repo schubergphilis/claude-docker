@@ -752,3 +752,14 @@ setup_plugins() {
   [ "$status" -eq 1 ]
   [[ "$output" == *"could not clear"* ]]
 }
+
+@test "install_plugins: an execute bit for group or others only does not make a file executable" {
+  setup_plugins
+  echo 'echo data' >"$PLUGINS_SRC/demo/notes.txt"
+  chmod 644 "$PLUGINS_SRC/demo/notes.txt"
+  SUM=$(printf '%s\n' "$(plugin_manifest "$PLUGINS_SRC/demo")" | sha256_stdin)
+  chmod 655 "$PLUGINS_SRC/demo/notes.txt"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ "$(stat -c %a "$PLUGINS_DIR/demo/notes.txt")" = 644 ]
+  [ "$(stat -c %a "$PLUGINS_DIR/demo/hooks/run.sh")" = 755 ]
+}
