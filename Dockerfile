@@ -94,6 +94,9 @@ RUN ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 && rm -f /usr/bin/pebble
 # libc-bin is named for CVE-2026-136270, fixed in 2.43-2ubuntu2.8: the
 # resolute-20261123 base still ships 2.43-2ubuntu2.7. Drop at the next
 # base-image bump.
+# passwd and login.defs (both from shadow) are named for CVE-2026-150246, fixed
+# in 1:4.17.4-2ubuntu3.2: the resolute-20261123 base still ships
+# 1:4.17.4-2ubuntu3 (#318). Drop at the next base-image bump.
 # apt and libapt-pkg7.0 are named for CVE-2026-109518, fixed in
 # 3.2.1ubuntu0.1: the digest-pinned base still ships 3.2.0 and CI's gha cache
 # kept serving this layer stale. Naming them changes the RUN, so the layer is
@@ -104,7 +107,7 @@ RUN ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 && rm -f /usr/bin/pebble
 # FATAL unless on dockle-accept-key, see docker.yml). Only the post-merge
 # publish run executes dockle. The shell strips the quotes, so apt-get sees apt.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    "apt" libapt-pkg7.0 libc-bin \
+    "apt" libapt-pkg7.0 libc-bin passwd login.defs \
     ca-certificates curl gnupg \
  && install -d -m 0755 /etc/apt/keyrings \
  && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \

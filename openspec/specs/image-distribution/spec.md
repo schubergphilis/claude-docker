@@ -211,13 +211,10 @@ controlled configuration, each carrying the reason it was accepted.
 
 A suppression SHALL be scoped by a property that remains true for as long as its reason does —
 the package's type or its location within the image — and SHALL NOT be scoped by vulnerability
-identifier. An identifier-scoped suppression expires silently when upstream fixes it, and
-covers none of the next findings in the same unfixable component.
-
-The one exception is a finding that the image's distribution marks not-affected for every
-version of the package it ships: no update will ever clear it, so its identifier is the
-property that stays true. Such a suppression SHALL name the vulnerability identifier, the
-package and the package type, and SHALL record that the distribution rules it out.
+identifier, except as *A finding the distribution rules out is suppressed by identifier* and
+*A fixed version the scanner still flags is suppressed by identifier and version* allow. An
+identifier-scoped suppression expires silently when upstream fixes it, and covers none of the
+next findings in the same unfixable component.
 
 A suppression SHALL NOT extend beyond the component it was accepted for. In particular, a
 finding accepted because it lives in a vendored dependency tree SHALL NOT also suppress the
@@ -420,3 +417,37 @@ the check, and the title SHALL reach the check as data, never as code.
 - **GIVEN** a pull request titled `` feat: $(touch pwned) `x` ``
 - **WHEN** the check runs
 - **THEN** nothing in the title is executed
+
+### Requirement: A finding the distribution rules out is suppressed by identifier
+
+A finding that the image's distribution marks not-affected for every version of the package
+it ships MAY be suppressed by identifier: no update will ever clear it, so its identifier is
+the property that stays true. Such a suppression SHALL name the vulnerability identifier, the
+package and the package type, and SHALL record that the distribution rules it out.
+
+#### Scenario: a finding affected in some shipped version is not suppressed by identifier
+
+- **GIVEN** a finding in a distribution package that the distribution marks not-affected for
+  some versions it ships but affected for another
+- **WHEN** a suppression for it is proposed
+- **THEN** it is not suppressed by identifier alone
+- **AND** it blocks publication until it is fixed or accepted within another rule's scope
+
+### Requirement: A fixed version the scanner still flags is suppressed by identifier and version
+
+A finding in the exact package version that the distribution marks as fixing it, while the
+scanner's database still lists it as unfixed, MAY be suppressed by identifier. Such a
+suppression SHALL name the vulnerability identifier, the package, the package type and that
+exact version, and SHALL record the distribution's fixed version. A newer version makes it
+match nothing, and the vulnerable version stays outside it.
+
+#### Scenario: a fixed version the scanner's database still lists as unfixed
+
+- **GIVEN** a distribution package at the exact version the distribution marks as fixing a
+  vulnerability
+- **AND** the scanner's database still lists that vulnerability as unfixed for it
+- **WHEN** the pipeline scans the image
+- **THEN** a suppression naming that identifier, package, package type and version keeps it
+  from blocking publication
+- **AND** the same vulnerability in any other version of the package still blocks publication
+- **AND** any other finding in the same package still blocks publication
