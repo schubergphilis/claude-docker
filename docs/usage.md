@@ -89,6 +89,20 @@ Sessions are listed per container path, `/workspaces/<basename>` of the first wo
 
 Conversation history persists in the shared `claude-code-home` volume. Under `--ephemeral` it doesn't, so there is nothing to resume.
 
+### Concurrent sessions
+
+Each container gets its own `~/.claude/sessions`, the directory where Claude Code keeps a record for each running session. PIDs come from each container's own PID namespace, so in a shared directory two sessions would overwrite each other's record (#306). This works around a Claude Code bug, records keyed by PID ([anthropics/claude-code#108495](https://github.com/anthropics/claude-code/issues/108495)), and can go once Claude Code keys them by session ID. As a result, Claude Code in one container can't see the sessions running in others: it doesn't warn about a conversation that is live elsewhere, and session names can repeat across containers.
+
+`claude-docker` makes up for that with its own session registry in the `claude-code-home` volume. While a session runs, its container copies the record to `~/.claude/sessions.d/<container-id>/`, under Claude Code's own filename (`<pid>.json` today), every 2 seconds:
+
+- `.heartbeat.json` next to the records holds `{"v":1,"container":"<container-id>","ts":<unix seconds>}`. Treat a directory whose `ts` is more than 10 seconds old as gone, and one whose `ts` isn't a plain integer or is in the future as having no heartbeat: any session can write it. The next container to start deletes directories over a minute old.
+- Only records whose process is alive are copied. The `.key` files beside them, which hold peer-messaging tokens, stay in the container.
+- The format is internal and best-effort: read it, for a dashboard say, but don't lock on it. A tool that listed `~/.claude/sessions/` should read `~/.claude/sessions.d/*/*.json` instead.
+
+The registry also guards resuming. A session started with `-- --continue` refuses to start when a session in another container is live in the same working directory, since `--continue` would likely pick that conversation. `-- --resume <session-id>` refuses when that session is live elsewhere. Two sessions writing one transcript corrupt it. To start anyway, add `--fork-session` (a new conversation from the old one) or set `CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1`. The guard can't check `--resume` without an ID (the picker), and two containers that start at the same moment can both pass it. It compares container paths: `~/a/api` and `~/b/api` both mount at `/workspaces/api`, so a live session in one blocks `--continue` in the other. Claude Code files conversations by that same path, so `--continue` would indeed pick that conversation.
+
+`--no-session-registry` turns off the registry and, with it, the guard. `--ephemeral` sessions have neither.
+
 ## Host config parity
 
 On every run, these items are copied at start and the copies are mounted read-only into the container at the equivalent `/root/.claude/` path:
@@ -153,6 +167,8 @@ Running `claude-docker` as root is the exception: claude then runs as root with 
 
 Git's ownership check never refuses a workspace you own. `claude-docker` checks on the host that you own each workspace and its git directory (the `.git` directory, or for a worktree or submodule the git directory its `.git` file points to; a `.git` symlink is never trusted), and the entrypoint then trusts it in the container's system git config (`/etc/gitconfig`, `safe.directory = /workspaces/<name>` and the worktrees nested in it). That absorbs an owner the mount misreports, as Windows NTFS mounts always do (there every workspace is trusted, since ownership means nothing). A workspace that belongs to another host user gets no entry, and `claude-docker` says so at start: git refuses it as it would on the host, so another user's hooks or `core.fsmonitor` never run in your session. The exception is such a workspace passed inside one you own: the outer entry covers it, and `claude-docker` warns that it is trusted anyway. Git also still refuses a repository elsewhere in the container whose owner differs. Because the setting lives at system scope, a `GIT_CONFIG_*` export that adds entries doesn't remove it, and neither does a tool running git with a cleaned environment. Only a deliberate reset drops it: `GIT_CONFIG_NOSYSTEM=1`, or an empty `safe.directory` value. Don't add `safe.directory` entries to `~/.gitconfig`. Delete any that older sessions left there (`git config --global --unset-all safe.directory`). That file is in the persistent volume, so an entry such as `*` would keep widening trust beyond `/workspaces` in every later session.
 
+Git in the container compares only a file's mtime and ctime (in whole seconds), size and mode to decide whether it changed: the entrypoint sets `core.checkStat = minimal` in the same system git config. On a virtualised bind mount, such as Docker Desktop's on macOS, the other stat fields can differ between two reads of an untouched file, and `git rebase` or `git cherry-pick` then abort on a clean tree with "Your local changes … would be overwritten" ([#229](https://github.com/schubergphilis/claude-docker/issues/229)). The cost is that git can miss an edit that keeps a file's size and lands in the same second as the last index update. The setting applies on every host and only to git in the container: your repo's `.git/config` and the host's git are untouched. To go back to git's default, run `git config --global core.checkStat default` in the container; it is kept on the `claude-code-root` volume.
+
 ## Git worktrees
 
 Git worktrees embed the path between the worktree and its repo's `.git/` in two link files. By default those paths are absolute, so a worktree created on the host breaks inside the container (and vice versa) because the same files sit at different absolute paths in each environment.
@@ -172,15 +188,43 @@ To convert pre-existing absolute-path worktrees, ask Claude to run `git worktree
 
 `claude-docker` prints a line about this at start, and tells Claude the same, so it doesn't try to fix the errors.
 
-This keeps your repo config as you left it. It is not a security boundary: the rest of `.git` stays writable, and hooks or a nested repository's config can still run code on the host. See [Threat model](security.md#threat-model).
+**Repo hooks are read-only in a session.** A hook written to `.git/hooks` would run on your host the next time you run git there, with your SSH agent and signing keys. So for each read-write workspace whose `.git` is a directory, `claude-docker` copies `.git/hooks` at start and mounts the copy read-only over it. Existing hooks still run in the container, and the session can't add, change or remove one through that workspace. In practice:
+
+- Hook installers fail in a session: `pre-commit install`, or a `prepare` script that writes `.git/hooks`. Install hooks on the host; the next session copies them. (Husky v9 sets `core.hooksPath` instead, which the read-only repo config already refuses.)
+- A hook you add on the host during a session shows up in the next one.
+- A repo with no `.git/hooks` gets an empty one, created on the host as you, so the container engine doesn't create it owned by root.
+- A hook that is a symlink into the repo (`pre-commit -> ../../scripts/pre-commit`, or an absolute path inside the workspace) is kept as a link, pointing at the same file in the container, so it runs the repo's current script. A link to a file outside the workspace is left out with a warning at start: that file isn't in the container.
+- A `.git/hooks` that is a symlink is not followed: that workspace gets no read-only hooks, and `claude-docker` warns at start.
+- A repo that is also reachable through another read-write workspace, such as `claude-docker ~/git/repo ~/git`, keeps writable hooks under that other path (`/workspaces/git/repo/.git/hooks`). Pass the repo on its own, or the parent with `--ro`, when that matters.
+- A read-only workspace (`--ro`, `--ro=PATH`) is left alone, since it is read-only already.
+
+`claude-docker` prints a line about this at start, and tells Claude the same.
+
+This keeps your repo config and hooks as you left them in the common case. It is a guardrail, not a security boundary: the rest of `.git` stays writable, and a submodule's hooks or config, a nested repository, or the same repo reached through a parent workspace can still run code on the host. Making whole workspaces read-only would close those routes, but at too high a cost for everyday use; use `--ro` where a repo is untrusted. See [Threat model](security.md#threat-model).
 
 **Fallback — `git worktree repair` (no flag):** ask Claude to run it, or type `! git worktree repair`.
 
 Use this when you passed a repo and a _sibling_ worktree as separate workspace args (`claude-docker ~/repo ~/repo-feature`). Sibling-flattened mounts collapse the parent directory, so the relative offset between worktree and repo is not preserved by the bind mount and relative paths can't help.
 
+**A worktree without its main repo:** when you pass a worktree whose main repo isn't one of the workspaces (common with tools that keep worktrees outside the repo, such as `git worktree add ../x`), its `.git` file names a path in the main repo's `.git/` that doesn't exist in the container, and git fails there with `fatal: not a git repository`. `claude-docker` asks at startup whether to mount what git needs from the main repo's `.git` directory, read-only at that same path:
+
+```
+claude-docker: '/Users/me/wt' is a git worktree. Mount its repository's .git (/Users/me/repo/.git) read-only? [Y/n]
+```
+
+Say yes (or press Enter) and `git status`, `git log` and `git diff` work in the worktree; `git add`, `git commit` and anything else that writes fail, so do those on the host. Claude is told so at start, so it leaves commits to you. What is mounted is `HEAD`, `objects`, `refs` (with `packed-refs`, `reftable` and `shallow` when there) and this worktree's own `worktrees/<name>` entry. The repo's config is replaced by a copy holding only `core.repositoryformatversion` and `extensions.*`, so remote URLs, credentials, hooks and `core.fsmonitor` stay on the host; a `config.worktree` keeps only its sparse-checkout settings. Hooks, reflogs, other worktrees' entries, submodule repos and LFS objects are not mounted, and neither are the main repo's files outside `.git`. Every branch's history is still readable, since it shares the object store. Say no and git keeps failing there, with a warning. `claude-docker` asks once per repo, and only for a worktree whose git directory you own. Set `CLAUDE_DOCKER_WORKTREE_GITDIR` to answer in advance: `ro` mounts without asking, `off` never mounts, `ask` is the default. Without a terminal to ask on (a script, piped input), nothing is mounted unless it is `ro`. The offer is not made on Windows, without `git` on the host, for a worktree whose `.git` file names a relative path, for a submodule, or for a path holding `:`, `,` or a control character. It is also not made unless the pointer leads to a real git directory (with `HEAD`, `objects` and `refs`) through its `worktrees/<name>` entry with no symlink in between, and that entry names this worktree back, so a `.git` file rewritten from inside the container can't get any other host directory mounted. All of that is checked again just before the container starts, along with the repo still being the same directory and nothing mounted being a symlink, so a swap made while you answer is caught. To commit from the container, pass the main repo as a workspace too (see the fallback above).
+
+**Why these parts and not the whole `.git`:** the mount is kept small so that the session gets what git needs to read the worktree and nothing more. It is a mount rather than a copy so that it stays live: `objects`, `refs` and the worktree's entry are directories, so commits, fetches and new branches made on the host show up in the session right away. Mounting the whole `.git` with the cleaned config laid over the real one would keep everything live, but it leaks the real config: git on the host rewrites its config by replacing the file (`git push -u`, `git branch --set-upstream-to`), and the session then sees the real one, tokens included. The cost of mounting files one by one: `packed-refs`, `HEAD` and `shallow` are single files, and when git on the host replaces one, the session loses it. On Docker Desktop the file is then gone from the session; elsewhere the session may keep seeing it as it was. What that does:
+
+- `packed-refs` (replaced by deleting a branch held in it, `git fetch --prune`, `git gc`): the session loses the refs in it, and git there may report `your current branch ... does not have any commits yet`.
+- `HEAD`, the main checkout's (replaced by a checkout or switch there): git in the worktree keeps working, since the worktree has its own `HEAD`; only `git worktree list` shows the main checkout as `0000000 (detached HEAD)`, and `git branch` stops marking its branch.
+- `shallow`, in a shallow clone (replaced by `git fetch --deepen` or `--depth`): `git log` stops at the old boundary with `Could not read <commit>`.
+
+Nothing on the host is affected, since the mount is read-only. Restart the session to see them again.
+
 **Caveats:**
 
-- The overlay only applies to workspaces whose `.git` is a real directory (the main repo). If you mount only a worktree without its main repo, no overlay is created for it. Mount the main repo alongside if you need bidirectional worktree work.
+- The overlay only applies to workspaces whose `.git` is a real directory (the main repo). If you mount only a worktree without its main repo, no config or hooks overlay is created for it: git works there through the read-only mount offered above, but can't commit. Mount the main repo alongside to work in the worktree read-write.
 - Relative paths assume the worktree's location relative to the repo's `.git/` is the same in both environments. Nested layouts (e.g. `<repo>/.claude/worktrees/<name>`) always satisfy this; moving a worktree to a totally different parent dir breaks both relative and absolute setups.
 
 ## Networks without DNS
@@ -239,5 +283,50 @@ CLAUDE_DOCKER_IMAGE="$IMAGE" exec claude-docker "$@"
 ```
 
 The child Dockerfile uses `FROM claude-code:local` (locally-built tag) — assumes the base has been built once on the host. Every wrapper flag (`--aws`, `--gh`, `--ephemeral`, `--ro`, `--iterm`, …) keeps working because the child script just exec's into this one with a different image tag.
+
+### Example: Go
+
+Go is not in the base image: a project's language runtimes are fetched per project or go in a child image. This child image installs a pinned Go toolchain the way the base image once did, from the official `go.dev` tarball with its sha256 checked at build time:
+
+```dockerfile
+# .claude-docker/Dockerfile
+FROM claude-code:local
+
+# Keep this block above your frequently edited RUN and COPY lines, so the
+# Go download stays in the build cache.
+#
+# Bump the version and both hashes together. Take each sha256 from
+# https://go.dev/dl/ and confirm it equals the hash of a tarball you downloaded
+# yourself, ideally from another network: neither source alone is independent.
+ARG GO_VERSION=1.26.11
+ARG GO_SHA256_AMD64=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+ARG GO_SHA256_ARM64=6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+RUN ARCH=$(dpkg --print-architecture); \
+    case "$ARCH" in \
+      amd64) SHA="${GO_SHA256_AMD64}" ;; \
+      arm64) SHA="${GO_SHA256_ARM64}" ;; \
+      *) echo "Unsupported arch for go: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tar.gz \
+ && echo "${SHA}  /tmp/go.tar.gz" | sha256sum -c - \
+ && tar -C /usr/local -xzf /tmp/go.tar.gz \
+ && rm /tmp/go.tar.gz \
+ && rm -rf /usr/local/go/api /usr/local/go/test \
+ && find /usr/local/go/src -type d -name testdata -prune -exec rm -rf {} + \
+ && /usr/local/go/bin/go version
+
+# /usr/local/go/bin is root-owned, so it goes first: the pinned `go` wins over
+# anything in /root/.local/bin. /root/go/bin is on the persistent
+# claude-code-root volume and agent-writable, so it goes last, after the system
+# paths: a binary left there must not shadow git, gh or aws on a later run.
+ENV GOROOT=/usr/local/go \
+    GOPATH=/root/go \
+    GOBIN=/root/go/bin \
+    PATH="/usr/local/go/bin:${PATH}:/root/go/bin"
+```
+
+The PATH order covers binary shadowing only: the Go module cache (`GOPATH`) and Go's config file (`GOENV`, under `/root/.config/go`) live on the same persistent volume, as the rc files in the [threat model](security.md#threat-model) do. A child image can add `GOTOOLCHAIN=local` and `GOENV=off` to its `ENV` so a planted toolchain or `go env` file cannot take effect; the module cache itself stays on the volume (`go mod verify` checks it).
+
+The pin and its upkeep are the child image's: the base image no longer tracks Go releases or scans for Go CVEs. With `GOTOOLCHAIN` at its default `auto`, a `go.mod` that asks for a newer Go downloads that toolchain at runtime; set `GOTOOLCHAIN=local` to refuse it ([Go toolchains](https://go.dev/doc/toolchain)).
 
 Any extra package managers a child image installs (rustup, go, ruby, etc.) _add_ to the runtime code-fetch surface noted under [Threat model](security.md#threat-model) — they don't replace the existing `npx`/`pnpm dlx`/`uvx` primitives.

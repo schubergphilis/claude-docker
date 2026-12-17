@@ -84,7 +84,7 @@ jobs:
         run: bash scripts/audit-npm-pins.sh
 
       - name: Markdown lint (advisory)
-        uses: DavidAnson/markdownlint-cli2-action@696eb3f2509270d7b882d2aa68347bc676e7af34 # v25.0.0
+        uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
         continue-on-error: true
         with:
           globs: "**/*.md"
@@ -184,6 +184,15 @@ jobs:
           #     path with a GID that differs from the runner's (asserts the
           #     dropped process lands in exactly that primary group).
           run_cell --uid=501 --gid=501 --volstate=cold --ephemeral=0
+
+      - name: Session registry smoke (run.sh end-to-end)
+        # Several containers at once on shared throwaway volumes: per-container
+        # session records, the sessions.d registry, the resume guard, the
+        # opt-outs and pruning (#306). Needs the image loaded above.
+        run: |
+          set -euo pipefail
+          IMAGE=claude-docker:ci bash tests/smoke/session-registry.sh
+          IMAGE=claude-docker:ci bash tests/smoke/session-registry.sh --uid=0
 
       - name: Auth-proxy integration harness
         # Drives run.sh end to end against mock GitHub, GitLab and API
@@ -295,10 +304,10 @@ jobs:
       # `scanners: vuln` is explicit on both passes and must stay that way. An
       # unset input exports no TRIVY_SCANNERS, so Trivy's own default of
       # `vuln,secret` applies and secret detection runs over the whole image
-      # filesystem — where the Go distribution's crypto test data and vendored
-      # node_modules fixtures carry dummy keys. A secret finding has no fixed
-      # version, so `ignore-unfixed` cannot filter it, and it would block every
-      # merge under a check that is meant to be about vulnerabilities.
+      # filesystem — where vendored node_modules fixtures carry dummy keys. A
+      # secret finding has no fixed version, so `ignore-unfixed` cannot filter
+      # it, and it would block every merge under a check that is meant to be
+      # about vulnerabilities.
       #
       # `vuln-type` is deliberately left at the action's `os,library` default:
       # that default is the OS-plus-language coverage we want, and the npm

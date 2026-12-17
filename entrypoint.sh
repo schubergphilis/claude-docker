@@ -13,6 +13,10 @@ SEED_SETTINGS=/run/claude-docker/settings.json
 ROOT_HOME=/root
 CA_DIR=/usr/local/share/ca-certificates
 GIT_SYSTEM_CONFIG=/etc/gitconfig
+REGISTRY_DIR=/root/.claude/sessions.d
+REGISTRY_SCRIPT=/usr/local/bin/session-registry.sh
+REGISTRY_LIVE_AGE=10
+REGISTRY_CLOCK_SKEW=5
 
 # Seed /root/.claude/settings.json from the host settings.docker.json that
 # run.sh forwards at the seed path. A copy, not a bind mount at the real path:
@@ -154,7 +158,9 @@ chown_volumes() {
 # the drop: the session can't edit it, and a GIT_CONFIG_* export or a cleaned
 # environment doesn't remove it. Only a /workspaces/<name> path is written;
 # anything else, a * included (git reads "*" as "trust every repository"), is
-# refused with a WARN.
+# refused with a WARN. git runs from / so it never looks at the working
+# directory: a workspace that is a worktree of a repo left unmounted has a .git
+# pointer to a missing gitdir, and git dies on that even for --file.
 trust_workspaces() {
   local p list="${CLAUDE_DOCKER_TRUSTED_WORKSPACES:-}" paths=()
   [ -n "$list" ] || return 0
@@ -166,8 +172,8 @@ trust_workspaces() {
       '') continue ;;
       /workspaces/*/* | */. | */.. | *'*'* | *'?'* | *'['* ) ;;
       /workspaces/?*)
-        git config --file "$GIT_SYSTEM_CONFIG" --add safe.directory "$p" \
-          && git config --file "$GIT_SYSTEM_CONFIG" --add safe.directory "$p/*" \
+        git -C / config --file "$GIT_SYSTEM_CONFIG" --add safe.directory "$p" \
+          && git -C / config --file "$GIT_SYSTEM_CONFIG" --add safe.directory "$p/*" \
           || { printf 'entrypoint: ERROR could not trust %s for git\n' "$p" >&2; return 1; }
         continue ;;
     esac
@@ -202,6 +208,80 @@ set_git_identity() {
   unset CLAUDE_DOCKER_GIT_USER_NAME CLAUDE_DOCKER_GIT_USER_EMAIL
 }
 
+# Refuse to resume a conversation that is live in another container (#306).
+# ~/.claude/sessions is a per-container tmpfs, so Claude Code can't see other
+# containers' sessions and would happily pick one of them for --continue; two
+# writers then corrupt the transcript. run.sh passes what to check, from the
+# claude flags: "continue" (match the working directory, since which
+# conversation --continue picks is Claude's choice) or "resume:<session-id>".
+# Records come from session-registry.sh in the other containers; a directory
+# whose heartbeat is older than REGISTRY_LIVE_AGE counts as gone. Symlinks are
+# skipped: another session can write this directory, and this runs as root.
+# Each read is under a timeout: a file swapped for a FIFO after the -f check
+# would otherwise block the start for good. A heartbeat ts that isn't a plain
+# integer no later than now plus a little clock skew is skipped: 1e30 would
+# abort the arithmetic and with it the start, and a future ts would never age. Two containers starting at the
+# same moment can both pass; that's accepted.
+resume_guard() {
+  local mode="${CLAUDE_DOCKER_RESUME_GUARD:-}" own="${HOSTNAME:-}" now d ts f hit
+  unset CLAUDE_DOCKER_RESUME_GUARD
+  [ -n "$mode" ] && [ "${CLAUDE_DOCKER_SESSION_REGISTRY:-}" = 1 ] || return 0
+  case "$mode" in continue | resume:?*) ;; *) return 0 ;; esac
+  now=$(date +%s)
+  for d in "$REGISTRY_DIR"/*/; do
+    d=${d%/}
+    [ -d "$d" ] && [ ! -L "$d" ] && [ "${d##*/}" != "$own" ] || continue
+    [ -f "$d/.heartbeat.json" ] && [ ! -L "$d/.heartbeat.json" ] || continue
+    ts=$(timeout 2 jq -r 'select(type == "object") | .ts | numbers | floor' "$d/.heartbeat.json" 2>/dev/null) || continue
+    [[ $ts =~ ^[0-9]{1,10}$ ]] && [ "$ts" -le $((now + REGISTRY_CLOCK_SKEW)) ] || continue
+    [ $((now - ts)) -le "$REGISTRY_LIVE_AGE" ] || continue
+    # Any record name, not just <pid>.json (see record_pid in
+    # session-registry.sh); the glob skips .heartbeat.json.
+    for f in "$d"/*.json; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      if [ "$mode" = continue ]; then
+        hit=$(timeout 2 jq -r --arg v "$PWD" 'select(type == "object" and .cwd == $v) | .sessionId // "?"' "$f" 2>/dev/null) || hit=""
+      else
+        hit=$(timeout 2 jq -r --arg v "${mode#resume:}" 'select(type == "object" and .sessionId == $v) | .sessionId' "$f" 2>/dev/null) || hit=""
+      fi
+      [ -n "$hit" ] || continue
+      printf 'claude-docker: session %q is live in container %q; resuming it here would give its transcript two writers.\n' \
+        "${hit%%$'\n'*}" "${d##*/}" >&2
+      printf 'claude-docker: switch to that session, add --fork-session, or set CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1 to start anyway.\n' >&2
+      return 1
+    done
+  done
+}
+
+# Start session-registry.sh in the background as the session user ($1 is its
+# UID; 0 runs it as root, as claude itself then runs). Its output goes to
+# /dev/null so it never draws over claude's screen. It dies with the
+# container: tini exits when claude does.
+start_session_registry() {
+  local uid=$1
+  [ "${CLAUDE_DOCKER_SESSION_REGISTRY:-}" = 1 ] || return 0
+  unset CLAUDE_DOCKER_SESSION_REGISTRY
+  if [ "$uid" = 0 ]; then
+    "$REGISTRY_SCRIPT" </dev/null >/dev/null 2>&1 &
+  else
+    runuser -u claude -- "$REGISTRY_SCRIPT" </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+# Compare only mtime and ctime in whole seconds, size and mode when git checks
+# whether a file changed (ctime because core.trustCtime stays at its default,
+# true). On a virtualised bind mount (Docker Desktop on macOS) the other stat
+# fields can differ between two reads of an untouched file, so git sees files
+# it has just written as locally modified, and rebase and cherry-pick abort on
+# a clean tree (#229). System scope, like trust_workspaces: a GIT_CONFIG_*
+# export or a cleaned environment doesn't remove it, and the repo's own
+# .git/config, which the host's git shares, is left alone. Not fatal: without
+# it git still works, only less reliably.
+relax_git_stat() {
+  git -C / config --file "$GIT_SYSTEM_CONFIG" core.checkStat minimal \
+    || printf 'entrypoint: WARN could not set core.checkStat=minimal for git\n' >&2
+}
+
 main() {
   set -euo pipefail
   local uid="${HOST_UID:-0}" gid="${HOST_GID:-0}"
@@ -212,18 +292,22 @@ main() {
   install_cas || return
   trust_workspaces || return
   set_git_identity
+  relax_git_stat
   approve_api_key || return
+  resume_guard || return
   # A root host user: claude runs as root, so run.sh grants this container no
   # capabilities at all (#210). The steps above need none while the volumes
   # are root-owned: chown to the owner a file already has is allowed. A volume
   # a non-root run has chowned fails at the first chown above; root couldn't
   # write it without CAP_DAC_OVERRIDE anyway.
   if [ "$uid" = 0 ]; then
+    start_session_registry 0
     exec "$@"
   fi
   ensure_user "$uid" "$gid" || return
   # Scoped to the walk: the session itself keeps the caller's locale.
   LC_ALL=C chown_volumes "$uid" "$gid" || return
+  start_session_registry "$uid"
   # runuser uses setresuid()/setresgid() — needs CAP_SETUID and CAP_SETGID
   # at this point (we're still UID 0). The kernel clears effective,
   # permitted, and ambient caps on the UID→non-zero transition; the bounding

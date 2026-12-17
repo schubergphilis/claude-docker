@@ -133,7 +133,7 @@ setup() {
 # --- trust_workspaces ---
 
 # The safe.directory values written to the stand-in system config.
-trusted() { command git config --file "$GIT_SYSTEM_CONFIG" --get-all safe.directory | paste -sd,; }
+trusted() { command git -C / config --file "$GIT_SYSTEM_CONFIG" --get-all safe.directory | paste -sd,; }
 
 # --- set_git_identity ---
 
@@ -217,6 +217,17 @@ trusted() { command git config --file "$GIT_SYSTEM_CONFIG" --get-all safe.direct
   [ "$(trusted)" = "/workspaces/repo,/workspaces/repo/*,/workspaces/other,/workspaces/other/*" ]
 }
 
+@test "trust_workspaces: a worktree whose gitdir isn't mounted doesn't stop it" {
+  # The entrypoint starts in the workspace; a .git pointer to a missing gitdir
+  # makes git die in repo discovery unless it runs elsewhere.
+  mkdir -p "$BATS_TEST_TMPDIR/ws"
+  printf 'gitdir: /nonexistent/.git/worktrees/ws\n' >"$BATS_TEST_TMPDIR/ws/.git"
+  cd "$BATS_TEST_TMPDIR/ws"
+  CLAUDE_DOCKER_TRUSTED_WORKSPACES=/workspaces/ws run trust_workspaces
+  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$(trusted)" = "/workspaces/ws,/workspaces/ws/*" ]
+}
+
 @test "trust_workspaces: no list writes nothing" {
   run trust_workspaces
   [ "$status" -eq 0 ]
@@ -244,6 +255,38 @@ trusted() { command git config --file "$GIT_SYSTEM_CONFIG" --get-all safe.direct
   [ "$status" -ne 0 ]
   [[ "$output" == *"entrypoint: ERROR could not trust /workspaces/repo for git"* ]]
   [[ "$output" != *should-not-run* ]]
+}
+
+# --- relax_git_stat ---
+
+@test "relax_git_stat: main sets core.checkStat=minimal next to the trust entries" {
+  CLAUDE_DOCKER_TRUSTED_WORKSPACES=/workspaces/repo run main echo hello
+  [ "$status" -eq 0 ] && [ "$output" = hello ]
+  [ "$(command git config --file "$GIT_SYSTEM_CONFIG" --get-all core.checkStat)" = minimal ]
+  [ "$(trusted)" = "/workspaces/repo,/workspaces/repo/*" ]
+}
+
+@test "relax_git_stat: a second run leaves one entry" {
+  relax_git_stat
+  relax_git_stat
+  [ "$(command git config --file "$GIT_SYSTEM_CONFIG" --get-all core.checkStat)" = minimal ]
+}
+
+@test "relax_git_stat: runs from / so a dangling worktree cwd doesn't stop it" {
+  mkdir -p "$BATS_TEST_TMPDIR/wt"
+  echo "gitdir: /nonexistent/.git/worktrees/wt" >"$BATS_TEST_TMPDIR/wt/.git"
+  cd "$BATS_TEST_TMPDIR/wt"
+  run relax_git_stat
+  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$(command git -C / config --file "$GIT_SYSTEM_CONFIG" core.checkStat)" = minimal ]
+}
+
+@test "relax_git_stat: a failed write warns and main still execs" {
+  git() { return 1; }
+  run main echo hello
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"entrypoint: WARN could not set core.checkStat=minimal for git"* ]]
+  [[ "$output" == *hello ]]
 }
 
 @test "no claude-docker CA skips update-ca-certificates" {
@@ -410,4 +453,126 @@ approve() {
   approve
   [ "$status" -eq 6 ]
   [ -z "$(ls -A "$ROOT_HOME")" ]
+}
+
+# --- resume_guard (#306) ---
+
+# A registry directory for container $1 with heartbeat age $2 seconds and one
+# record $3 (JSON).
+registry_entry() {
+  mkdir -p "$REGISTRY_DIR/$1"
+  printf '{"v":1,"container":"%s","ts":%s}\n' "$1" "$(( $(date +%s) - $2 ))" >"$REGISTRY_DIR/$1/.heartbeat.json"
+  printf '%s\n' "$3" >"$REGISTRY_DIR/$1/1204.json"
+}
+
+guard_setup() {
+  REGISTRY_DIR="$BATS_TEST_TMPDIR/sessions.d"
+  mkdir -p "$REGISTRY_DIR" "$BATS_TEST_TMPDIR/workspaces/repo"
+  cd "$BATS_TEST_TMPDIR/workspaces/repo"
+  HOSTNAME=self
+  export CLAUDE_DOCKER_SESSION_REGISTRY=1
+}
+
+@test "resume_guard: --continue is refused when another container is live in the same directory" {
+  guard_setup
+  registry_entry other 2 "{\"sessionId\":\"s1\",\"cwd\":\"$PWD\"}"
+  CLAUDE_DOCKER_RESUME_GUARD=continue run resume_guard
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"session s1 is live in container other"* ]]
+  [[ "$output" == *CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1* ]]
+}
+
+@test "resume_guard: --continue passes for another directory, a stale heartbeat or this container" {
+  guard_setup
+  registry_entry elsewhere 2 '{"sessionId":"s1","cwd":"/workspaces/other"}'
+  registry_entry stale 30 "{\"sessionId\":\"s2\",\"cwd\":\"$PWD\"}"
+  registry_entry self 2 "{\"sessionId\":\"s3\",\"cwd\":\"$PWD\"}"
+  CLAUDE_DOCKER_RESUME_GUARD=continue run resume_guard
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "resume_guard: --resume <id> is refused only for that session ID" {
+  guard_setup
+  registry_entry other 2 '{"sessionId":"s1","cwd":"/workspaces/other"}'
+  CLAUDE_DOCKER_RESUME_GUARD=resume:s1 run resume_guard
+  [ "$status" -eq 1 ]
+  CLAUDE_DOCKER_RESUME_GUARD=resume:s2 run resume_guard
+  [ "$status" -eq 0 ]
+}
+
+@test "resume_guard: a record named by session ID is checked too" {
+  guard_setup
+  mkdir -p "$REGISTRY_DIR/other"
+  printf '{"v":1,"container":"other","ts":%s}\n' "$(date +%s)" >"$REGISTRY_DIR/other/.heartbeat.json"
+  printf '{"pid":1204,"sessionId":"s1","cwd":"/workspaces/other"}\n' >"$REGISTRY_DIR/other/s1.json"
+  CLAUDE_DOCKER_RESUME_GUARD=resume:s1 run resume_guard
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"session s1 is live in container other"* ]]
+}
+
+@test "resume_guard: nothing is checked with the registry off or no guard set" {
+  guard_setup
+  registry_entry other 2 "{\"sessionId\":\"s1\",\"cwd\":\"$PWD\"}"
+  CLAUDE_DOCKER_SESSION_REGISTRY="" CLAUDE_DOCKER_RESUME_GUARD=continue run resume_guard
+  [ "$status" -eq 0 ]
+  run resume_guard
+  [ "$status" -eq 0 ]
+}
+
+@test "resume_guard: symlinked records and invalid JSON are skipped" {
+  guard_setup
+  registry_entry other 2 'not json'
+  mkdir -p "$BATS_TEST_TMPDIR/elsewhere"
+  printf '{"sessionId":"s1","cwd":"%s"}\n' "$PWD" >"$BATS_TEST_TMPDIR/elsewhere/9.json"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere/9.json" "$REGISTRY_DIR/other/9.json"
+  CLAUDE_DOCKER_RESUME_GUARD=continue run resume_guard
+  [ "$status" -eq 0 ]
+}
+
+@test "resume_guard: a malformed or future heartbeat ts is skipped, not fatal" {
+  guard_setup
+  local d
+  for d in huge future; do
+    mkdir -p "$REGISTRY_DIR/$d"
+    printf '{"sessionId":"s1","cwd":"%s"}\n' "$PWD" >"$REGISTRY_DIR/$d/1204.json"
+  done
+  printf '{"v":1,"container":"huge","ts":1e30}\n' >"$REGISTRY_DIR/huge/.heartbeat.json"
+  printf '{"v":1,"container":"future","ts":%s}\n' "$(( $(date +%s) + 3600 ))" >"$REGISTRY_DIR/future/.heartbeat.json"
+  CLAUDE_DOCKER_RESUME_GUARD=continue run resume_guard
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  # A live container after the bad ones is still found.
+  registry_entry other 2 "{\"sessionId\":\"s2\",\"cwd\":\"$PWD\"}"
+  CLAUDE_DOCKER_RESUME_GUARD=continue run resume_guard
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"session s2 is live in container other"* ]]
+}
+
+@test "main: a refused resume never reaches the exec" {
+  guard_setup
+  registry_entry other 2 "{\"sessionId\":\"s1\",\"cwd\":\"$PWD\"}"
+  CLAUDE_DOCKER_RESUME_GUARD=continue run main echo started
+  [ "$status" -ne 0 ]
+  [[ "$output" != *started* ]]
+}
+
+# --- start_session_registry ---
+
+@test "start_session_registry: starts the registry as the session user" {
+  CLAUDE_DOCKER_SESSION_REGISTRY=1
+  REGISTRY_SCRIPT=/x/session-registry.sh
+  runuser() { echo "runuser $*" >"$BATS_TEST_TMPDIR/started"; }
+  start_session_registry 1000
+  wait
+  [ "$(cat "$BATS_TEST_TMPDIR/started")" = "runuser -u claude -- /x/session-registry.sh" ]
+  [ -z "${CLAUDE_DOCKER_SESSION_REGISTRY:-}" ]
+}
+
+@test "start_session_registry: does nothing with the registry off" {
+  unset CLAUDE_DOCKER_SESSION_REGISTRY
+  runuser() { echo ran >"$BATS_TEST_TMPDIR/started"; }
+  start_session_registry 1000
+  wait
+  [ ! -e "$BATS_TEST_TMPDIR/started" ]
 }

@@ -218,7 +218,7 @@ The host's on-disk `.git/config` SHALL NOT be modified by `run.sh` or by any ope
 
 The overlay mount SHALL be read-only (`:ro`). git saves config by renaming a lock file over it, which fails on a single-file mount whether or not it is read-only; the read-only mount also refuses a write in place, so every write to the overlay fails and none is silently lost at session end. Local-config edits happen on the host.
 
-The overlay SHALL NOT be created for workspaces where `.git` is a pointer file rather than a directory (worktrees, submodules). Worktrees mounted alongside their main repo resolve through the main repo's overlay; worktrees mounted standalone (without their main repo) fall back to the existing `git worktree repair` workflow.
+The overlay SHALL NOT be created for workspaces where `.git` is a pointer file rather than a directory (worktrees, submodules). Worktrees mounted alongside their main repo resolve through the main repo's overlay; worktrees mounted standalone (without their main repo) are covered by *A worktree's repository can be mounted read-only*, and otherwise fall back to the existing `git worktree repair` workflow.
 
 The overlay SHALL NOT be created when `<ws>/.git` or `<ws>/.git/config` is a symbolic link, and `run.sh` SHALL NOT follow such a link when deciding whether to overlay or when copying — including a link swapped in while `run.sh` reads the file. `run.sh` SHALL enter `.git` and check it is the inode `lstat` named, then open `config` and check it is the inode `lstat` names, and copy only from that open file. The workspace is writable from inside the container, so a link planted there in one session, or swapped in by a running session while another launches, would otherwise make the launch copy an arbitrary host file — one outside every passed workspace — into the container. The same read SHALL be used for the `--glab` origin-host lookup.
 
@@ -323,7 +323,7 @@ A workspace whose host path or container path contains a control character SHALL
 
 ### Requirement: Host path map keeps the user's append
 
-`claude` uses only the last `--append-system-prompt` it is given. When `run.sh` adds text for `claude` (the host path map, the repo config note, or both, in that order and separated by a blank line), it SHALL pass all of it in one `--append-system-prompt`, SHALL remove every `--append-system-prompt VALUE` and `--append-system-prompt=VALUE` from the flags after `--`, and SHALL append the last value, after a blank line, to its text in the same flag. A trailing `--append-system-prompt` with no value, and every `--append-system-prompt-file`, SHALL pass through unchanged. When `run.sh` adds no text, the user's flags SHALL pass through unchanged.
+`claude` uses only the last `--append-system-prompt` it is given. `run.sh` SHALL pass its text (the host path map, repo config note and repo hooks note that apply, in that order, a blank line apart) in one `--append-system-prompt`, followed after a blank line by the last value the user gave it after `--`, in either spelling, and SHALL remove the user's others. A bare trailing `--append-system-prompt`, every `--append-system-prompt-file`, and all user flags when `run.sh` adds no text SHALL pass through unchanged.
 
 #### Scenario: Both spellings, repeated
 
@@ -339,7 +339,7 @@ A workspace whose host path or container path contains a control character SHALL
 
 - **GIVEN** `~/repo` is a git repository
 - **WHEN** user runs `claude-docker --host-paths ~/repo -- --append-system-prompt "mine"`
-- **THEN** the `claude` command carries exactly one `--append-system-prompt`: the map, then the repo config note, then `mine`
+- **THEN** the `claude` command carries exactly one `--append-system-prompt`: the map, then the repo config note, then the repo hooks note, then `mine`
 
 ### Requirement: The session is told that repo config is read-only
 
@@ -367,3 +367,249 @@ The image SHALL set `branch.autoSetupMerge = false` in its system git config (`/
 - **GIVEN** a session in a repository with an `origin/main` branch, and no `branch.autoSetupMerge` in repo or global config
 - **WHEN** `git checkout -b feature origin/main` runs
 - **THEN** git creates the branch without printing a config write error
+
+### Requirement: Repo hooks are read-only in a session
+
+For every read-write workspace whose `.git` is a directory, `run.sh` SHALL copy `<ws>/.git/hooks` into the `$stage` directory and bind-mount the copy read-only (`:ro`) over `/workspaces/<name>/.git/hooks`, so the session can't add, change or remove a hook there that host git would later run. A read-only workspace, and a workspace whose `.git` is a pointer file (worktree, submodule), SHALL get no hooks mount.
+
+#### Scenario: Hooks mounted read-only
+
+- **GIVEN** `~/repo` is a git repository whose `.git/hooks` holds an executable `pre-commit`
+- **WHEN** user runs `claude-docker ~/repo`
+- **THEN** `/workspaces/repo/.git/hooks` is a read-only mount holding an executable `pre-commit` with the same contents
+- **AND** writing a file under it fails in the container
+
+#### Scenario: Read-only workspace
+
+- **WHEN** user runs `claude-docker --ro=~/repo`
+- **THEN** no bind mount is created at `/workspaces/repo/.git/hooks`
+
+### Requirement: The hooks copy follows no symlink
+
+`run.sh` SHALL enter `.git` and check it is the directory `lstat` named, then copy `hooks` without following links in it. A `.git` or `.git/hooks` that is a symbolic link, or a copy that fails its identity check, SHALL get no hooks mount, and `run.sh` SHALL warn on stderr for the latter two.
+
+#### Scenario: Symlinked hooks directory
+
+- **GIVEN** `~/repo/.git/hooks` is a symbolic link to a directory
+- **WHEN** user runs `claude-docker ~/repo`
+- **THEN** no bind mount is created at `/workspaces/repo/.git/hooks`, nothing from the link's target is copied, and stderr carries a warning naming it
+
+### Requirement: Hook links resolve in the container
+
+`run.sh` SHALL copy a link in `.git/hooks` as a link, never reading through it. A relative link that stays inside the workspace SHALL be kept unchanged, and an absolute one under the workspace's host path SHALL be rewritten to the same path under `/workspaces/<name>`. Any other link SHALL be left out with a warning on stderr.
+
+#### Scenario: Hook linked into the repo
+
+- **GIVEN** `~/repo/.git/hooks/pre-commit` is a symbolic link to `../../scripts/pre-commit`, and `~/repo/.git/hooks/post-merge` one to `~/repo/scripts/post-merge`
+- **WHEN** user runs `claude-docker ~/repo`
+- **THEN** the copy holds `pre-commit` as a link to `../../scripts/pre-commit`, and `post-merge` as a link to `/workspaces/repo/scripts/post-merge`
+
+#### Scenario: Hook linked out of the repo
+
+- **GIVEN** `~/repo/.git/hooks/pre-commit` is a symbolic link to a file outside `~/repo`
+- **WHEN** user runs `claude-docker ~/repo`
+- **THEN** the copy holds no `pre-commit`, nothing from the link's target is copied, and stderr carries a warning naming it
+
+### Requirement: A stage write error stops the hooks copy
+
+A write error in the stage directory while copying `.git/hooks` (disk full, `EACCES`) SHALL stop the launch, as it does for the `.git/config` overlay, instead of mounting a copy that lacks some hooks.
+
+#### Scenario: Stage not writable
+
+- **GIVEN** `~/repo/.git/hooks` holds a hook, and the stage copy of it cannot be written
+- **WHEN** user runs `claude-docker ~/repo`
+- **THEN** `run.sh` exits non-zero without the "no read-only .git/hooks" warning
+
+### Requirement: Hooks reached through another workspace stay writable
+
+The read-only hooks mount is a guardrail, not a boundary. A repository also reachable through another read-write workspace keeps writable hooks under that path; `run.sh` SHALL NOT make the other workspace read-only for it.
+
+#### Scenario: Repo and its parent
+
+- **WHEN** user runs `claude-docker ~/git/repo ~/git`
+- **THEN** `/workspaces/repo/.git/hooks` is a read-only mount
+- **AND** no hooks mount is created at `/workspaces/git/repo/.git/hooks`
+
+### Requirement: A missing hooks directory is created on the host
+
+When `<ws>/.git/hooks` does not exist, `run.sh` SHALL create it as an empty directory on the host, as the user running it, and mount the empty copy. The engine would otherwise create the mount point itself, owned by root on a Linux host.
+
+#### Scenario: Missing hooks directory
+
+- **GIVEN** `~/repo/.git` is a directory with no `hooks` in it
+- **WHEN** user runs `claude-docker ~/repo`
+- **THEN** `~/repo/.git/hooks` exists on the host as an empty directory owned by the user
+- **AND** an empty read-only copy is mounted over `/workspaces/repo/.git/hooks`
+
+### Requirement: The session is told that repo hooks are read-only
+
+When `run.sh` mounts at least one read-only `.git/hooks`, it SHALL print one line to stderr at start saying hooks are read-only and are installed on the host, and give `claude` a note under its own heading, in the same `--append-system-prompt` as the repo config note and after it, saying that hook installers such as `pre-commit install` fail and that hooks are left to the user on the host. With no hooks mounted, neither SHALL appear.
+
+#### Scenario: A repository workspace
+
+- **GIVEN** `~/repo` is a git repository
+- **WHEN** user runs `claude-docker ~/repo`
+- **THEN** stderr carries the one-line hooks notice, once
+- **AND** the `claude` command carries the hooks note in its one `--append-system-prompt`
+
+#### Scenario: No repository
+
+- **GIVEN** `~/notes` is not a git repository
+- **WHEN** user runs `claude-docker ~/notes`
+- **THEN** stderr carries no hooks notice and `claude` gets no hooks note
+
+### Requirement: A worktree's repository can be mounted read-only
+
+When a workspace's `.git` is a regular file naming its gitdir by an absolute path, that gitdir has a `commondir`, and the git directory it leads to lies inside no mounted workspace, `run.sh` SHALL offer to mount that git directory read-only at the path the `.git` file and `commondir` name (normalized, symlinks unresolved), so the pointer resolves unchanged. Accepted, it SHALL print a notice naming it. Worktrees of one repository SHALL lead to one offer.
+
+#### Scenario: Accepting the offer makes git read work in the worktree
+
+- **GIVEN** `~/wt` is a worktree of `~/repo` whose `.git` file names `/Users/me/repo/.git/worktrees/wt`
+- **WHEN** the user runs `claude-docker ~/wt` on a terminal and presses Enter at the question
+- **THEN** the git directory is mounted read-only at `/Users/me/repo/.git` in the container, and a notice names it
+- **AND** `git status`, `git log` and `git diff` in `/workspaces/wt` succeed
+- **AND** `git commit` there fails without changing anything on the host
+
+#### Scenario: The repository is already a workspace
+
+- **WHEN** the user runs `claude-docker ~/repo ~/wt`
+- **THEN** no question is asked and nothing extra is mounted
+
+#### Scenario: Two worktrees of one repository
+
+- **WHEN** the user runs `claude-docker ~/wt-a ~/wt-b` and both are worktrees of `~/repo`
+- **THEN** one question is asked, the repository's shared parts are mounted once, and each worktree's own entry is mounted
+
+### Requirement: Only what git reads is mounted from a worktree's repository
+
+For an accepted offer `run.sh` SHALL mount read-only, each from its physical host path: `HEAD`, `objects` and `refs`, and `packed-refs`, `reftable` and `shallow` when present, and the `worktrees/<name>` entry of each worktree passed. Nothing else of the git directory SHALL be mounted (not its hooks, reflogs, other worktrees' entries, `modules` or `lfs`), nor the repository's working tree.
+
+#### Scenario: Hooks, other worktrees and the working tree stay on the host
+
+- **GIVEN** `~/repo/.git` has `hooks/`, `logs/` and a second worktree's entry `worktrees/other`
+- **WHEN** the user accepts the offer for `~/wt`
+- **THEN** none of those, nor the files of `~/repo` outside `.git`, are in the container
+
+#### Scenario: Refs packed on the host are lost to the session until it restarts
+
+- **GIVEN** the user accepted the offer for `~/wt`
+- **WHEN** git on the host replaces `~/repo/.git/packed-refs` (deleting a branch held in it, `git fetch --prune`, `git gc`)
+- **THEN** git in the session no longer sees the refs in that file until the session restarts
+- **AND** nothing on the host changes
+
+#### Scenario: A checkout in the main repository leaves the worktree working
+
+- **GIVEN** the user accepted the offer for `~/wt`
+- **WHEN** git on the host checks out another branch in `~/repo`, replacing `~/repo/.git/HEAD`
+- **THEN** `git status`, `git log` and `git diff` in `/workspaces/wt` still work, since the worktree has its own `HEAD`
+- **AND** only what reads the main checkout's `HEAD` (`git worktree list`, the mark `git branch` puts on its branch) misses it until the session restarts
+
+#### Scenario: A shallow clone deepened on the host stops history at the old boundary
+
+- **GIVEN** `~/repo` is a shallow clone and the user accepted the offer for `~/wt`
+- **WHEN** git on the host deepens it (`git fetch --deepen`), replacing `~/repo/.git/shallow`
+- **THEN** `git log` in the session fails at the old boundary until the session restarts
+
+### Requirement: A worktree's repository config is mounted as a format-only copy
+
+In place of the repository's `config`, `run.sh` SHALL mount a copy holding only the `core.repositoryformatversion` and `extensions.*` entries that have no subsection and a plain-word value, read without following a symlink or an `include`. A `config.worktree` in the worktree's entry SHALL be replaced the same way, keeping only `core.sparseCheckout` and `core.sparseCheckoutCone`.
+
+#### Scenario: The repository's config does not reach the container
+
+- **GIVEN** `~/repo/.git/config` sets `remote.origin.url` with a token in it, `core.hooksPath`, `core.fsmonitor` and `extensions.objectFormat = sha256`
+- **WHEN** the user accepts the offer
+- **THEN** `/Users/me/repo/.git/config` in the container holds `core.repositoryformatversion` and `extensions.objectformat` only
+
+#### Scenario: A symlinked config mounts nothing
+
+- **GIVEN** `~/repo/.git/config` is a symbolic link
+- **WHEN** the user accepts the offer
+- **THEN** nothing is mounted for `~/wt`, and a warning says so
+
+### Requirement: The worktree mount is checked again before the container starts
+
+Just before starting the container, after the question, `run.sh` SHALL check that each worktree's pointer still leads to the same git directory, that it still has the same physical path and dev:inode as when offered, and that nothing mounted from it is a symbolic link. Otherwise it SHALL mount nothing for that worktree and print a warning. A swap after that, as the runtime resolves the sources, is out of its reach.
+
+#### Scenario: A repository swapped while the question waits is not mounted
+
+- **GIVEN** the user has been asked about `~/repo/.git`
+- **WHEN** another session replaces `~/repo/.git` with a symbolic link, or with another directory, before the user answers
+- **THEN** nothing is mounted for `~/wt`, and a warning says so
+
+### Requirement: Only a real worktree of a repository you own is offered
+
+`run.sh` SHALL make the offer only when the gitdir is `<git directory>/worktrees/<name>` both as normalized text and as physical path, the git directory has `HEAD`, `objects` and `refs`, and the gitdir's own `gitdir` file names the workspace's `.git`. It SHALL make it only for a workspace it vouches for under *In-container git trusts only the workspaces you own*, and not on Windows hosts or without `git` on the host.
+
+#### Scenario: Another user's repository is not offered
+
+- **GIVEN** `~/wt` is a worktree whose gitdir, or that gitdir's commondir, another host user owns
+- **WHEN** the user runs `claude-docker ~/wt`
+- **THEN** no question is asked and nothing is mounted for it
+
+#### Scenario: A planted pointer to a directory that is no worktree's repository is not offered
+
+- **GIVEN** a session wrote `~/wt/.git` to name a gitdir whose `commondir` leads to the user's home directory, or to another repository's worktree gitdir, or through a symlink to a path other than the one git opens
+- **WHEN** the user runs `CLAUDE_DOCKER_WORKTREE_GITDIR=ro claude-docker ~/wt`
+- **THEN** no question is asked and nothing is mounted for it
+
+### Requirement: The worktree mount avoids container paths and unsafe characters
+
+`run.sh` SHALL NOT offer a mount at `/`, or at or under `/workspaces`, `/root`, `/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/run` or `/boot`, nor when the git directory's path, as named or physical, or the worktree's name contains `:`, `,` or a control character.
+
+#### Scenario: A path with a control character is not offered
+
+- **GIVEN** `~/wt` is a worktree of a repository whose directory name holds an escape sequence, a `:` or a `,`
+- **WHEN** the user runs `claude-docker ~/wt`
+- **THEN** no question is asked and nothing is mounted for it
+
+### Requirement: The session is told a mounted worktree is read-only
+
+For each worktree whose repository it mounts, `run.sh` SHALL say on stderr at start that git status, log and diff work there and that commits are made on the host. It SHALL give `claude` a note under its own heading, listing those worktrees' container paths. The note SHALL say that git commands writing to the repository fail with "Read-only file system", that this needs no fixing, that the files themselves can still be edited, and that staging, commits and branch changes are left to the user on the host. The note SHALL share the one `--append-system-prompt` with the host-path map and the repo config note, after them. With no worktree mounted, neither SHALL appear.
+
+#### Scenario: A mounted worktree
+
+- **GIVEN** the user accepted the offer for `~/wt`
+- **WHEN** the session starts
+- **THEN** stderr says git status, log and diff work in `/workspaces/wt` and to commit on the host
+- **AND** the `claude` command carries the read-only worktree note naming `/workspaces/wt`
+
+#### Scenario: A declined worktree
+
+- **WHEN** the user declines the offer for `~/wt`
+- **THEN** `claude` gets no read-only worktree note
+
+### Requirement: CLAUDE_DOCKER_WORKTREE_GITDIR decides the worktree mount offer
+
+`CLAUDE_DOCKER_WORKTREE_GITDIR` SHALL decide the offer: `ask` (the default, also when unset or empty) asks on the terminal, `ro` mounts without asking, `off` never mounts. Any other value SHALL stop `claude-docker` before any container starts. Asked, an empty answer or `y`/`yes` in any case accepts, anything else declines. Without a terminal on stdin and stderr, `ask` declines without reading. A decline SHALL print a warning naming the workspace.
+
+#### Scenario: Declining leaves git broken and says so
+
+- **WHEN** the user answers `n`, or `CLAUDE_DOCKER_WORKTREE_GITDIR=off` is set
+- **THEN** nothing is mounted for the repository
+- **AND** a warning names `~/wt` and says git won't work there
+- **AND** the session starts
+
+#### Scenario: Declining warns for every worktree of the repository
+
+- **GIVEN** `~/wt-a` and `~/wt-b` are both worktrees of `~/repo`
+- **WHEN** the user runs `claude-docker ~/wt-a ~/wt-b` and answers `n`, or `CLAUDE_DOCKER_WORKTREE_GITDIR=off` is set
+- **THEN** one question is asked at most
+- **AND** a warning names `~/wt-a` and another names `~/wt-b`
+
+#### Scenario: Pre-approved without a question
+
+- **GIVEN** `CLAUDE_DOCKER_WORKTREE_GITDIR=ro`
+- **WHEN** the user runs `claude-docker ~/wt`
+- **THEN** no question is asked, and the git directory is mounted read-only with a notice
+
+#### Scenario: No terminal, no mount
+
+- **GIVEN** `CLAUDE_DOCKER_WORKTREE_GITDIR` is unset and stdin is not a terminal
+- **WHEN** `claude-docker ~/wt` runs
+- **THEN** nothing is read from stdin, nothing is mounted, and the warning is printed
+
+#### Scenario: An unknown value is refused
+
+- **WHEN** the user runs `CLAUDE_DOCKER_WORKTREE_GITDIR=rw claude-docker ~/wt`
+- **THEN** `claude-docker` exits non-zero with an error naming `CLAUDE_DOCKER_WORKTREE_GITDIR`
+- **AND** no container is started

@@ -25,6 +25,14 @@ PROXY_IMAGE="${CLAUDE_DOCKER_PROXY_IMAGE:-caddy:2.11.4@sha256:844f60b64e4724a5aa
 # keeps only the newest build of a package in a branch.
 EGRESS_PROXY_BASE="alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
 EGRESS_PROXY_SQUID_MIN="7.6"
+# The Alpine 3.24.4 base ships libcrypto3/libssl3 3.5.9-r0, which carry
+# CVE-2026-124709 (HIGH, fixed in 3.5.9-r2) and CVE-2026-107494 (HIGH, fixed
+# in 3.5.10-r0), and busybox 1.37.0-r31, which carries CVE-2026-140044 (HIGH,
+# fixed in r32; busybox-binsh and ssl_client come with it). The base digest is
+# fixed, so the image upgrades them past the fixes at build time. Floors, like
+# SQUID_MIN.
+EGRESS_PROXY_OPENSSL_MIN="3.5.10-r0"
+EGRESS_PROXY_BUSYBOX_MIN="1.37.0-r32"
 
 # Keep this in sync with the flag-parsing case statement below — adding or
 # removing a wrapper flag means updating both the case branch and this heredoc
@@ -50,6 +58,13 @@ Wrapper flags:
   --ephemeral         Skip the claude-code-root/claude-code-home named
                       volumes. No OAuth token, gh login, shell history, or
                       session history persists across runs.
+  --no-session-registry
+                      Don't publish this session in the shared session
+                      registry (~/.claude/sessions.d/<container-id>/ in the
+                      claude-code-home volume), which lists the sessions of
+                      every running container. Also turns off the check that
+                      refuses -- --continue / -- --resume <id> when that
+                      conversation is live in another container.
   --ro                Mount every workspace read-only (review / audit mode).
   --ro=PATH           Add PATH as a workspace mounted read-only; the others
                       keep their mode. Repeatable; counts as a workspace, so
@@ -162,6 +177,10 @@ Separator:
                       to `claude`, e.g. `claude-docker ~/repo -- --resume`.
                       Resume a past session with `-- --resume` (picker),
                       `-- --resume <session-id>` or `-- --continue` (latest).
+                      Both refuse to start when that conversation is live in
+                      another container (--continue: a live session in the
+                      same working directory); add --fork-session, or see
+                      CLAUDE_DOCKER_ALLOW_SHARED_SESSION.
 
 Environment:
   CLAUDE_DOCKER_TMUX       1  → plain tmux wrapper (same as --tmux).
@@ -173,6 +192,10 @@ Environment:
   CLAUDE_DOCKER_CONFIG_DIR Override the host Claude config dir (same as
                            --claude-dir=PATH).
   CLAUDE_DOCKER_HOST_PATHS 1 → same as --host-paths.
+  CLAUDE_DOCKER_ALLOW_SHARED_SESSION
+                           1 → start -- --continue / -- --resume <id> even
+                           when that conversation is live in another
+                           container. Two sessions then write one transcript.
   CLAUDE_DOCKER_RUNTIME    Container engine to invoke: docker or podman. Unset
                            (default) auto-detects, preferring docker then
                            podman. This is the canonical way to force an engine
@@ -231,6 +254,7 @@ WORKSPACES=()
 WORKSPACES_RO=()
 CLAUDE_FLAGS=()
 EPHEMERAL=0
+WITH_SESSION_REGISTRY=1
 RO_WORKSPACES=0
 WITH_HOST_PATHS=0
 WITH_AWS=0
@@ -253,12 +277,19 @@ MOUNT_ARGS=()
 # 1 once stage_git_overlays mounts a read-only .git/config; add_claude_flags
 # then tells the agent.
 GIT_CONFIG_RO=0
+# 1 once stage_git_overlays mounts a read-only .git/hooks copy (#308).
+GIT_HOOKS_RO=0
+# The container paths of the worktrees stage_worktree_gitdirs mounts their
+# repository read-only for; add_claude_flags tells the agent.
+WT_RO_PATHS=()
 # COLORTERM next to TERM: without it Claude Code falls back to 256 colours in
 # the container and custom theme colours render rounded (host-config-parity).
 ENV_ARGS=(-e TERM -e COLORTERM)
 CONTAINER_PATHS=()
 SEEN_NAMES=()
 SEEN_PATHS=()
+# Parallel to SEEN_PATHS: 1 for a workspace build_git_trust vouched for.
+GIT_VOUCHED=()
 CWD=""
 CMD=()
 IS_MSYS=0
@@ -330,6 +361,7 @@ parse_args() {
       -h|--help)      print_help; exit 0 ;;
       --yolo)         CLAUDE_FLAGS+=("--dangerously-skip-permissions") ;;
       --ephemeral)    EPHEMERAL=1 ;;
+      --no-session-registry) WITH_SESSION_REGISTRY=0 ;;
       --ro)           RO_WORKSPACES=1 ;;
       --ro=*)
         path="${arg#--ro=}"
@@ -623,6 +655,13 @@ validate_opts() {
     echo "claude-docker: --api and --api-direct are mutually exclusive — pick the auth-proxy sidecar (--api) or direct forwarding (--api-direct)" >&2
     exit 1
   fi
+
+  case "${CLAUDE_DOCKER_WORKTREE_GITDIR:-ask}" in
+    ask | ro | off) ;;
+    *)
+      echo "claude-docker: CLAUDE_DOCKER_WORKTREE_GITDIR must be ask, ro or off, not '$CLAUDE_DOCKER_WORKTREE_GITDIR'" >&2
+      exit 1 ;;
+  esac
 
   # --api without a gateway token would let Claude Code send the volume's claude.ai
   # OAuth token to ANTHROPIC_BASE_URL as its bearer. Empty counts as unset, so a
@@ -976,14 +1015,18 @@ link_stays_inside() {
 # links directly in $1 are the user's own (skills/foo -> ~/repos/x/skills/foo)
 # and get one hop, into a fresh copy root. Otherwise a link is kept as a link
 # only if it stays inside its copy root ($4 = depth below it); any other link
-# is skipped with a warning. Relative $1 is entered from the current directory,
-# which keeps the walk on the directories already checked. A directory that
-# fails its identity check is skipped with a warning, never fatal: if a
-# platform reports inodes differently, launch loses that item, not the session.
+# is skipped with a warning. With $5 and $6 set, an absolute link to a path
+# under host directory $5 is kept too, rewritten to the same path under $6
+# (where $5 is mounted in the container). Relative $1 is entered from the
+# current directory, which keeps the walk on the directories already checked.
+# A directory that fails its identity check is skipped with a warning, never
+# fatal: if a platform reports inodes differently, launch loses that item, not
+# the session. A write error in $2 (disk full, EACCES) returns 2, so a caller
+# can stop the launch rather than mount a partial copy; other failures return 1.
 copy_tree_nofollow() {
-  local src=$1 dest=$2 hop=$3 depth=$4 shown=$1
+  local src=$1 dest=$2 hop=$3 depth=$4 host_root=${5:-} ctr_root=${6:-} shown=$1 rc
   case $src in /*) ;; *) shown="$PWD/${src#./}" ;; esac
-  mkdir -p "$dest" || return 1
+  mkdir -p "$dest" || return 2
   (
     if ! id=$(link_id "$src") || ! cd "$src" || [ "$(file_id .)" != "$id" ]; then
       echo "claude-docker: skipping $shown: it is a link now, or changed while being copied" >&2
@@ -999,8 +1042,9 @@ copy_tree_nofollow() {
         if ! t=$(one_hop "$PWD/$n"); then
           echo "claude-docker: skipping $PWD/$n: a symlink to a symlink, or to nothing" >&2
         elif [ -d "$t" ]; then
-          copy_tree_nofollow "$t" "$dest/$n" 0 0 || true
-        elif ! cat_nofollow "$(dirname "$t")" "$(basename "$t")" >"$dest/$n"; then
+          copy_tree_nofollow "$t" "$dest/$n" 0 0 || { [ $? -ne 2 ] || exit 2; }
+        elif ! { : >"$dest/$n" || exit 2; } \
+             || ! cat_nofollow "$(dirname "$t")" "$(basename "$t")" >>"$dest/$n"; then
           rm -f "$dest/$n"
           echo "claude-docker: skipping $PWD/$n: its target changed while being read" >&2
         else
@@ -1012,14 +1056,21 @@ copy_tree_nofollow() {
         elif link_stays_inside "$l" "$depth"; then
           # -- : a relative target may start with -, which ln would read as
           # an option and fail on, dropping the whole directory.
-          ln -s -- "$l" "$dest/$n" || exit 1
+          ln -s -- "$l" "$dest/$n" || exit 2
+        elif [ -n "$host_root" ] && abs_link_under "$l" "$host_root"; then
+          ln -s -- "$ctr_root/${l#"$host_root"/}" "$dest/$n" || exit 2
         else
           echo "claude-docker: skipping $PWD/$n: a symlink to $l, outside the copied directory" >&2
         fi
       elif [ -d "$e" ]; then
-        copy_tree_nofollow "./$n" "$dest/$n" 0 $((depth + 1)) || true
+        copy_tree_nofollow "./$n" "$dest/$n" 0 $((depth + 1)) "$host_root" "$ctr_root" \
+          || { [ $? -ne 2 ] || exit 2; }
       elif [ -f "$e" ]; then
-        if cat_checked "$n" >"$dest/$n" 2>/dev/null; then
+        # The stage file is created first, so a write error there exits 2,
+        # and only a refused read reaches the warning (as stage_git_overlays
+        # does for .git/config).
+        : >"$dest/$n" || exit 2
+        if cat_checked "$n" >>"$dest/$n" 2>/dev/null; then
           [ ! -x "$e" ] || chmod +x "$dest/$n"
         else
           rm -f "$dest/$n"
@@ -1027,7 +1078,17 @@ copy_tree_nofollow() {
         fi
       fi
     done
-  ) || { rm -rf "$dest"; return 1; }
+  ) || { rc=$?; rm -rf "$dest"; return "$rc"; }
+}
+
+# True when absolute symlink target $1 names a path under directory $2 with
+# plain names only: a . or .. could climb out through another link.
+abs_link_under() {
+  local l=$1 root=$2 rest
+  case $l in "$root"/?*) ;; *) return 1 ;; esac
+  rest=${l#"$root"/}
+  case "/$rest/" in */../* | */./*) return 1 ;; esac
+  return 0
 }
 
 # Stage host config file $CLAUDE_CONFIG_DIR/$1 (one hop allowed) as $2. Fails
@@ -1265,7 +1326,8 @@ gen_egress_managed_settings() {
 # stale tag. The squid package creates the unprivileged `squid` user.
 gen_egress_proxy_containerfile() {
   printf 'FROM %s\n' "$EGRESS_PROXY_BASE"
-  printf "RUN apk add --no-cache 'squid>=%s' && squid -v | head -1\n" "$EGRESS_PROXY_SQUID_MIN"
+  printf "RUN apk add --no-cache 'squid>=%s' 'libcrypto3>=%s' 'libssl3>=%s' 'busybox>=%s' && squid -v | head -1\n" \
+    "$EGRESS_PROXY_SQUID_MIN" "$EGRESS_PROXY_OPENSSL_MIN" "$EGRESS_PROXY_OPENSSL_MIN" "$EGRESS_PROXY_BUSYBOX_MIN"
   printf 'USER squid\n'
 }
 
@@ -1467,15 +1529,32 @@ git_dirs_owned() {
   [ -e "$ws/.git" ] || return 0
   owned_by_me "$ws/.git" || return 1
   [ -f "$ws/.git" ] || return 0
-  gd=$(sed -n 's/^gitdir: //p' "$ws/.git" 2>/dev/null | head -1)
-  [ -n "$gd" ] || return 1
+  gd=$(pointer_gitdir "$ws") || return 1
   case "$gd" in /*) ;; *) gd="$ws/$gd" ;; esac
   owned_by_me "$gd" || return 1
   [ -f "$gd/commondir" ] || return 0
-  cd=$(head -1 "$gd/commondir" 2>/dev/null)
-  [ -n "$cd" ] || return 1
-  case "$cd" in /*) ;; *) cd="$gd/$cd" ;; esac
+  cd=$(gitdir_commondir "$gd") || return 1
   owned_by_me "$cd"
+}
+
+# The gitdir the .git pointer file of workspace $1 names, as written there.
+# Fails when it names none. git_dirs_owned and worktree_common_dir share it, so
+# the ownership check and the mount read the same pointer.
+pointer_gitdir() {
+  local gd
+  gd=$(sed -n 's/^gitdir: //p' "$1/.git" 2>/dev/null | head -1)
+  [ -n "$gd" ] || return 1
+  printf '%s\n' "$gd"
+}
+
+# The commondir of gitdir $1, joined to $1 when relative. Fails when $1 has no
+# commondir file or an empty one.
+gitdir_commondir() {
+  local cd
+  [ -f "$1/commondir" ] || return 1
+  cd=$(head -1 "$1/commondir" 2>/dev/null)
+  case "$cd" in "") return 1 ;; /*) ;; *) cd="$1/$cd" ;; esac
+  printf '%s\n' "$cd"
 }
 
 # Which mounted workspaces git in the container may trust despite an owner
@@ -1490,13 +1569,14 @@ git_dirs_owned() {
 # another host user owns gets no entry, and git refuses it as it would on the
 # host. On Windows ownership means nothing, so every workspace is trusted.
 build_git_trust() {
-  local n=${#SEEN_PATHS[@]} i j ws trusted="" vouched=() parent
+  GIT_VOUCHED=()
+  local n=${#SEEN_PATHS[@]} i j ws trusted="" parent
   i=0
   while [ "$i" -lt "$n" ]; do
     ws="${SEEN_PATHS[$i]}"
-    vouched[$i]=""
+    GIT_VOUCHED[i]=""
     if [ "$IS_MSYS" = "1" ] || { owned_by_me "$ws" && git_dirs_owned "$ws"; }; then
-      vouched[$i]=1
+      GIT_VOUCHED[i]=1
       trusted="${trusted:+$trusted:}${CONTAINER_PATHS[$i]}"
     fi
     i=$((i + 1))
@@ -1506,12 +1586,12 @@ build_git_trust() {
   # paths, so this sees through symlinks.
   i=0
   while [ "$i" -lt "$n" ]; do
-    if [ -z "${vouched[$i]}" ]; then
+    if [ -z "${GIT_VOUCHED[$i]}" ]; then
       parent=""
       j=0
       while [ "$j" -lt "$n" ]; do
         case "${SEEN_PATHS[$i]}" in
-          "${SEEN_PATHS[$j]}"/*) [ -n "${vouched[$j]}" ] && parent="${SEEN_PATHS[$j]}" ;;
+          "${SEEN_PATHS[$j]}"/*) [ -n "${GIT_VOUCHED[$j]}" ] && parent="${SEEN_PATHS[$j]}" ;;
         esac
         j=$((j + 1))
       done
@@ -1524,6 +1604,250 @@ build_git_trust() {
     i=$((i + 1))
   done
   ENV_ARGS+=("-e" "CLAUDE_DOCKER_TRUSTED_WORKSPACES=$trusted")
+}
+
+# Absolute path $1 with . and .. resolved as text, symlinks left alone.
+normalize_path() {
+  local IFS=/ part out="" parts=()
+  read -ra parts <<<"$1"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      '' | .) ;;
+      ..) out=${out%/*} ;;
+      *) out="$out/$part" ;;
+    esac
+  done
+  printf '%s\n' "${out:-/}"
+}
+
+# The repository git directory that worktree $1's .git file leads to, as the
+# path git in the container looks up: the gitdir it names joined with that
+# gitdir's commondir, normalized but not physical. Fails when $1 is no
+# worktree; when the .git file names a relative path, which in the container
+# resolves against /workspaces/<name> rather than the host directory; and for
+# a submodule (no commondir), whose gitdir names its host working tree.
+# The workspace is writable from the container, so its .git file may have been
+# planted to lead anywhere. The result must therefore be a git directory laid
+# out as git lays it out: the gitdir is <common>/worktrees/<name> both as text
+# and on disk (no symlink or .. between them, so the pointer resolves the same
+# in the container), <common> has HEAD, objects and refs, and the gitdir's own
+# gitdir file, outside the workspace, names this workspace's .git back.
+worktree_common_dir() {
+  local ws="$1" gd common name back
+  [ -f "$ws/.git" ] && [ ! -L "$ws/.git" ] || return 1
+  gd=$(pointer_gitdir "$ws") || return 1
+  case "$gd" in /?*) ;; *) return 1 ;; esac
+  [ "$(normalize_path "$gd")" = "$gd" ] || return 1
+  common=$(gitdir_commondir "$gd") || return 1
+  common=$(normalize_path "$common")
+  name=${gd##*/}
+  [ "$gd" = "$common/worktrees/$name" ] || return 1
+  [ "$(cd -P "$gd" 2>/dev/null && pwd -P)" \
+    = "$(cd -P "$common" 2>/dev/null && pwd -P)/worktrees/$name" ] || return 1
+  [ -f "$common/HEAD" ] && [ -d "$common/objects" ] && [ -d "$common/refs" ] || return 1
+  [ -f "$gd/gitdir" ] || return 1
+  back=$(head -1 "$gd/gitdir" 2>/dev/null)
+  case "$back" in "") return 1 ;; /*) ;; *) back="$gd/$back" ;; esac
+  [ "${back##*/}" = .git ] || return 1
+  [ "$(cd -P "${back%/*}/" 2>/dev/null && pwd -P)" = "$(cd -P "$ws" 2>/dev/null && pwd -P)" ] || return 1
+  printf '%s\n' "$common"
+}
+
+# Whether the user can be asked a question. A function so the tests can stand
+# in for a terminal.
+can_ask() { [ -t 0 ] && [ -t 2 ]; }
+
+# Whether $1 can go into a -v argument unchanged, and onto the terminal: no
+# : or , (which split the argument) and no control character (an escape
+# sequence would rewrite what the question shows).
+mount_safe() {
+  case "$1" in *:* | *,* | *[[:cntrl:]]*) return 1 ;; esac
+}
+
+# A workspace that is a worktree of a repository not passed with it has a .git
+# file naming a host path that isn't there in the container, so git fails in
+# it. Offer to mount what git reads from that repository's git directory,
+# read-only at the same path, so the pointer resolves unchanged: git can then
+# show status, history and diffs, but not commit (that needs the main
+# repository passed as a workspace, and `git worktree repair`). Asked once per
+# repository; CLAUDE_DOCKER_WORKTREE_GITDIR=ro mounts without asking and off
+# never does, and with no terminal to ask on nothing is mounted. Only for a
+# workspace vouched for (build_git_trust): git would refuse another user's
+# repository anyway. No new safe.directory entry is needed, since git matches
+# it against the worktree. This only asks, and records the answer in WT_*;
+# stage_worktree_gitdirs checks again and mounts, just before the container
+# starts. The host git is needed to read the repository's config.
+build_worktree_gitdirs() {
+  local n=${#SEEN_PATHS[@]} i j k common src gd skip answer asked=""
+  # Per repository accepted: its git directory as named, its physical path,
+  # and that path's dev:inode. Per worktree of one: its SEEN_PATHS index and
+  # the repository's index.
+  WT_COMMON=(); WT_SRC=(); WT_ID=(); WT_WS=(); WT_REPO=()
+  [ "$IS_MSYS" = "1" ] && return 0
+  command -v git >/dev/null 2>&1 || return 0
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ -n "${GIT_VOUCHED[$i]:-}" ] \
+       && common=$(worktree_common_dir "${SEEN_PATHS[$i]}") \
+       && src=$(cd -P "$common" 2>/dev/null && pwd -P) \
+       && gd=$(pointer_gitdir "${SEEN_PATHS[$i]}"); then
+      # A repository inside a mounted workspace is the `git worktree repair`
+      # route; mounting its .git a second time would only confuse that.
+      skip=""
+      j=0
+      while [ "$j" -lt "$n" ]; do
+        case "$src" in "${SEEN_PATHS[$j]}" | "${SEEN_PATHS[$j]}"/*) skip=1 ;; esac
+        j=$((j + 1))
+      done
+      # Paths the container needs for itself.
+      case "$common" in
+        / | /workspaces | /workspaces/* | /root | /root/* | /proc | /proc/* \
+          | /sys | /sys/* | /dev | /dev/* | /etc | /etc/* | /usr | /usr/* \
+          | /bin | /bin/* | /sbin | /sbin/* | /lib | /lib/* | /lib64 | /lib64/* \
+          | /run | /run/* | /boot | /boot/*) skip=1 ;;
+      esac
+      mount_safe "$common" && mount_safe "$src" && mount_safe "${gd##*/}" || skip=1
+      k=0
+      while [ "$k" -lt "${#WT_COMMON[@]}" ] && [ "${WT_COMMON[$k]}" != "$common" ]; do
+        k=$((k + 1))
+      done
+      if [ -n "$skip" ]; then
+        :
+      elif [ "$k" -lt "${#WT_COMMON[@]}" ]; then
+        WT_WS+=("$i"); WT_REPO+=("$k")
+      else
+        # A repository asked about before and not in WT_COMMON was declined:
+        # warn for this worktree of it too.
+        case "$asked" in
+          *"|$common|"*)
+            echo "claude-docker: warning: git won't work in '${SEEN_SHOWN[$i]}': its repository isn't mounted (pass it too, or set CLAUDE_DOCKER_WORKTREE_GITDIR=ro)" >&2 ;;
+          *)
+            asked="$asked|$common|"
+            answer=""
+            case "${CLAUDE_DOCKER_WORKTREE_GITDIR:-ask}" in
+              ro) answer=y ;;
+              ask)
+                if can_ask; then
+                  printf "claude-docker: '%s' is a git worktree. Mount its repository's .git (%s) read-only? [Y/n] " "${SEEN_SHOWN[$i]}" "$common" >&2
+                  IFS= read -r answer || answer=n
+                  answer=${answer:-y}
+                fi ;;
+            esac
+            case "$answer" in
+              [Yy] | [Yy][Ee][Ss])
+                WT_COMMON+=("$common"); WT_SRC+=("$src"); WT_ID+=("$(file_id "$src")")
+                WT_WS+=("$i"); WT_REPO+=("$k") ;;
+              *)
+                echo "claude-docker: warning: git won't work in '${SEEN_SHOWN[$i]}': its repository isn't mounted (pass it too, or set CLAUDE_DOCKER_WORKTREE_GITDIR=ro)" >&2 ;;
+            esac ;;
+        esac
+      fi
+    fi
+    i=$((i + 1))
+  done
+}
+
+# Print, as a git config file, only the entries of the config file $2 in
+# directory $1 whose name matches extended regexp $3; a missing file gives an
+# empty one. $2 is read without following a symlink (cat_nofollow), and with
+# git's include.* not followed (--file leaves includes off). An entry with a
+# subsection, or a value other than a plain word, is dropped: what is kept are
+# format settings, never a path, URL or command.
+scrub_git_config() {
+  local raw="$stage/scrub-git-config" entry key val
+  if [ -e "$1/$2" ] || [ -L "$1/$2" ]; then
+    cat_nofollow "$1" "$2" >"$raw" || return 1
+  else
+    : >"$raw" || return 1
+  fi
+  # 1 is git config's "nothing matched". -C /: the working directory may be a
+  # worktree whose gitdir is missing, and git dies on that even for --file.
+  git -C / config --file "$raw" -z --get-regexp "$3" >"$raw.out" || [ $? -eq 1 ] || return 1
+  while IFS= read -r -d '' entry; do
+    key=${entry%%$'\n'*}
+    case "$entry" in *$'\n'*) val=${entry#*$'\n'} ;; *) val=true ;; esac
+    case "$key" in *.*.* | .* | *. | *[!a-z0-9.-]*) continue ;; esac
+    case "$val" in '' | *[!A-Za-z0-9._-]*) continue ;; esac
+    printf '[%s]\n\t%s = %s\n' "${key%%.*}" "${key#*.}" "$val"
+  done <"$raw.out"
+  rm -f "$raw" "$raw.out"
+}
+
+# Mount what git reads in a worktree from each repository build_worktree_gitdirs
+# was told to mount, and no more, read-only at the path the .git file names:
+# HEAD, objects, refs, and packed-refs, reftable and shallow when there; each
+# passed worktree's own worktrees/<name> entry; and a copy of the config with
+# only core.repositoryformatversion and extensions.*, which git needs to read
+# the object and ref formats (a config.worktree in the entry gets the same,
+# keeping only the sparse-checkout settings). Not the remotes, credentials,
+# hooks, fsmonitor or any other config; not the other worktrees' entries,
+# reflogs, modules or lfs. Nothing run.sh mounts here makes git run anything.
+# The repository may sit in a workspace another session can write, which could
+# have swapped it for a link to elsewhere since the question: so this runs just
+# before the container starts, and checks again that each worktree's pointer
+# still leads to the repository asked about, that it is still the same
+# directory (physical path and dev:inode), and that nothing mounted is a
+# symlink. The runtime resolves each source once more as the container starts;
+# a swap in that moment is not caught (docs/security.md).
+stage_worktree_gitdirs() {
+  local n=${#WT_WS[@]} m i k common src gd name entry args mounted="" part
+  m=0
+  while [ "$m" -lt "$n" ]; do
+    i=${WT_WS[$m]}; k=${WT_REPO[$m]}
+    common=${WT_COMMON[$k]}; src=${WT_SRC[$k]}
+    args=()
+    if [ "$(worktree_common_dir "${SEEN_PATHS[$i]}")" = "$common" ] \
+       && [ "$(cd -P "$common" 2>/dev/null && pwd -P)" = "$src" ] \
+       && [ "$(file_id "$src")" = "${WT_ID[$k]}" ] \
+       && gd=$(pointer_gitdir "${SEEN_PATHS[$i]}") && name=${gd##*/} && mount_safe "$name" \
+       && [ ! -L "$src/worktrees" ] && [ -d "$src/worktrees/$name" ] && [ ! -L "$src/worktrees/$name" ]; then
+      entry="$src/worktrees/$name"
+      args=("-v" "$(hostpath "$entry"):$common/worktrees/$name:ro")
+      if [ -e "$entry/config.worktree" ] || [ -L "$entry/config.worktree" ]; then
+        if scrub_git_config "$entry" config.worktree '^core\.sparsecheckout(cone)?$' \
+             >"$stage/worktree-config-$k-$m"; then
+          args+=("-v" "$(hostpath "$stage/worktree-config-$k-$m"):$common/worktrees/$name/config.worktree:ro")
+        else
+          args=()
+        fi
+      fi
+      [ "${#args[@]}" -gt 0 ] && case "$mounted" in
+        *"|$k|"*) ;;
+        *)
+          for part in HEAD objects refs packed-refs reftable shallow; do
+            if [ -L "$src/$part" ]; then
+              args=()
+            elif [ -e "$src/$part" ]; then
+              args+=("-v" "$(hostpath "$src/$part"):$common/$part:ro")
+            else
+              case "$part" in HEAD | objects | refs) args=() ;; esac
+            fi
+            [ "${#args[@]}" -gt 0 ] || break
+          done
+          if [ "${#args[@]}" -gt 0 ]; then
+            if scrub_git_config "$src" config '^(core\.repositoryformatversion|extensions\..*)$' \
+                 >"$stage/worktree-config-$k"; then
+              args+=("-v" "$(hostpath "$stage/worktree-config-$k"):$common/config:ro")
+              mounted="$mounted|$k|"
+            else
+              args=()
+            fi
+          fi ;;
+      esac
+    fi
+    if [ "${#args[@]}" -gt 0 ]; then
+      MOUNT_ARGS+=("${args[@]}")
+      # A path with a control character stays out of the note for claude.
+      case "${CONTAINER_PATHS[$i]}" in
+        *[[:cntrl:]]*) ;;
+        *) WT_RO_PATHS+=("${CONTAINER_PATHS[$i]}") ;;
+      esac
+      echo "claude-docker: mounting '$common' read-only for ${CONTAINER_PATHS[$i]}: git status, log and diff work there; commit on the host" >&2
+    else
+      echo "claude-docker: warning: could not prepare the read-only mount of '$common' (it changed since startup, holds a symlink, or its config couldn't be read), so git won't work in ${CONTAINER_PATHS[$i]}" >&2
+    fi
+    m=$((m + 1))
+  done
 }
 
 build_cred_mounts() {
@@ -2846,7 +3170,7 @@ WRAP
 }
 
 stage_git_overlays() {
-  local n i ws_abs ws_name ws_autocrlf
+  local n i ws_abs ws_name ws_autocrlf hooks_rc
   # Container-only .git/config overlay: enable relative-path worktrees inside the
   # container without touching the host's on-disk repo config. The host file
   # stays unmodified, so host tools that bundle an old libgit2 (notably
@@ -2909,11 +3233,60 @@ EOF
         echo "claude-docker: no .git/config overlay for $ws_abs: it is a symlink, or changed while being read; git in the container uses the host file" >&2
       fi
     fi
+    # Read-only .git/hooks (#308): a hook a session plants there runs on the
+    # host the next time the owner runs git, with the owner's keys and agent.
+    # A read-only workspace is protected already. A write error in the stage
+    # dir (disk full, EACCES; copy_git_hooks returns 2) stops the launch, as
+    # above, rather than mount a copy missing some hooks.
+    if [ -d "$ws_abs/.git" ] && [ ! -L "$ws_abs/.git" ] && [ "${SEEN_RO[$i]:-}" != "1" ]; then
+      hooks_rc=1
+      if [ ! -L "$ws_abs/.git/hooks" ]; then
+        { rm -rf "$stage/git-hooks-$ws_name" && mkdir "$stage/git-hooks-$ws_name"; } || exit 1
+        hooks_rc=0
+        copy_git_hooks "$ws_abs" "$stage/git-hooks-$ws_name" "/workspaces/$ws_name" || hooks_rc=$?
+        [ "$hooks_rc" -ne 2 ] || exit 1
+      fi
+      if [ "$hooks_rc" -eq 0 ]; then
+        MOUNT_ARGS+=("-v" "$(hostpath "$stage/git-hooks-$ws_name"):/workspaces/$ws_name/.git/hooks:ro")
+        GIT_HOOKS_RO=1
+      else
+        rm -rf "$stage/git-hooks-$ws_name"
+        echo "claude-docker: no read-only .git/hooks for $ws_abs: could not copy it; hooks there stay writable in the container" >&2
+      fi
+    fi
     i=$((i + 1))
   done
   if [ "$GIT_CONFIG_RO" = "1" ]; then
     echo "claude-docker: repo config (.git/config) is read-only in the container; push with 'git push origin HEAD' (-u can't save tracking) and change repo config on the host" >&2
   fi
+  if [ "$GIT_HOOKS_RO" = "1" ]; then
+    echo "claude-docker: repo hooks (.git/hooks) are read-only in the container; install or change hooks on the host" >&2
+  fi
+}
+
+# Copy workspace $1's .git/hooks to $2 (absolute) without following a link:
+# enter .git and check it is the directory lstat named, as cat_nofollow does,
+# then copy hooks from there with copy_tree_nofollow, which checks hooks the
+# same way. A missing hooks dir is created first, as the user: the engine
+# would otherwise create the mount point itself, owned by root on a Linux host.
+# Links in hooks are copied as links, never read through: the workspace is
+# writable from a session, so a link there may have been planted to pull a
+# host file into the container. A link that stays inside the workspace is kept
+# and resolves in the container, where $3 is the workspace's mount: a relative
+# one as it is (depth 2 lets it climb out of .git/hooks to the workspace root,
+# and .. from the hooks mount climbs past it), an absolute one rewritten from
+# $1 to $3. A link leaving the workspace names nothing in the container, and
+# is skipped with a warning. Returns 2 on a write error in $2.
+copy_git_hooks() {
+  (
+    cd -- "$1" 2>/dev/null || exit 1
+    id=$(link_id ./.git) && cd ./.git && [ "$(file_id .)" = "$id" ] || exit 1
+    if [ ! -e ./hooks ] && [ ! -L ./hooks ]; then
+      mkdir ./hooks || exit 1
+    fi
+    [ -d ./hooks ] && [ ! -L ./hooks ] || exit 1
+    copy_tree_nofollow ./hooks "$2" 0 2 "$1" "$3"
+  )
 }
 
 # The in-container glab reads job_token through the OS keyring whenever the
@@ -2971,9 +3344,14 @@ stage_glab_config() {
 # A read-only .git/config overlay (GIT_CONFIG_RO, #1): tell claude, so it
 # doesn't spend turns on the failed config writes. The text quotes git's
 # message (tests/smoke/assert-in-container.sh checks git still prints it).
-# Both notes, when present, share the one flag in the same way.
+# Read-only .git/hooks (GIT_HOOKS_RO, #308): likewise, so a failed hook
+# install isn't debugged.
+# A worktree whose repository stage_worktree_gitdirs mounts read-only
+# (WT_RO_PATHS): tell claude git only reads there, so it doesn't spend turns
+# on failed commits.
+# All notes, when present, share the one flag.
 add_claude_flags() {
-  local n i a map="" notes="" user_text="" have_user=0 flags=()
+  local n i a p map="" notes="" user_text="" have_user=0 flags=()
   if [ "$WITH_HOST_PATHS" = "1" ] || [ "${CLAUDE_DOCKER_HOST_PATHS:-0}" = "1" ]; then
     map=$(host_path_map) || return 1
   fi
@@ -2991,6 +3369,23 @@ Each repository's .git/config under /workspaces is read-only in this session, so
 - Push with \`git push origin HEAD\`, not \`git push -u\`: -u pushes but can't record the upstream branch, and git's advice to run \`git branch --set-upstream-to\` fails the same way.
 - New branches don't track a remote branch; name the remote and branch when you push or pull.
 - Leave changes to remotes and other repository settings to the user, on the host."
+  fi
+  if [ "$GIT_HOOKS_RO" = "1" ]; then
+    [ -z "$notes" ] || notes+=$'\n\n'
+    notes+="# Repository hooks (claude-docker)
+Each repository's .git/hooks under /workspaces is read-only in this session. Hook installers such as \`pre-commit install\` fail; that is expected and needs no fixing. Existing hooks still run. Leave installing hooks to the user, on the host."
+  fi
+  if [ "${#WT_RO_PATHS[@]}" -gt 0 ]; then
+    [ -z "$notes" ] || notes+=$'\n\n'
+    notes+="# Read-only worktrees (claude-docker)
+These workspaces are git worktrees whose repository is mounted read-only in this session:"
+    for p in "${WT_RO_PATHS[@]}"; do
+      notes+=$'\n'"- $p"
+    done
+    notes+="
+Reading git works there: status, log, diff, show, blame. Anything that writes to the repository (add, commit, switch, checkout -b, stash, fetch, pull) fails with \"Read-only file system\". That is expected and needs no fixing.
+- Editing the files in these worktrees works as usual.
+- Leave staging, commits and branch changes there to the user, on the host."
   fi
   if [ -z "$notes" ]; then
     [ "${#CLAUDE_FLAGS[@]}" -eq 0 ] || CMD+=("${CLAUDE_FLAGS[@]}")
@@ -3120,6 +3515,48 @@ build_volume_mounts() {
     fi
     MOUNT_ARGS=(-v claude-code-root:/root -v claude-code-home:/root/.claude "${MOUNT_ARGS[@]}")
   fi
+  # Claude Code's per-session records, <pid>.json and the .key peer-messaging
+  # tokens beside them, stay in the container (#306). PIDs come from each
+  # container's own PID namespace, so in the shared volume two live sessions
+  # would share a file and one's exit would delete the other's record. The
+  # entrypoint's session-registry.sh publishes copies of the records to the
+  # volume instead (build_session_env). Under --ephemeral too: it costs
+  # nothing, and keeps the layout the same.
+  MOUNT_ARGS+=("--tmpfs" "/root/.claude/sessions:mode=0700")
+}
+
+# The session registry and the resume guard (entrypoint.sh resume_guard,
+# session-registry.sh). Off under --ephemeral: there is no volume to share.
+# The guard checks what the claude flags resume: --continue (a live session in
+# the same working directory) or --resume <session-id>. --resume without an ID,
+# or with a search term, opens the picker, which can't be checked here.
+# --fork-session starts a new conversation, so it needs no check. Flags are
+# scanned left to right; the last resume flag wins, as a single value would.
+build_session_env() {
+  local n i a mode="" fork=0 uuid='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  [ "$EPHEMERAL" = "0" ] && [ "$WITH_SESSION_REGISTRY" = "1" ] || return 0
+  ENV_ARGS+=("-e" "CLAUDE_DOCKER_SESSION_REGISTRY=1")
+  [ "${CLAUDE_DOCKER_ALLOW_SHARED_SESSION:-}" = "1" ] && return 0
+  n=${#CLAUDE_FLAGS[@]}
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    a=${CLAUDE_FLAGS[$i]}
+    case "$a" in
+      --continue|-c) mode="continue" ;;
+      --resume|-r)
+        mode=""
+        if [ $((i + 1)) -lt "$n" ] && [[ ${CLAUDE_FLAGS[$((i + 1))]} =~ $uuid ]]; then
+          mode="resume:${CLAUDE_FLAGS[$((i + 1))]}"; i=$((i + 1))
+        fi ;;
+      --resume=*)
+        mode=""
+        [[ ${a#--resume=} =~ $uuid ]] && mode="resume:${a#--resume=}" ;;
+      --fork-session) fork=1 ;;
+    esac
+    i=$((i + 1))
+  done
+  [ -n "$mode" ] && [ "$fork" = "0" ] || return 0
+  ENV_ARGS+=("-e" "CLAUDE_DOCKER_RESUME_GUARD=$mode")
 }
 
 run_container() {
@@ -3175,6 +3612,7 @@ main() {
   detect_msys
   build_workspace_mounts
   build_git_trust
+  build_worktree_gitdirs
   build_cred_mounts
   build_env_args
   discover_tokens
@@ -3191,8 +3629,10 @@ main() {
   stage_host_config
   stage_git_overlays
   stage_glab_config
+  stage_worktree_gitdirs
   build_cmd
   build_volume_mounts
+  build_session_env
   run_container
 }
 

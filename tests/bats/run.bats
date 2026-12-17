@@ -20,7 +20,7 @@ setup() {
     CLAUDE_DOCKER_ADD_HOSTS CLAUDE_DOCKER_TMUX CLAUDE_DOCKER_TEST_ENTRY CLAUDE_DOCKER_FLAGS \
     ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_DOCKER_GLAB_UPSTREAM XDG_STATE_HOME \
     CLAUDE_DOCKER_EGRESS_PROXY_IMAGE CLAUDE_DOCKER_EGRESS_ALLOWLIST CLAUDE_DOCKER_GH_UPSTREAM \
-    CLAUDE_DOCKER_HOST_PATHS
+    CLAUDE_DOCKER_HOST_PATHS CLAUDE_DOCKER_ALLOW_SHARED_SESSION CLAUDE_DOCKER_WORKTREE_GITDIR
   # Computed when run.sh was sourced, before HOME moved above.
   EGRESS_LOG_DIR="$HOME/.local/state/claude-docker/egress"
   RUNTIME=docker
@@ -771,6 +771,309 @@ trusted_value() {
 
 @test "owned_by_me: a directory you created is yours" {
   owned_by_me "$WS"
+}
+
+# --- build_worktree_gitdirs ---
+
+# Make $1 a worktree of the repository at $2, its .git file naming the gitdir
+# by absolute path as `git worktree add` does.
+make_worktree() {
+  mkdir -p "$2/.git/worktrees/${1##*/}" "$2/.git/objects" "$2/.git/refs" "$1"
+  printf 'ref: refs/heads/main\n' >"$2/.git/HEAD"
+  printf '../..\n' >"$2/.git/worktrees/${1##*/}/commondir"
+  printf '%s/.git\n' "$1" >"$2/.git/worktrees/${1##*/}/gitdir"
+  printf 'gitdir: %s\n' "$2/.git/worktrees/${1##*/}" >"$1/.git"
+}
+# Mount, vouch for and offer the worktrees in "$@" ($MAIN's git directory).
+setup_worktree_gitdirs() {
+  MAIN="$BATS_TEST_TMPDIR/main"
+  WORKSPACES=("$@")
+  build_workspace_mounts
+  IS_MSYS=0
+  build_git_trust 2>/dev/null
+  MAIN_GIT=$(cd -P "$MAIN/.git" && pwd -P)
+  stage="$BATS_TEST_TMPDIR/stage"; mkdir -p "$stage"
+  MOUNT_ARGS=()
+  # The config copy is read with the real git.
+  git() { command git "$@"; }
+}
+# Ask, then mount, as main does with the other steps between.
+worktree_gitdirs() {
+  build_worktree_gitdirs && stage_worktree_gitdirs
+}
+# The mount args added for $MAIN's git directory, one per line.
+gitdir_mounts() {
+  local a
+  for a in "${MOUNT_ARGS[@]}"; do
+    case "$a" in *":$MAIN/.git/"*) printf '%s\n' "$a" ;; esac
+  done
+}
+
+@test "normalize_path: . and .. resolve as text" {
+  [ "$(normalize_path /a/./b/../c//d/..)" = /a/c ]
+  [ "$(normalize_path /a/..)" = / ]
+}
+
+@test "worktree_common_dir: the gitdir joined with its commondir" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  [ "$(worktree_common_dir "$WS")" = "$BATS_TEST_TMPDIR/main/.git" ]
+}
+
+@test "worktree_common_dir: a relative gitdir, a submodule or a repository gives nothing" {
+  mkdir -p "$BATS_TEST_TMPDIR/main/.git/modules/sub"
+  printf 'gitdir: ../main/.git/worktrees/repo\n' >"$WS/.git"
+  run worktree_common_dir "$WS"
+  [ "$status" -ne 0 ]
+  printf 'gitdir: %s\n' "$BATS_TEST_TMPDIR/main/.git/modules/sub" >"$WS/.git"
+  run worktree_common_dir "$WS"
+  [ "$status" -ne 0 ]
+  rm "$WS/.git" && mkdir "$WS/.git"
+  run worktree_common_dir "$WS"
+  [ "$status" -ne 0 ]
+}
+
+@test "worktree_common_dir: a pointer planted to lead to a directory that is no repository gives nothing" {
+  # The session writes .git and a fake gitdir whose commondir names $HOME.
+  mkdir -p "$WS/fake" "$BATS_TEST_TMPDIR/home"
+  printf '%s\n' "$BATS_TEST_TMPDIR/home" >"$WS/fake/commondir"
+  printf '%s/.git\n' "$WS" >"$WS/fake/gitdir"
+  printf 'gitdir: %s\n' "$WS/fake" >"$WS/.git"
+  run worktree_common_dir "$WS"
+  [ "$status" -ne 0 ]
+  # Laid out as worktrees/<name>, but the directory holds no git repository.
+  mkdir -p "$BATS_TEST_TMPDIR/home/worktrees/x"
+  printf '../..\n' >"$BATS_TEST_TMPDIR/home/worktrees/x/commondir"
+  printf '%s/.git\n' "$WS" >"$BATS_TEST_TMPDIR/home/worktrees/x/gitdir"
+  printf 'gitdir: %s\n' "$BATS_TEST_TMPDIR/home/worktrees/x" >"$WS/.git"
+  run worktree_common_dir "$WS"
+  [ "$status" -ne 0 ]
+}
+
+@test "worktree_common_dir: another worktree's gitdir gives nothing" {
+  make_worktree "$BATS_TEST_TMPDIR/other" "$BATS_TEST_TMPDIR/main"
+  printf 'gitdir: %s\n' "$BATS_TEST_TMPDIR/main/.git/worktrees/other" >"$WS/.git"
+  run worktree_common_dir "$WS"
+  [ "$status" -ne 0 ]
+}
+
+@test "worktree_common_dir: a relative back-pointer naming this worktree is accepted" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  printf '../../../../repo/.git\n' >"$BATS_TEST_TMPDIR/main/.git/worktrees/repo/gitdir"
+  [ "$(worktree_common_dir "$WS")" = "$BATS_TEST_TMPDIR/main/.git" ]
+}
+
+@test "worktree_common_dir: a symlink or .. between the gitdir and its repository gives nothing" {
+  # wts links into the repository's worktrees; textually ../.. from
+  # wts/repo is the home directory, but git opens /data/main/.git.
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/data/main"
+  mkdir -p "$BATS_TEST_TMPDIR/home"
+  ln -s "$BATS_TEST_TMPDIR/data/main/.git/worktrees" "$BATS_TEST_TMPDIR/home/wts"
+  printf 'gitdir: %s\n' "$BATS_TEST_TMPDIR/home/wts/repo" >"$WS/.git"
+  run worktree_common_dir "$WS"
+  [ "$status" -ne 0 ]
+  printf 'gitdir: %s\n' "$BATS_TEST_TMPDIR/data/x/../main/.git/worktrees/repo" >"$WS/.git"
+  run worktree_common_dir "$WS"
+  [ "$status" -ne 0 ]
+}
+
+@test "worktree_common_dir: a symlink above the repository's git directory is kept as named" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/data/main"
+  ln -s "$BATS_TEST_TMPDIR/data" "$BATS_TEST_TMPDIR/link"
+  printf 'gitdir: %s\n' "$BATS_TEST_TMPDIR/link/main/.git/worktrees/repo" >"$WS/.git"
+  [ "$(worktree_common_dir "$WS")" = "$BATS_TEST_TMPDIR/link/main/.git" ]
+}
+
+@test "build_worktree_gitdirs: =ro mounts only what git needs, read-only at its path" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  mkdir -p "$BATS_TEST_TMPDIR/main/.git/hooks" "$BATS_TEST_TMPDIR/main/.git/logs" "$BATS_TEST_TMPDIR/main/.git/worktrees/other"
+  printf 'x\n' >"$BATS_TEST_TMPDIR/main/.git/packed-refs"
+  setup_worktree_gitdirs "$WS"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=ro worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
+  [ "$(gitdir_mounts | sort)" = "$(sort <<EOF
+$MAIN_GIT/worktrees/repo:$MAIN/.git/worktrees/repo:ro
+$MAIN_GIT/HEAD:$MAIN/.git/HEAD:ro
+$MAIN_GIT/objects:$MAIN/.git/objects:ro
+$MAIN_GIT/refs:$MAIN/.git/refs:ro
+$MAIN_GIT/packed-refs:$MAIN/.git/packed-refs:ro
+$stage/worktree-config-0:$MAIN/.git/config:ro
+EOF
+)" ]
+  grep -q "mounting '$MAIN/.git' read-only for /workspaces/repo: git status, log and diff work there; commit on the host" "$BATS_TEST_TMPDIR/err"
+  [ "${WT_RO_PATHS[*]}" = /workspaces/repo ]
+}
+
+@test "stage_worktree_gitdirs: the config copy keeps only the repository format" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  cat >"$BATS_TEST_TMPDIR/main/.git/config" <<'EOF'
+[core]
+	repositoryformatversion = 1
+	fsmonitor = /tmp/evil
+	hooksPath = /tmp/hooks
+[extensions]
+	objectFormat = sha256
+	worktreeConfig
+	odd = "a b"
+[extensions "sub"]
+	x = y
+[remote "origin"]
+	url = https://user:token@example.com/r.git
+[include]
+	path = /tmp/other
+EOF
+  setup_worktree_gitdirs "$WS"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=ro worktree_gitdirs 2>/dev/null
+  [ "$(cat "$stage/worktree-config-0")" = "$(printf '[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n[extensions]\n\tworktreeconfig = true')" ]
+}
+
+@test "stage_worktree_gitdirs: a config.worktree keeps only the sparse-checkout settings" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  printf '[core]\n\tsparseCheckout = true\n\tfsmonitor = /tmp/evil\n' >"$BATS_TEST_TMPDIR/main/.git/worktrees/repo/config.worktree"
+  setup_worktree_gitdirs "$WS"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=ro worktree_gitdirs 2>/dev/null
+  gitdir_mounts | grep -qxF "$stage/worktree-config-0-0:$MAIN/.git/worktrees/repo/config.worktree:ro"
+  [ "$(cat "$stage/worktree-config-0-0")" = "$(printf '[core]\n\tsparsecheckout = true')" ]
+}
+
+@test "stage_worktree_gitdirs: a symlinked config mounts nothing" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  printf 'secret\n' >"$BATS_TEST_TMPDIR/secret"
+  ln -s "$BATS_TEST_TMPDIR/secret" "$BATS_TEST_TMPDIR/main/.git/config"
+  setup_worktree_gitdirs "$WS"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=ro worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
+  [ -z "$(gitdir_mounts)" ]
+  grep -q "warning: could not prepare the read-only mount of '$MAIN/.git'" "$BATS_TEST_TMPDIR/err"
+}
+
+@test "stage_worktree_gitdirs: a symlinked objects directory mounts nothing" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  rmdir "$BATS_TEST_TMPDIR/main/.git/objects"
+  mkdir -p "$BATS_TEST_TMPDIR/home/.ssh"
+  ln -s "$BATS_TEST_TMPDIR/home/.ssh" "$BATS_TEST_TMPDIR/main/.git/objects"
+  setup_worktree_gitdirs "$WS"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=ro worktree_gitdirs 2>/dev/null
+  [ -z "$(gitdir_mounts)" ]
+}
+
+@test "stage_worktree_gitdirs: a repository swapped for a link after the question mounts nothing" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$WS"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=ro build_worktree_gitdirs 2>/dev/null
+  # Another session with the repository mounted swaps its .git for a link to
+  # a look-alike holding other data, while this one waits at the question.
+  mv "$MAIN/.git" "$MAIN/.git-real"
+  cp -R "$MAIN/.git-real" "$BATS_TEST_TMPDIR/elsewhere"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$MAIN/.git"
+  stage_worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
+  [ -z "$(gitdir_mounts)" ]
+  grep -q "changed since startup" "$BATS_TEST_TMPDIR/err"
+  [ "${#WT_RO_PATHS[@]}" -eq 0 ]
+}
+
+@test "stage_worktree_gitdirs: a repository replaced in place after the question mounts nothing" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$WS"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=ro build_worktree_gitdirs 2>/dev/null
+  # Same path, another directory: the dev:inode no longer matches.
+  mv "$MAIN/.git" "$MAIN/.git-real"
+  cp -R "$MAIN/.git-real" "$MAIN/.git"
+  stage_worktree_gitdirs 2>/dev/null
+  [ -z "$(gitdir_mounts)" ]
+}
+
+@test "build_worktree_gitdirs: =off mounts nothing and warns" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$WS"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=off worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
+  [ -z "$(gitdir_mounts)" ]
+  grep -q "warning: git won't work in '$WS': its repository isn't mounted" "$BATS_TEST_TMPDIR/err"
+}
+
+@test "build_worktree_gitdirs: without a terminal nothing is read or mounted" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$WS"
+  can_ask() { return 1; }
+  worktree_gitdirs <<<y 2>"$BATS_TEST_TMPDIR/err"
+  [ -z "$(gitdir_mounts)" ]
+  [ "$(grep -c '\[Y/n\]' "$BATS_TEST_TMPDIR/err")" -eq 0 ]
+  grep -q "git won't work in" "$BATS_TEST_TMPDIR/err"
+}
+
+@test "build_worktree_gitdirs: Enter at the question mounts, once for two worktrees" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  make_worktree "$BATS_TEST_TMPDIR/other" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$WS" "$BATS_TEST_TMPDIR/other"
+  can_ask() { return 0; }
+  worktree_gitdirs <<<'' 2>"$BATS_TEST_TMPDIR/err"
+  [ "$(grep -c '\[Y/n\]' "$BATS_TEST_TMPDIR/err")" -eq 1 ]
+  [ "$(gitdir_mounts | grep -c ":$MAIN/.git/objects:ro")" -eq 1 ]
+  gitdir_mounts | grep -qxF "$MAIN_GIT/worktrees/repo:$MAIN/.git/worktrees/repo:ro"
+  gitdir_mounts | grep -qxF "$MAIN_GIT/worktrees/other:$MAIN/.git/worktrees/other:ro"
+}
+
+@test "build_worktree_gitdirs: n at the question mounts nothing and warns for each worktree" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  make_worktree "$BATS_TEST_TMPDIR/other" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$WS" "$BATS_TEST_TMPDIR/other"
+  can_ask() { return 0; }
+  worktree_gitdirs <<<n 2>"$BATS_TEST_TMPDIR/err"
+  [ -z "$(gitdir_mounts)" ]
+  [ "$(grep -c '\[Y/n\]' "$BATS_TEST_TMPDIR/err")" -eq 1 ]
+  grep -q "git won't work in '$WS'" "$BATS_TEST_TMPDIR/err"
+  grep -q "git won't work in '$BATS_TEST_TMPDIR/other'" "$BATS_TEST_TMPDIR/err"
+}
+
+@test "build_worktree_gitdirs: =off warns for each worktree of the repository" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  make_worktree "$BATS_TEST_TMPDIR/other" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$WS" "$BATS_TEST_TMPDIR/other"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=off worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
+  [ -z "$(gitdir_mounts)" ]
+  [ "$(grep -c "git won't work in" "$BATS_TEST_TMPDIR/err")" -eq 2 ]
+}
+
+@test "build_worktree_gitdirs: the repository passed as a workspace is not offered" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$BATS_TEST_TMPDIR/main" "$WS"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=ro worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
+  [ -z "$(gitdir_mounts)" ]
+  [ ! -s "$BATS_TEST_TMPDIR/err" ]
+}
+
+@test "build_worktree_gitdirs: a worktree of another user's repository is not offered" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  owned_by_me() { [ "$1" != "$BATS_TEST_TMPDIR/main/.git/worktrees/repo" ]; }
+  setup_worktree_gitdirs "$WS"
+  CLAUDE_DOCKER_WORKTREE_GITDIR=ro worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
+  [ -z "$(gitdir_mounts)" ]
+  [ ! -s "$BATS_TEST_TMPDIR/err" ]
+}
+
+@test "build_worktree_gitdirs: a path with a control character, : or , is not offered" {
+  local d
+  mkdir -p "$BATS_TEST_TMPDIR/main/.git"
+  for d in "$(printf 'esc\033[2Kx')" 'co:lon' 'com,ma'; do
+    make_worktree "$WS" "$BATS_TEST_TMPDIR/$d"
+    setup_worktree_gitdirs "$WS"
+    can_ask() { return 0; }
+    worktree_gitdirs <<<y 2>"$BATS_TEST_TMPDIR/err"
+    [ "${#MOUNT_ARGS[@]}" -eq 0 ] || [ -z "$(printf '%s\n' "${MOUNT_ARGS[@]}" | grep -F "$d")" ]
+    [ "$(grep -c '\[Y/n\]' "$BATS_TEST_TMPDIR/err")" -eq 0 ]
+  done
+}
+
+@test "build_worktree_gitdirs: nothing is offered on Windows" {
+  make_worktree "$WS" "$BATS_TEST_TMPDIR/main"
+  setup_worktree_gitdirs "$WS"
+  IS_MSYS=1
+  CLAUDE_DOCKER_WORKTREE_GITDIR=ro worktree_gitdirs 2>"$BATS_TEST_TMPDIR/err"
+  [ -z "$(gitdir_mounts)" ]
+}
+
+@test "validate_opts: an unknown CLAUDE_DOCKER_WORKTREE_GITDIR is rejected" {
+  CLAUDE_DOCKER_WORKTREE_GITDIR=rw
+  run validate_opts
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"CLAUDE_DOCKER_WORKTREE_GITDIR must be ask, ro or off, not 'rw'"* ]]
 }
 
 # --- build_cred_mounts ---
@@ -1644,7 +1947,7 @@ $stage/egress-managed-settings.json:/etc/claude-code/managed-settings.json:ro" ]
 @test "gen_egress_proxy_containerfile: pinned Alpine base, squid floor, unprivileged user" {
   run gen_egress_proxy_containerfile
   [ "$output" = "FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-RUN apk add --no-cache 'squid>=7.6' && squid -v | head -1
+RUN apk add --no-cache 'squid>=7.6' 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' 'busybox>=1.37.0-r32' && squid -v | head -1
 USER squid" ]
 }
 
@@ -2034,7 +2337,8 @@ run_statusline() {
   SEEN_NAMES=(repo lib) SEEN_PATHS=("$WS" "$BATS_TEST_TMPDIR/lib")
   run --separate-stderr stage_git_overlays
   [ "$status" -eq 0 ]
-  [ "$stderr" = "claude-docker: repo config (.git/config) is read-only in the container; push with 'git push origin HEAD' (-u can't save tracking) and change repo config on the host" ]
+  [ "$stderr" = "claude-docker: repo config (.git/config) is read-only in the container; push with 'git push origin HEAD' (-u can't save tracking) and change repo config on the host
+claude-docker: repo hooks (.git/hooks) are read-only in the container; install or change hooks on the host" ]
   stage_git_overlays 2>/dev/null
   [ "$GIT_CONFIG_RO" = 1 ]
   [ "$(grep -c -- '/.git/config:ro$' < <(lines_of "${MOUNT_ARGS[@]}"))" = 2 ]
@@ -2048,6 +2352,7 @@ run_statusline() {
   [ -z "$stderr" ]
   stage_git_overlays
   [ "$GIT_CONFIG_RO" = 0 ]
+  [ "$GIT_HOOKS_RO" = 0 ]
 }
 
 @test "stage_git_overlays: a symlinked .git/config is skipped" {
@@ -2055,9 +2360,9 @@ run_statusline() {
   mkdir -p "$stage" "$WS/.git"
   ln -s /etc/hostname "$WS/.git/config"
   SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
-  stage_git_overlays
+  stage_git_overlays 2>/dev/null
   [ ! -e "$stage/git-config-repo" ]
-  [ "${#MOUNT_ARGS[@]}" -eq 0 ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/.git/config:ro"* ]]
 }
 
 @test "stage_git_overlays: a refused .git/config warns; no repo stays quiet" {
@@ -2067,7 +2372,8 @@ run_statusline() {
   SEEN_NAMES=(repo norepo) SEEN_PATHS=("$WS" "$BATS_TEST_TMPDIR/norepo")
   run --separate-stderr stage_git_overlays
   [ "$status" -eq 0 ]
-  [ "$stderr" = "claude-docker: no .git/config overlay for $WS: it is a symlink, or changed while being read; git in the container uses the host file" ]
+  [[ "$stderr" == "claude-docker: no .git/config overlay for $WS: it is a symlink, or changed while being read; git in the container uses the host file"$'\n'* ]]
+  [[ "$stderr" != *"norepo"* ]]
 }
 
 @test "stage_git_overlays: a stage write error stops the launch, without the symlink warning" {
@@ -2103,6 +2409,233 @@ run_statusline() {
   stage_git_overlays
   ! grep -q autocrlf "$stage/git-config-repo"
   ! grep -q alias "$stage/git-config-repo"
+}
+
+# --- stage_git_overlays: read-only .git/hooks (#308) ---
+
+@test "git hooks: copied and mounted read-only, executable bit kept" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  printf '#!/bin/sh\nexit 0\n' >"$WS/.git/hooks/pre-commit"
+  chmod 755 "$WS/.git/hooks/pre-commit"
+  echo sample >"$WS/.git/hooks/pre-push.sample"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/git-hooks-repo:/workspaces/repo/.git/hooks:ro"* ]]
+  cmp "$WS/.git/hooks/pre-commit" "$stage/git-hooks-repo/pre-commit"
+  [ -x "$stage/git-hooks-repo/pre-commit" ]
+  cmp "$WS/.git/hooks/pre-push.sample" "$stage/git-hooks-repo/pre-push.sample"
+}
+
+@test "git hooks: a missing hooks dir is created empty on the host and mounted" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ -d "$WS/.git/hooks" ] && [ ! -L "$WS/.git/hooks" ] && [ -O "$WS/.git/hooks" ]
+  [ -z "$(ls -A "$WS/.git/hooks")" ]
+  [ -d "$stage/git-hooks-repo" ] && [ -z "$(ls -A "$stage/git-hooks-repo")" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"/workspaces/repo/.git/hooks:ro"* ]]
+}
+
+@test "git hooks: a symlinked hooks dir is refused with a warning, its target not copied" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git" "$BATS_TEST_TMPDIR/elsewhere"
+  echo secret >"$BATS_TEST_TMPDIR/elsewhere/key"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$WS/.git/hooks"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 0 ]
+  [ "$stderr" = "claude-docker: no read-only .git/hooks for $WS: could not copy it; hooks there stay writable in the container" ]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 0 ]
+  [ ! -e "$stage/git-hooks-repo" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/.git/hooks"* ]]
+}
+
+@test "git hooks: a link inside hooks that leaves it is not copied" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  echo secret >"$BATS_TEST_TMPDIR/secret"
+  ln -s "$BATS_TEST_TMPDIR/secret" "$WS/.git/hooks/post-checkout"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ ! -e "$stage/git-hooks-repo/post-checkout" ] && [ ! -L "$stage/git-hooks-repo/post-checkout" ]
+}
+
+@test "git hooks: a relative link into the workspace is kept as a link, never read" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks/pre-commit.d" "$WS/scripts"
+  printf '#!/bin/sh\nexit 0\n' >"$WS/scripts/pre-commit"
+  ln -s ../../scripts/pre-commit "$WS/.git/hooks/pre-commit"
+  ln -s ../../../scripts/pre-commit "$WS/.git/hooks/pre-commit.d/lint"
+  ln -s ../shared-hook "$WS/.git/hooks/post-merge"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [[ "$stderr" != *"skipping"* ]]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit")" = ../../scripts/pre-commit ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit.d/lint")" = ../../../scripts/pre-commit ]
+  [ "$(readlink "$stage/git-hooks-repo/post-merge")" = ../shared-hook ]
+}
+
+@test "git hooks: a relative link out of the workspace is skipped with a warning" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks/pre-commit.d"
+  echo secret >"$BATS_TEST_TMPDIR/secret"
+  ln -s ../../../secret "$WS/.git/hooks/pre-commit"
+  ln -s ../../../../secret "$WS/.git/hooks/pre-commit.d/lint"
+  ln -s ../../scripts/../../secret "$WS/.git/hooks/post-merge"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"skipping $WS/.git/hooks/pre-commit: a symlink to ../../../secret, outside the copied directory"* ]]
+  [[ "$stderr" == *"skipping $WS/.git/hooks/pre-commit.d/lint: a symlink"* ]]
+  [[ "$stderr" == *"skipping $WS/.git/hooks/post-merge: a symlink"* ]]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ ! -L "$stage/git-hooks-repo/pre-commit" ] && [ ! -e "$stage/git-hooks-repo/pre-commit" ]
+  [ ! -L "$stage/git-hooks-repo/pre-commit.d/lint" ]
+  [ ! -L "$stage/git-hooks-repo/post-merge" ]
+  ! grep -rq secret "$stage/git-hooks-repo"
+}
+
+@test "git hooks: an absolute link into the workspace is rewritten to its mount" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks/pre-commit.d" "$WS/scripts"
+  printf '#!/bin/sh\nexit 0\n' >"$WS/scripts/pre-commit"
+  ln -s "$WS/scripts/pre-commit" "$WS/.git/hooks/pre-commit"
+  ln -s "$WS/scripts/pre-commit" "$WS/.git/hooks/pre-commit.d/lint"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit")" = /workspaces/repo/scripts/pre-commit ]
+  [ "$(readlink "$stage/git-hooks-repo/pre-commit.d/lint")" = /workspaces/repo/scripts/pre-commit ]
+}
+
+@test "git hooks: an absolute link that only looks like it is in the workspace is skipped" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks" "$WS/scripts"
+  echo secret >"$BATS_TEST_TMPDIR/secret"
+  ln -s "$WS/scripts/../../secret" "$WS/.git/hooks/pre-commit"
+  ln -s "$WS/./scripts/x" "$WS/.git/hooks/post-merge"
+  ln -s "$WS-other/scripts/x" "$WS/.git/hooks/post-checkout"
+  ln -s "$WS" "$WS/.git/hooks/pre-push"
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 1 ]
+  [ -z "$(ls -A "$stage/git-hooks-repo")" ]
+}
+
+@test "copy_git_hooks: a stage write error returns 2, without the read warning" {
+  [ "$(id -u)" != 0 ] || skip "root can write a read-only directory"
+  mkdir -p "$WS/.git/hooks" "$BATS_TEST_TMPDIR/copy"
+  echo hook >"$WS/.git/hooks/pre-commit"
+  chmod 500 "$BATS_TEST_TMPDIR/copy"
+  run --separate-stderr copy_git_hooks "$WS" "$BATS_TEST_TMPDIR/copy" /workspaces/repo
+  chmod 700 "$BATS_TEST_TMPDIR/copy" 2>/dev/null || true
+  [ "$status" -eq 2 ]
+  [[ "$stderr" != *"changed while being read"* ]]
+}
+
+@test "git hooks: a stage write error in the copy stops the launch, without the warning" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  copy_git_hooks() { return 2; }
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 1 ]
+  [[ "$stderr" != *"no read-only .git/hooks"* ]]
+}
+
+@test "git hooks: a refused copy warns and mounts nothing" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$WS/.git/hooks"
+  copy_git_hooks() { return 1; }
+  SEEN_NAMES=(repo) SEEN_PATHS=("$WS")
+  run --separate-stderr stage_git_overlays
+  [ "$status" -eq 0 ]
+  [ "$stderr" = "claude-docker: no read-only .git/hooks for $WS: could not copy it; hooks there stay writable in the container" ]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 0 ]
+  [ ! -e "$stage/git-hooks-repo" ]
+}
+
+@test "copy_tree_nofollow: a stage write error returns 2 through nested directories" {
+  [ "$(id -u)" != 0 ] || skip "root can write a read-only directory"
+  mkdir -p "$BATS_TEST_TMPDIR/src/a/b" "$BATS_TEST_TMPDIR/dst/a/b"
+  echo x >"$BATS_TEST_TMPDIR/src/a/b/f"
+  chmod 500 "$BATS_TEST_TMPDIR/dst/a/b"
+  run copy_tree_nofollow "$BATS_TEST_TMPDIR/src" "$BATS_TEST_TMPDIR/dst" 0 0
+  chmod 700 "$BATS_TEST_TMPDIR/dst/a/b" 2>/dev/null || true
+  [ "$status" -eq 2 ]
+}
+
+@test "git hooks: a .git link, a .git pointer file and a read-only workspace get none" {
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$stage" "$BATS_TEST_TMPDIR/elsewhere/hooks" "$BATS_TEST_TMPDIR/wt" "$BATS_TEST_TMPDIR/ro/.git"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$WS/.git"
+  echo "gitdir: $BATS_TEST_TMPDIR/elsewhere" >"$BATS_TEST_TMPDIR/wt/.git"
+  SEEN_NAMES=(repo wt ro) SEEN_PATHS=("$WS" "$BATS_TEST_TMPDIR/wt" "$BATS_TEST_TMPDIR/ro") SEEN_RO=("" "" 1)
+  run --separate-stderr stage_git_overlays
+  [[ "$stderr" != *"hooks"* ]]
+  stage_git_overlays 2>/dev/null
+  [ "$GIT_HOOKS_RO" = 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/ro/.git/hooks" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/.git/hooks"* ]]
+}
+
+@test "copy_git_hooks: never copies through a .git swapped for a link mid-copy" {
+  sec="$BATS_TEST_TMPDIR/sec"
+  mkdir -p "$sec/hooks" "$WS/.git/hooks"
+  echo key >"$sec/hooks/pre-commit"
+  echo own >"$WS/.git/hooks/pre-commit"
+  # As for the .git/config race below: rename .git aside and back (same inode).
+  (
+    cd "$WS" || exit 1
+    while :; do
+      mv .git .git.keep && ln -s "$sec" .git
+      rm .git && mv .git.keep .git
+    done
+  ) 3>&- &
+  SWAPPER=$!
+  local leaks=0 copies=0 tries=0
+  while { [ "$tries" -lt 300 ] || [ "$copies" -lt 5 ]; } && [ "$tries" -lt 3000 ]; do
+    tries=$((tries + 1))
+    rm -rf "$BATS_TEST_TMPDIR/copy"
+    if copy_git_hooks "$WS" "$BATS_TEST_TMPDIR/copy" 2>/dev/null; then
+      copies=$((copies + 1))
+      ! grep -rq key "$BATS_TEST_TMPDIR/copy" || leaks=$((leaks + 1))
+    fi
+  done
+  kill "$SWAPPER"; wait "$SWAPPER" 2>/dev/null || true
+  echo "# hooks .git swap: copies=$copies/$tries leaks=$leaks" >&3
+  [ "$leaks" -eq 0 ] && [ "$copies" -gt 0 ]
+}
+
+@test "repo hooks note: follows the repo config note in the one flag" {
+  GIT_CONFIG_RO=1 GIT_HOOKS_RO=1
+  CONTAINER_PATHS=(/workspaces/a) SEEN_SHOWN=(/home/me/a) SEEN_RO=("")
+  CLAUDE_FLAGS=(--append-system-prompt "mine")
+  build_cmd
+  [ "$(grep -c -- '^--append-system-prompt$' < <(printf '%s\n' "${CMD[@]}"))" = 1 ]
+  run append_values
+  [[ "$output" == "# Repository config (claude-docker)"$'\n'* ]]
+  [[ "$output" == *"on the host."$'\n\n'"# Repository hooks (claude-docker)"$'\n'* ]]
+  [[ "$output" == *'`pre-commit install`'* ]]
+  [[ "$output" == *"on the host."$'\n\n'"mine"$'\n--' ]]
+}
+
+@test "repo hooks note: absent without a hooks mount" {
+  GIT_CONFIG_RO=1
+  CONTAINER_PATHS=(/workspaces/a) SEEN_SHOWN=(/home/me/a) SEEN_RO=("")
+  CLAUDE_FLAGS=()
+  build_cmd
+  run append_values
+  [[ "$output" != *"Repository hooks"* ]]
 }
 
 # --- cat_nofollow / link_stays_inside ---
@@ -2346,6 +2879,35 @@ append_values() {
   [[ "$output" == *"on the host."$'\n\n'"mine"$'\n--' ]]
 }
 
+@test "worktree note: a read-only worktree mount tells claude, in the one flag" {
+  WT_RO_PATHS=(/workspaces/wt-a /workspaces/wt-b)
+  CONTAINER_PATHS=(/workspaces/wt-a /workspaces/wt-b) SEEN_SHOWN=(/home/me/wt-a /home/me/wt-b) SEEN_RO=("" "")
+  CLAUDE_FLAGS=(--append-system-prompt "mine")
+  build_cmd
+  [ "$(grep -c -- '^--append-system-prompt$' < <(printf '%s\n' "${CMD[@]}"))" = 1 ]
+  run append_values
+  [[ "$output" == "# Read-only worktrees (claude-docker)"$'\n'* ]]
+  [[ "$output" == *$'\n- /workspaces/wt-a\n- /workspaces/wt-b\n'* ]]
+  [[ "$output" == *'"Read-only file system"'* ]]
+  [[ "$output" == *"on the host."$'\n\n'"mine"$'\n--' ]]
+}
+
+@test "worktree note: follows the repo config note" {
+  GIT_CONFIG_RO=1 WT_RO_PATHS=(/workspaces/wt)
+  CONTAINER_PATHS=(/workspaces/repo /workspaces/wt) SEEN_SHOWN=(/home/me/repo /home/me/wt) SEEN_RO=("" "")
+  build_cmd
+  [ "$(grep -c -- '^--append-system-prompt$' < <(printf '%s\n' "${CMD[@]}"))" = 1 ]
+  run append_values
+  [[ "$output" == "# Repository config (claude-docker)"$'\n'* ]]
+  [[ "$output" == *"on the host."$'\n\n'"# Read-only worktrees (claude-docker)"$'\n'* ]]
+}
+
+@test "worktree note: none without a worktree mount" {
+  CONTAINER_PATHS=(/workspaces/a) SEEN_SHOWN=(/home/me/a) SEEN_RO=("")
+  build_cmd
+  [[ "${CMD[*]}" != *"Read-only worktrees"* ]]
+}
+
 @test "host paths: --help lists the flag, its env var, and that paths go to the model" {
   run print_help
   [[ "$output" == *"--host-paths"* ]]
@@ -2407,10 +2969,78 @@ append_values() {
 
 # --- build_volume_mounts ---
 
-@test "build_volume_mounts: --ephemeral mounts no volumes or masks" {
+@test "build_volume_mounts: --ephemeral mounts no volumes or masks, only the sessions tmpfs" {
   EPHEMERAL=1
   build_volume_mounts
-  [ "${#MOUNT_ARGS[@]}" -eq 0 ]
+  [ "${MOUNT_ARGS[*]}" = "--tmpfs /root/.claude/sessions:mode=0700" ]
+}
+
+@test "build_volume_mounts: session records get a per-container tmpfs" {
+  build_volume_mounts
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *$'--tmpfs\n/root/.claude/sessions:mode=0700'* ]]
+}
+
+# --- build_session_env ---
+
+UUID=0b4e6c1a-2f3d-4e5a-9b8c-7d6e5f4a3b2c
+
+@test "build_session_env: registry on by default, no guard without a resume flag" {
+  CLAUDE_FLAGS=(--model opus)
+  build_session_env
+  [ "${ENV_ARGS[*]}" = "-e TERM -e COLORTERM -e CLAUDE_DOCKER_SESSION_REGISTRY=1" ]
+}
+
+@test "build_session_env: --continue and -c guard on the working directory" {
+  for f in --continue -c; do
+    ENV_ARGS=() CLAUDE_FLAGS=("$f")
+    build_session_env
+    [ "${ENV_ARGS[*]}" = "-e CLAUDE_DOCKER_SESSION_REGISTRY=1 -e CLAUDE_DOCKER_RESUME_GUARD=continue" ]
+  done
+}
+
+@test "build_session_env: --resume with a session ID guards on that ID" {
+  for flags in "--resume $UUID" "-r $UUID" "--resume=$UUID"; do
+    ENV_ARGS=()
+    read -ra CLAUDE_FLAGS <<<"$flags"
+    build_session_env
+    [ "${ENV_ARGS[*]}" = "-e CLAUDE_DOCKER_SESSION_REGISTRY=1 -e CLAUDE_DOCKER_RESUME_GUARD=resume:$UUID" ]
+  done
+}
+
+@test "build_session_env: --resume without an ID or with a search term sets no guard" {
+  for flags in "--resume" "--resume auth-bug" "-r --model opus"; do
+    ENV_ARGS=()
+    read -ra CLAUDE_FLAGS <<<"$flags"
+    build_session_env
+    [ "${ENV_ARGS[*]}" = "-e CLAUDE_DOCKER_SESSION_REGISTRY=1" ]
+  done
+}
+
+@test "build_session_env: --fork-session sets no guard" {
+  CLAUDE_FLAGS=(--continue --fork-session)
+  build_session_env
+  [[ "${ENV_ARGS[*]}" != *RESUME_GUARD* ]]
+}
+
+@test "build_session_env: CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1 sets no guard" {
+  CLAUDE_FLAGS=(--continue)
+  CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1 build_session_env
+  [[ "${ENV_ARGS[*]}" == *SESSION_REGISTRY=1* ]]
+  [[ "${ENV_ARGS[*]}" != *RESUME_GUARD* ]]
+}
+
+@test "build_session_env: --no-session-registry and --ephemeral set neither" {
+  for f in "WITH_SESSION_REGISTRY=0 EPHEMERAL=0" "WITH_SESSION_REGISTRY=1 EPHEMERAL=1"; do
+    ENV_ARGS=() CLAUDE_FLAGS=(--continue)
+    eval "$f"
+    build_session_env
+    [ "${#ENV_ARGS[@]}" -eq 0 ]
+  done
+}
+
+@test "parse_args: --no-session-registry turns the registry off" {
+  parse_args --no-session-registry
+  [ "$WITH_SESSION_REGISTRY" = "0" ]
 }
 
 @test "build_volume_mounts: masks every credential dir with no opt-ins" {

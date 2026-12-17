@@ -6,9 +6,9 @@
 # apart from the version-scoped rules below and a CVE the distro rules out.
 ignore:
   # Go stdlib and vendored deps inside the prebuilt gh, glab and task binaries,
-  # which only an upstream rebuild moves. Scoped to /usr/bin so it does NOT
-  # cover the Go toolchain this repo pins itself at /usr/local/go — a stdlib
-  # CVE there is fixable by bumping ARG GO_VERSION and stays enforced.
+  # which only an upstream rebuild moves. It covers every Go binary under
+  # /usr/bin (today those three plus the Ubuntu git-lfs); Go binaries installed
+  # anywhere else in the image stay enforced.
   - package:
       type: go-module
       location: /usr/bin/**
@@ -63,3 +63,26 @@ ignore:
     reason: >-
       Bundled by npm 12.2.1 (pinned) at 6.29.0; no npm release carries
       6.29.1 yet. Moves with pins/npm.env.
+
+  # node-tar's 22 HIGH CVEs (CVE-2026-140118 and the rest, see .trivyignore),
+  # fixed only in tar 8.x. grype matches them only through NVD CPEs today, which
+  # it skips for npm, so these rules are inert until the GitHub advisory for
+  # the npm ecosystem lands. Then they keep the gate on what is bumpable:
+  # npm bundles 7.5.22 (npm 12.2.3, the latest, still does) and openspec gets
+  # 7.5.24 through `skills`, which requires ^7.5.22. pnpm's copy is tar 8.1.0
+  # (pins/pnpm.env 12.27.0) and is not covered. Scoped to version and tree, so
+  # a bump that moves either copy, or any other copy, stays enforced.
+  - package:
+      name: tar
+      version: 7.5.22
+      location: "**/node_modules/npm/**"
+    reason: >-
+      Bundled by npm at 7.5.22; no npm release carries tar 8.x yet.
+      Moves with pins/npm.env.
+  - package:
+      name: tar
+      version: 7.5.24
+      location: "**/node_modules/@fission-ai/openspec/**"
+    reason: >-
+      openspec's `skills` dependency requires tar ^7.5.22; no release
+      carries tar 8.x yet. Moves with pins/openspec.env.
