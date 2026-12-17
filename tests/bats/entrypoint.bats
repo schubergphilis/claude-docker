@@ -133,7 +133,7 @@ setup() {
 # --- trust_workspaces ---
 
 # The safe.directory values written to the stand-in system config.
-trusted() { command git config --file "$GIT_SYSTEM_CONFIG" --get-all safe.directory | paste -sd,; }
+trusted() { command git -C / config --file "$GIT_SYSTEM_CONFIG" --get-all safe.directory | paste -sd,; }
 
 # --- set_git_identity ---
 
@@ -217,6 +217,17 @@ trusted() { command git config --file "$GIT_SYSTEM_CONFIG" --get-all safe.direct
   [ "$(trusted)" = "/workspaces/repo,/workspaces/repo/*,/workspaces/other,/workspaces/other/*" ]
 }
 
+@test "trust_workspaces: a worktree whose gitdir isn't mounted doesn't stop it" {
+  # The entrypoint starts in the workspace; a .git pointer to a missing gitdir
+  # makes git die in repo discovery unless it runs elsewhere.
+  mkdir -p "$BATS_TEST_TMPDIR/ws"
+  printf 'gitdir: /nonexistent/.git/worktrees/ws\n' >"$BATS_TEST_TMPDIR/ws/.git"
+  cd "$BATS_TEST_TMPDIR/ws"
+  CLAUDE_DOCKER_TRUSTED_WORKSPACES=/workspaces/ws run trust_workspaces
+  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$(trusted)" = "/workspaces/ws,/workspaces/ws/*" ]
+}
+
 @test "trust_workspaces: no list writes nothing" {
   run trust_workspaces
   [ "$status" -eq 0 ]
@@ -244,6 +255,38 @@ trusted() { command git config --file "$GIT_SYSTEM_CONFIG" --get-all safe.direct
   [ "$status" -ne 0 ]
   [[ "$output" == *"entrypoint: ERROR could not trust /workspaces/repo for git"* ]]
   [[ "$output" != *should-not-run* ]]
+}
+
+# --- relax_git_stat ---
+
+@test "relax_git_stat: main sets core.checkStat=minimal next to the trust entries" {
+  CLAUDE_DOCKER_TRUSTED_WORKSPACES=/workspaces/repo run main echo hello
+  [ "$status" -eq 0 ] && [ "$output" = hello ]
+  [ "$(command git config --file "$GIT_SYSTEM_CONFIG" --get-all core.checkStat)" = minimal ]
+  [ "$(trusted)" = "/workspaces/repo,/workspaces/repo/*" ]
+}
+
+@test "relax_git_stat: a second run leaves one entry" {
+  relax_git_stat
+  relax_git_stat
+  [ "$(command git config --file "$GIT_SYSTEM_CONFIG" --get-all core.checkStat)" = minimal ]
+}
+
+@test "relax_git_stat: runs from / so a dangling worktree cwd doesn't stop it" {
+  mkdir -p "$BATS_TEST_TMPDIR/wt"
+  echo "gitdir: /nonexistent/.git/worktrees/wt" >"$BATS_TEST_TMPDIR/wt/.git"
+  cd "$BATS_TEST_TMPDIR/wt"
+  run relax_git_stat
+  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$(command git -C / config --file "$GIT_SYSTEM_CONFIG" core.checkStat)" = minimal ]
+}
+
+@test "relax_git_stat: a failed write warns and main still execs" {
+  git() { return 1; }
+  run main echo hello
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"entrypoint: WARN could not set core.checkStat=minimal for git"* ]]
+  [[ "$output" == *hello ]]
 }
 
 @test "no claude-docker CA skips update-ca-certificates" {

@@ -366,6 +366,15 @@ check_git_hooks_ro() {
 }
 
 # ---------------------------------------------------------------------------
+# 3e. git stat comparison — relaxed in system scope by the entrypoint (#229)
+# ---------------------------------------------------------------------------
+
+check_git_stat() {
+  assert_eq "git-check-stat-system" \
+    "$(git config --system --get-all core.checkStat | paste -sd,)" "minimal"
+}
+
+# ---------------------------------------------------------------------------
 # 4. File ownership — write into the workspace, smoke.sh checks host ownership
 # ---------------------------------------------------------------------------
 
@@ -919,6 +928,7 @@ main() {
   check_git_trust
   check_git_config_ro
   check_git_hooks_ro
+  check_git_stat
   check_workspace_write
   check_credentials
   check_aws_state_masking
