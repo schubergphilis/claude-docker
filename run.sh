@@ -814,10 +814,10 @@ ORPHAN_GRACE=1800
 pid_ns() {
   local ns
   ns=$(readlink "/proc/$$/ns/pid" 2>/dev/null) || ns=""
-  if [ -z "$ns" ]; then
-    case "$(uname -s 2>/dev/null)" in
-      MINGW*|MSYS*|CYGWIN*) ns=$(cygpath -m / 2>/dev/null | cksum) || ns="" ;;
-    esac
+  # cygpath, not a `uname -s` match: MSYS2 names that after $MSYSTEM
+  # (UCRT64_NT-…, CLANGARM64_NT-…), and only MSYS and Cygwin ship cygpath.
+  if [ -z "$ns" ] && command -v cygpath >/dev/null 2>&1; then
+    ns=$(cygpath -m / 2>/dev/null | cksum) || ns=""
   fi
   ns=${ns//[!0-9]/}
   printf '%s' "${ns:-0}"
@@ -915,21 +915,28 @@ reap_orphaned_sidecars() {
 }
 
 # Save the log of orphaned egress proxy $1 ($2 its name) as
-# $EGRESS_LOG_DIR/<$3>.log, beside the .conf/.meta its session wrote under the
-# same base name (claude-docker.log label). Fails, so the proxy is kept, when
+# $EGRESS_LOG_DIR/<$3>.log, the base name its session would have used
+# (claude-docker.log label; beside the .conf under --egress-allowlist). Same
+# format as egress_save_log: stdout only, squid's access log. There is no
+# .meta, which only the EXIT trap writes; an existing .log is kept and this one
+# becomes .orphan.log. Written to a temp file and renamed, so a failed copy
+# leaves nothing under the session's name. Fails, so the proxy is kept, when
 # the label is unusable or the copy fails: losing the evidence is worse than a
 # proxy that holds no secret staying up.
 save_orphan_egress_log() {
-  local cid="$1" name="$2" base="$3" old_umask rc=0
+  local cid="$1" name="$2" base="$3" old_umask tmp="" rc=0
   [[ $base =~ ^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]+$ ]] || return 1
   base="$EGRESS_LOG_DIR/$base"
   [ ! -e "$base.log" ] || base="$base.orphan"
   old_umask=$(umask)
   umask 077
   { mkdir -p "$EGRESS_LOG_DIR" && chmod 700 "$EGRESS_LOG_DIR" \
-    && "$RUNTIME" logs "$cid" >"$base.log" 2>&1; } 2>/dev/null || rc=1
+    && tmp=$(mktemp "$EGRESS_LOG_DIR/.orphan.XXXXXX") \
+    && "$RUNTIME" logs "$cid" >"$tmp" 2>/dev/null \
+    && mv -f "$tmp" "$base.log"; } 2>/dev/null || rc=1
   umask "$old_umask"
   if [ "$rc" != 0 ]; then
+    [ -z "$tmp" ] || rm -f "$tmp"
     echo "claude-docker: kept ${name:-$cid}, left running by a killed session: its egress log could not be saved to $base.log" >&2
     return 1
   fi
@@ -1452,8 +1459,10 @@ ensure_egress_image() {
 # or incomplete evidence instead of "saved". squid's startup lines are on
 # stderr, but an engine that merges the streams puts them in the .log, so both
 # are searched.
-# ponytail: a SIGKILLed run.sh never runs the trap and loses the session log;
-# bind-mount squid's access_log to the host if that matters.
+# A SIGKILLed run.sh never runs the trap; the next start saves the log of a
+# proxy still running (save_orphan_egress_log), without the .meta. A proxy that
+# is gone by then took its log with it; bind-mount squid's access_log to the
+# host if that matters.
 egress_save_log() {
   [ -n "${egress_started:-}" ] || return 0
   local base="$EGRESS_LOG_DIR/$egress_started-$proxy_sid" denied old_umask errs reason copy_rc=0

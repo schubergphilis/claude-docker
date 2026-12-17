@@ -596,11 +596,24 @@ labels() { STUB_LABELS="$1|$2|$3|$4|$5"; }
   [[ "$output" == *"saved the egress log of claude-egress-proxy-abc"* ]]
 }
 
+@test "reap_orphaned_sidecars: the orphan's log keeps squid's stderr out, and never replaces an existing log" {
+  STUB_RUNNING="egress" STUB_LOGS="access line" STUB_LOGS_ERR="squid cache.log line"
+  mkdir -p "$EGRESS_LOG_DIR"
+  echo existing >"$EGRESS_LOG_DIR/20260101T000000Z-abc.log"
+  labels claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" 20260101T000000Z-abc "claude-egress-abc "
+  reap_orphaned_sidecars claude-egress 2>/dev/null
+  [ "$(cat "$EGRESS_LOG_DIR/20260101T000000Z-abc.log")" = existing ]
+  [ "$(cat "$EGRESS_LOG_DIR/20260101T000000Z-abc.orphan.log")" = "access line" ]
+  grep -qx "docker rm -f egress" "$CALLS"
+}
+
 @test "reap_orphaned_sidecars: an egress proxy whose log can't be saved is kept" {
   STUB_RUNNING="egress" STUB_FAIL="logs"
   labels claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" 20260101T000000Z-abc "claude-egress-abc "
   run reap_orphaned_sidecars claude-egress
   run ! grep -q "rm -f egress" "$CALLS"
+  # Nothing half-written under the session's name, and no temp file left.
+  [ -z "$(ls -A "$EGRESS_LOG_DIR")" ]
   # A label that isn't a session base name (no path tricks) keeps it too.
   STUB_FAIL=""
   labels claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" "../../x" "claude-egress-abc "
@@ -623,10 +636,10 @@ labels() { STUB_LABELS="$1|$2|$3|$4|$5"; }
   [ "${SIDECAR_LABELS[3]}" = "claude-docker.owner=$(owner_here $$)" ]
 }
 
-@test "pid_ns: a number; Git Bash keys it by the installation root" {
+@test "pid_ns: a number; Git Bash and MSYS2 key it by the installation root" {
   [[ "$(pid_ns)" =~ ^[0-9]+$ ]]
   readlink() { return 1; }
-  uname() { echo MINGW64_NT-10.0; }
+  # Whatever uname -s says (MSYS2 uses $MSYSTEM, e.g. UCRT64_NT-10.0).
   cygpath() { echo "C:/Program Files/Git"; }
   local a b
   a=$(pid_ns)
@@ -1359,18 +1372,22 @@ TABLE
     "$(grep -n "^docker rm -f claude-auth-proxy-" "$CALLS" | cut -d: -f1)" ]
 }
 
-@test "create_stage: the EXIT trap stops the watchers first, so a normal exit prints no notice" {
+@test "create_stage: the EXIT trap stops the watchers before removing any sidecar" {
+  # A real `docker wait` returns as soon as teardown removes the sidecar, and
+  # the watcher would then print a false notice: the kill must come first.
   STUB_STATE="running 0"
   (
     create_stage
     AUTH_PROXY_SERVICES=gh
-    # A watcher whose `wait` would only return once teardown removed the sidecar.
+    kill() { echo "kill $*" >>"$CALLS"; builtin kill "$@"; }
     docker() { echo "docker $*" >>"$CALLS"; [ "$1" = wait ] && { command sleep 5; echo 0; }; return 0; }
     watch_sidecars
     echo "${SIDECAR_WATCHERS[0]}" >"$BATS_TEST_TMPDIR/watcher"
   ) 2>"$BATS_TEST_TMPDIR/stderr"
-  command sleep 0.2
-  run ! kill -0 "$(cat "$BATS_TEST_TMPDIR/watcher")" 2>/dev/null
+  grep -qx "kill $(cat "$BATS_TEST_TMPDIR/watcher")" "$CALLS"
+  [ "$(grep -n "^kill " "$CALLS" | cut -d: -f1)" -lt \
+    "$(grep -n "^docker rm -f" "$CALLS" | head -1 | cut -d: -f1)" ]
+  run ! builtin kill -0 "$(cat "$BATS_TEST_TMPDIR/watcher")" 2>/dev/null
   run ! grep -q "stopped" "$BATS_TEST_TMPDIR/stderr"
 }
 
