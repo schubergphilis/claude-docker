@@ -3192,6 +3192,17 @@ YML
   run ! grep -q -- "--userns" "$CALLS"
 }
 
+@test "run_container: warns and skips keep-id when podman info fails" {
+  MOUNT_ARGS=() ENV_ARGS=() CWD=/workspaces/repo CMD=(claude) HOST_UID=1000 HOST_GID=1000
+  RUNTIME=podman
+  uname() { echo Linux; }
+  podman() { echo "podman $*" >>"$CALLS"; [ "$1" = info ] && return 1; return 0; }
+  run run_container
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"'podman info' failed"* ]]
+  run ! grep -q -- "--userns" "$CALLS"
+}
+
 @test "main: end to end with stubs" {
   run_script --ephemeral --aws "$WS" -- --resume
   [ "$status" -eq 0 ]

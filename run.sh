@@ -3586,9 +3586,13 @@ run_container() {
   # would otherwise replace with the host UID. Not on macOS or Windows: there
   # podman runs in a VM whose file sharing already presents host files as the
   # session's own.
-  if [ "$RUNTIME" = podman ] && [ "$uid" != 0 ] && [ "$(uname -s 2>/dev/null)" = Linux ] \
-     && [ "$("$RUNTIME" info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ]; then
-    userns=(--userns=keep-id --user 0:0)
+  if [ "$RUNTIME" = podman ] && [ "$uid" != 0 ] && [ "$(uname -s 2>/dev/null)" = Linux ]; then
+    local rootless
+    if rootless=$("$RUNTIME" info --format '{{.Host.Security.Rootless}}' 2>/dev/null); then
+      [ "$rootless" = true ] && userns=(--userns=keep-id --user 0:0)
+    else
+      echo "claude-docker: warning: 'podman info' failed, so the host UID is not kept; bind mounts may show as root-owned and give permission errors" >&2
+    fi
   fi
   "$RUNTIME" run --rm -it --init \
     --security-opt no-new-privileges \
