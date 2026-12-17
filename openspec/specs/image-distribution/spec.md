@@ -425,15 +425,13 @@ it ships MAY be suppressed by identifier: no update will ever clear it, so its i
 the property that stays true. Such a suppression SHALL name the vulnerability identifier, the
 package and the package type, and SHALL record that the distribution rules it out.
 
-#### Scenario: a not-affected finding is suppressed by identifier
+#### Scenario: a finding affected in some shipped version is not suppressed by identifier
 
 - **GIVEN** a finding in a distribution package that the distribution marks not-affected for
-  every version it ships
-- **WHEN** the pipeline scans the image
-- **THEN** a suppression naming that identifier, package and package type keeps it from
-  blocking publication
-- **AND** the suppression records that the distribution rules it out
-- **AND** any other finding in the same package still blocks publication
+  some versions it ships but affected for another
+- **WHEN** a suppression for it is proposed
+- **THEN** it is not suppressed by identifier alone
+- **AND** it blocks publication until it is fixed or accepted within another rule's scope
 
 ### Requirement: A fixed version the scanner still flags is suppressed by identifier and version
 

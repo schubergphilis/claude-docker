@@ -38,7 +38,8 @@ ignore:
   # resolute "released" in that version, but grype's DB still lists the CVE
   # as unfixed there, so the gate flags the fixed package. Scoped to this CVE
   # and the exact fixed version: the vulnerable ubuntu3, or any other version,
-  # stays enforced. Drop once grype's DB lists the fix. See image-distribution's
+  # stays enforced. Drop once grype's DB lists the fix, or with the Dockerfile's
+  # passwd/login.defs line at the next base-image bump. See image-distribution's
   # "A fixed version the scanner still flags is suppressed by identifier and
   # version".
   - vulnerability: CVE-2026-150246

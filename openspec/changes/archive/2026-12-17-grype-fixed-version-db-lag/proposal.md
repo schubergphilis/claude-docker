@@ -21,6 +21,16 @@ package, or the same CVE in any other version, stays enforced.
   version the distribution marks as fixing it, while the scanner's database
   still lists it as unfixed. The rule names the identifier, the package, its
   type and that version, and records the distribution's fixed version.
+  - ADDED *A fixed version the scanner still flags is suppressed by identifier
+    and version* states that exception.
+  - ADDED *A finding the distribution rules out is suppressed by identifier*
+    takes the existing not-affected exception out of the requirement's text, so
+    that text stays within `--strict`'s length limit. Its scenario stays in the
+    parent, since a MODIFIED block cannot drop one. The new requirement's own
+    scenario covers the boundary: a finding affected in any shipped version
+    is not suppressed by identifier.
+- The Dockerfile names `passwd` and `login.defs` in its first apt layer so
+  they upgrade to `1:4.17.4-2ubuntu3.2` over the base image's `ubuntu3`.
 - `.grype.yaml` gains that rule for CVE-2026-150246 in `passwd` and
   `login.defs` at `1:4.17.4-2ubuntu3.2`.
 - `docs/security.md` and `docs/installation.md` describe the exception.
@@ -29,9 +39,12 @@ package, or the same CVE in any other version, stays enforced.
 
 ### Modified Capabilities
 
-- `image-distribution`: *Accepted scanner findings are recorded and scoped*.
+- `image-distribution`: *Accepted scanner findings are recorded and scoped*
+  modified; *A finding the distribution rules out is suppressed by identifier*
+  and *A fixed version the scanner still flags is suppressed by identifier and
+  version* added.
 
 ## Impact
 
-- Changed: `.grype.yaml`, `docs/security.md`, `docs/installation.md`.
+- Changed: `Dockerfile`, `.grype.yaml`, `docs/security.md`, `docs/installation.md`.
 - No change to Trivy, which already sees the fixed version as fixed.
