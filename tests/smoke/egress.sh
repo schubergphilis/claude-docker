@@ -65,8 +65,10 @@ cleanup() {
 setup_workspace() {
   REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   RUN_SH="$REPO/run.sh"
-  mkdir -p "$HOME/.cache/claude-docker" || die "cannot create $HOME/.cache/claude-docker"
-  TMPROOT=$(mktemp -d "$HOME/.cache/claude-docker/egress-smoke.XXXXXX") || die "mktemp failed"
+  mkdir -p "$HOME/.cache/claude-docker-tests" || die "cannot create $HOME/.cache/claude-docker-tests"
+  # Under $HOME for Colima, but not in run.sh's stage root ~/.cache/claude-docker:
+  # run.sh refuses a writable workspace there.
+  TMPROOT=$(mktemp -d "$HOME/.cache/claude-docker-tests/egress-smoke.XXXXXX") || die "mktemp failed"
   # Right after mktemp, so a failing mkdir or cp below can't leak the dir.
   trap cleanup EXIT
   WS="$TMPROOT/egress"

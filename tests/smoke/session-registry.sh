@@ -59,7 +59,9 @@ cleanup() {
 # Staged under $HOME: macOS docker VMs (Colima) share only $HOME, so a bind
 # mount from the mktemp default would arrive empty. Same as smoke.sh.
 setup() {
-  local stage="$HOME/.cache/claude-docker" script_dir
+  local stage="$HOME/.cache/claude-docker-tests" script_dir
+  # Under $HOME for Colima, but not in run.sh's stage root ~/.cache/claude-docker:
+  # run.sh refuses a writable workspace there.
   mkdir -p "$stage" || die "cannot create $stage"
   TMPROOT=$(mktemp -d "$stage/registry.XXXXXX") || die "mktemp failed"
   RUN_ID="sr$$"

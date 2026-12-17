@@ -92,7 +92,9 @@ cleanup() {
 # an explicit TMPDIR override for no-template invocations, hence the explicit
 # template. Same rationale as run.sh's stage_root.
 setup_workspace() {
-  local smoke_stage_root="${HOME}/.cache/claude-docker" script_dir assert_script
+  local smoke_stage_root="${HOME}/.cache/claude-docker-tests" script_dir assert_script
+  # Under $HOME for Colima, but not in run.sh's stage root ~/.cache/claude-docker:
+  # run.sh refuses a writable workspace there.
   mkdir -p "${smoke_stage_root}" || die "cannot create ${smoke_stage_root}"
   TMPROOT=$(mktemp -d "${smoke_stage_root}/smoke.XXXXXX") || die "mktemp failed"
   # Per-cell named volumes, substituted for run.sh's claude-code-root/-home by
