@@ -31,6 +31,7 @@ PROC_MOUNTS="${PROC_MOUNTS:-/proc/self/mounts}"
 PROC_MOUNTINFO="${PROC_MOUNTINFO:-/proc/self/mountinfo}"
 ROOT_HOME="${ROOT_HOME:-/root}"
 SEED_SETTINGS="${SEED_SETTINGS:-/run/claude-docker/settings.json}"
+PLUGINS_DIR="${PLUGINS_DIR:-/run/claude-docker/plugins}"
 API_CA="${API_CA:-/usr/local/share/ca-certificates/claude-docker-api.crt}"
 AUTH_PROXY_CA="${AUTH_PROXY_CA:-/usr/local/share/ca-certificates/claude-docker-auth-proxy.crt}"
 CA_BUNDLE="${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
@@ -646,6 +647,8 @@ check_mask_set() {
       *)       expected="$expected /root/.aws" ;;
     esac
   fi
+  # The forwarded plugin fixture's per-session data dir (check_plugin).
+  [ "${EXPECT_PLUGIN:-0}" != "1" ] || expected="$expected /root/.claude/plugins/data/${EXPECT_PLUGIN_NAME:-smoke-plugin}-inline"
   # shellcheck disable=SC2086  # word-split of the space-separated list is intended
   expected=$(printf '%s\n' $expected | sort)
   actual=$(awk '$3 == "tmpfs" && ($2 == "/root" || $2 ~ /^\/root\//) { print $2 }' "$PROC_MOUNTS" | sort)
@@ -653,6 +656,53 @@ check_mask_set() {
     pass "mask-set: tmpfs masks under /root are exactly [$(echo "$expected" | tr "\n" " ")]"
   else
     fail "mask-set: tmpfs masks under /root are [$(echo "$actual" | tr "\n" " ")], expected [$(echo "$expected" | tr "\n" " ")]"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 5b. Forwarded plugin — a read-only copy, with a per-session data dir
+# ---------------------------------------------------------------------------
+
+# smoke.sh puts a pre-approved plugin in the fake config dir's plugins.docker/
+# (EXPECT_PLUGIN=1). The --plugin-dir flag itself is covered by run.bats: this
+# cell replaces claude with this script, so there is no claude to inspect.
+check_plugin() {
+  [ "${EXPECT_PLUGIN:-0}" = "1" ] || return 0
+  local name="${EXPECT_PLUGIN_NAME:-smoke-plugin}"
+  local dir="${PLUGINS_DIR}/${name}"
+  local data="${ROOT_HOME}/.claude/plugins/data/${name}-inline"
+  if [ -f "${dir}/.claude-plugin/plugin.json" ]; then
+    pass "plugin-present: ${dir} holds the forwarded plugin"
+  else
+    fail "plugin-present: ${dir}/.claude-plugin/plugin.json missing (approved plugin not mounted)"
+    return
+  fi
+  # The entrypoint's verified copy on the container's own filesystem, not the
+  # host's stage dir mounted in: no mount there, owned by root, and closed to
+  # a non-root session. A root session can write anywhere in its own container.
+  if awk -v m="$PLUGINS_DIR" '$2 == m { f = 1 } END { exit !f }' "$PROC_MOUNTS"; then
+    fail "plugin-copy: ${PLUGINS_DIR} is a mount (the host's stage dir is loaded, not the entrypoint's verified copy)"
+  else
+    pass "plugin-copy: ${PLUGINS_DIR} is the container's own copy"
+  fi
+  if [ "$(id -u)" = 0 ]; then
+    pass "plugin-ro: root session (its own container's copy)"
+  elif touch "${dir}/__smoke_write_test" 2>/dev/null; then
+    rm -f "${dir}/__smoke_write_test"
+    fail "plugin-ro: the session can write ${dir}"
+  else
+    pass "plugin-ro: the session can't write ${dir}"
+  fi
+  if awk -v m="$data" '$2 == m && $3 == "tmpfs" { f = 1 } END { exit !f }' "$PROC_MOUNTS"; then
+    pass "plugin-data: ${data} is a tmpfs"
+  else
+    fail "plugin-data: ${data} is not a tmpfs (plugin data would persist on the volume)"
+  fi
+  if touch "${data}/__smoke_write_test" 2>/dev/null; then
+    rm -f "${data}/__smoke_write_test"
+    pass "plugin-data-write: the session can write ${data}"
+  else
+    fail "plugin-data-write: the session cannot write ${data}"
   fi
 }
 
@@ -934,6 +984,7 @@ main() {
   check_aws_state_masking
   check_api
   check_mask_set
+  check_plugin
   check_settings
 
   echo "==="

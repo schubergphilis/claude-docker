@@ -181,7 +181,9 @@ CLEANUP_DONE=0
 # Fails hard instead of leaving SCRATCH empty: every later path is built as
 # "$SCRATCH/...", which would otherwise resolve under /.
 setup_scratch() {
-  local root="$HOME/.cache/claude-docker"
+  local root="$HOME/.cache/claude-docker-tests"
+  # Under $HOME for Colima, but not in run.sh's stage root ~/.cache/claude-docker:
+  # run.sh refuses a writable workspace there.
   if ! mkdir -p "$root" || ! SCRATCH=$(mktemp -d "$root/ghtest.XXXXXX"); then
     echo "FATAL: could not create a scratch dir under $root" >&2
     SCRATCH=""

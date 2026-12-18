@@ -13,9 +13,11 @@ setup() {
   AUTH_PROXY_CA="${BATS_TEST_TMPDIR}/auth-proxy.crt"
   CA_BUNDLE="${BATS_TEST_TMPDIR}/bundle.crt"
   SEED_SETTINGS="${BATS_TEST_TMPDIR}/seed.json"
+  PLUGINS_DIR="${BATS_TEST_TMPDIR}/plugins"
   mkdir -p "$ROOT_HOME"
   unset EXPECT_OPTINS EXPECT_EPHEMERAL AWS_PROFILE GITLAB_TOKEN TF_TOKEN_app_terraform_io \
-    AZURE_DEVOPS_EXT_PAT ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY EXPECT_SETTINGS EXPECT_SETTINGS_SENTINEL
+    AZURE_DEVOPS_EXT_PAT ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY EXPECT_SETTINGS EXPECT_SETTINGS_SENTINEL \
+    EXPECT_PLUGIN EXPECT_PLUGIN_NAME
   # A writable fixture can't produce EROFS; that check needs a real :ro mount.
   assert_write_fails_ro() { pass "$1: stubbed"; }
 }
@@ -282,6 +284,67 @@ write_mounts() {
   write_mounts /root/.claude/sessions /root/.config/gh /root/.config/glab-cli /root/.terraform.d /root/.azure /root/.aws
   run check_mask_set
   [[ "$output" == "PASS: mask-set:"* ]]
+}
+
+@test "check_mask_set: a forwarded plugin adds its data dir mask" {
+  export EXPECT_PLUGIN=1
+  write_mounts /root/.claude/sessions /root/.config/gh /root/.config/glab-cli /root/.terraform.d /root/.azure /root/.aws \
+    /root/.claude/plugins/data/smoke-plugin-inline
+  run check_mask_set
+  [[ "$output" == "PASS: mask-set:"* ]]
+  write_mounts /root/.claude/sessions /root/.config/gh /root/.config/glab-cli /root/.terraform.d /root/.azure /root/.aws
+  run check_mask_set
+  [[ "$output" == "FAIL: mask-set:"* ]]
+}
+
+# --- check_plugin --------------------------------------------------------------
+
+@test "check_plugin: off unless EXPECT_PLUGIN=1" {
+  run check_plugin
+  [ -z "$output" ]
+}
+
+@test "check_plugin: mounted plugin with a tmpfs data dir passes" {
+  export EXPECT_PLUGIN=1
+  mkdir -p "$PLUGINS_DIR/smoke-plugin/.claude-plugin" \
+    "$ROOT_HOME/.claude/plugins/data/smoke-plugin-inline"
+  echo '{}' >"$PLUGINS_DIR/smoke-plugin/.claude-plugin/plugin.json"
+  echo "tmpfs $ROOT_HOME/.claude/plugins/data/smoke-plugin-inline tmpfs rw 0 0" >"$PROC_MOUNTS"
+  id() { echo 1000; }
+  touch() { case "$1" in "$PLUGINS_DIR"/*) return 1 ;; esac; command touch "$@"; }
+  run check_plugin
+  [[ "$output" == *"PASS: plugin-present"* ]]
+  [[ "$output" == *"PASS: plugin-copy"* ]]
+  [[ "$output" == *"PASS: plugin-ro: the session can't write"* ]]
+  [[ "$output" == *"PASS: plugin-data:"* ]]
+  [[ "$output" == *"PASS: plugin-data-write"* ]]
+  [[ "$output" != *FAIL* ]]
+}
+
+@test "check_plugin: a plugin dir that is a mount, or writable by the session, fails" {
+  export EXPECT_PLUGIN=1
+  mkdir -p "$PLUGINS_DIR/smoke-plugin/.claude-plugin" \
+    "$ROOT_HOME/.claude/plugins/data/smoke-plugin-inline"
+  echo '{}' >"$PLUGINS_DIR/smoke-plugin/.claude-plugin/plugin.json"
+  printf '%s\n' "/dev/x $PLUGINS_DIR ext4 ro 0 0" \
+    "tmpfs $ROOT_HOME/.claude/plugins/data/smoke-plugin-inline tmpfs rw 0 0" >"$PROC_MOUNTS"
+  id() { echo 1000; }
+  run check_plugin
+  [[ "$output" == *"FAIL: plugin-copy"* ]]
+  [[ "$output" == *"FAIL: plugin-ro: the session can write"* ]]
+  [ ! -e "$PLUGINS_DIR/smoke-plugin/__smoke_write_test" ]
+}
+
+@test "check_plugin: a missing plugin or a data dir on the volume fails" {
+  export EXPECT_PLUGIN=1
+  : >"$PROC_MOUNTS"
+  run check_plugin
+  [[ "$output" == *"FAIL: plugin-present"* ]]
+  mkdir -p "$PLUGINS_DIR/smoke-plugin/.claude-plugin" \
+    "$ROOT_HOME/.claude/plugins/data/smoke-plugin-inline"
+  echo '{}' >"$PLUGINS_DIR/smoke-plugin/.claude-plugin/plugin.json"
+  run check_plugin
+  [[ "$output" == *"FAIL: plugin-data:"*"not a tmpfs"* ]]
 }
 
 @test "check_mask_set: aws narrows its mask to the cli cache" {
