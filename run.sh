@@ -3574,13 +3574,30 @@ run_container() {
   # switch to.
   # --init wraps the process tree under tini so claude's bash/MCP children
   # get reaped — runuser would otherwise be PID 1 and wouldn't reap zombies.
-  local uid="${HOST_UID:-$(id -u)}" caps=(--cap-drop ALL)
+  local uid="${HOST_UID:-$(id -u)}" caps=(--cap-drop ALL) userns=()
   if [ "$uid" != 0 ]; then
     caps+=(--cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_READ_SEARCH)
+  fi
+  # Rootless podman on a Linux host (WSL2 included) maps the host user to
+  # container root, so every host-owned bind mount shows as root-owned and the
+  # dropped session can't read the 0600 staged files (glab config.yml, the
+  # proxy CA) or write the workspace. keep-id maps the host UID to itself
+  # instead; --user 0:0 keeps the entrypoint starting as root, which keep-id
+  # would otherwise replace with the host UID. Not on macOS or Windows: there
+  # podman runs in a VM whose file sharing already presents host files as the
+  # session's own.
+  if [ "$RUNTIME" = podman ] && [ "$uid" != 0 ] && [ "$(uname -s 2>/dev/null)" = Linux ]; then
+    local rootless
+    if rootless=$("$RUNTIME" info --format '{{.Host.Security.Rootless}}' 2>/dev/null); then
+      [ "$rootless" = true ] && userns=(--userns=keep-id --user 0:0)
+    else
+      echo "claude-docker: warning: 'podman info' failed, so the host UID is not kept; bind mounts may show as root-owned and give permission errors" >&2
+    fi
   fi
   "$RUNTIME" run --rm -it --init \
     --security-opt no-new-privileges \
     "${caps[@]}" \
+    ${userns[@]+"${userns[@]}"} \
     -e "HOST_UID=${uid}" -e "HOST_GID=${HOST_GID:-$(id -g)}" \
     "${MOUNT_ARGS[@]}" \
     "${ENV_ARGS[@]}" \
