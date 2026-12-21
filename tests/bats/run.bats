@@ -622,6 +622,40 @@ labels() { STUB_LABELS="$1|$2|$3|$4|$5"; }
   [ ! -e "$EGRESS_LOG_DIR/../../x.log" ]
 }
 
+@test "prune_stale_auth_proxy: keeps a stopped sidecar while its agent is attached (crashed mid-session)" {
+  STUB_PS="crashed" STUB_ATTACHED="claude-egress-proxy-abc sleepy_agent"
+  labels /claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" 20260101T000000Z-abc "claude-egress-abc "
+  prune_stale_auth_proxy
+  grep -q "^docker ps -a --filter network=claude-egress-abc" "$CALLS"
+  run ! grep -q "rm -f crashed" "$CALLS"
+  run ! grep -q "^docker logs crashed" "$CALLS"
+}
+
+@test "prune_stale_auth_proxy: keeps a stopped sidecar when the attachment lookup fails" {
+  STUB_PS="unsure" STUB_FAIL="ps:-a"
+  labels claude-auth-proxy-x "" "" "" "claude-auth-x "
+  prune_stale_auth_proxy
+  run ! grep -q "rm -f unsure" "$CALLS"
+}
+
+@test "prune_stale_auth_proxy: a stopped orphaned egress proxy's log is saved before it is removed" {
+  STUB_PS="stopped" STUB_ATTACHED="claude-egress-proxy-abc" STUB_LOGS="access line"
+  # Its owner PID is ours, so alive: a stopped container ignores it (PIDs are
+  # reused after a reboot).
+  labels /claude-egress-proxy-abc "$(date +%s)" "$(owner_here $$)" 20260101T000000Z-abc "claude-egress-abc "
+  prune_stale_auth_proxy 2>/dev/null
+  [ "$(cat "$EGRESS_LOG_DIR/20260101T000000Z-abc.log")" = "access line" ]
+  # STUB_PS answers for every prefix: compare the first save and removal.
+  [ "$(grep -n "^docker logs stopped" "$CALLS" | head -1 | cut -d: -f1)" -lt "$(grep -n "^docker rm -f stopped" "$CALLS" | head -1 | cut -d: -f1)" ]
+}
+
+@test "prune_stale_auth_proxy: a stopped egress proxy whose log can't be saved is kept" {
+  STUB_PS="stopped" STUB_FAIL="logs"
+  labels claude-egress-proxy-abc "" "" 20260101T000000Z-abc "claude-egress-abc "
+  prune_stale_auth_proxy 2>/dev/null
+  run ! grep -q "rm -f stopped" "$CALLS"
+}
+
 @test "prune_stale_auth_proxy: reaps running orphans for every prefix" {
   prune_stale_auth_proxy
   for prefix in claude-auth claude-gh claude-egress; do
