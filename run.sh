@@ -1501,9 +1501,9 @@ ensure_egress_image() {
 # or incomplete evidence instead of "saved". squid's startup lines are on
 # stderr, but an engine that merges the streams puts them in the .log, so both
 # are searched.
-# A SIGKILLed run.sh never runs the trap; the next start saves the log of a
-# proxy still running (save_orphan_egress_log), without the .meta. A proxy that
-# is gone by then took its log with it; bind-mount squid's access_log to the
+# A SIGKILLed run.sh never runs the trap; the next start saves the log of its
+# proxy, running or stopped (save_orphan_egress_log), without the .meta. A
+# proxy that is gone by then took its log with it; bind-mount squid's access_log to the
 # host if that matters.
 egress_save_log() {
   [ -n "${egress_started:-}" ] || return 0
