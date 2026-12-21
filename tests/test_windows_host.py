@@ -63,6 +63,9 @@ STUBS = {
         """,
     "docker": """\
         #!/bin/bash
+        # run.sh's background sidecar watcher (`wait`) would race the call
+        # numbering below; answer it as "already removed", unrecorded.
+        [ "$1" = wait ] && exit 1
         n=$(ls "$RECORD" | grep -c '^call\\.' || true)
         printf '%s\\0' "$@" >"$RECORD/call.$n"
         unwin() { printf '%s' "${1#W:}"; }
