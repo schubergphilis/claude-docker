@@ -159,6 +159,18 @@ cd ~ && pnpm dlx ccusage@20.0.26 daily
 
 It reads the transcripts in the `claude-code-home` volume, so it reports container sessions only, not host sessions.
 
+### Viewing sessions in AgentsView
+
+[AgentsView](https://github.com/kenn-io/agentsview) on the host misses your claude-docker sessions, so its session list and usage numbers are incomplete. The transcripts are in the `claude-code-home` volume, not in `~/.claude` on the host. The same goes for any other viewer that reads transcripts on the host.
+
+To include them, run a second AgentsView in a container that reads the volume, and let the one on the host pull from it. [#323](https://github.com/schubergphilis/claude-docker/issues/323) has the full steps. Mount only the transcripts, read-only, because the volume also holds your Claude login:
+
+```bash
+--mount type=volume,src=claude-code-home,dst=/agents/claude,volume-subpath=projects,readonly
+```
+
+`volume-subpath` needs Docker Engine 26 or podman 5.4, or later. `--ephemeral` sessions stay missing, because they don't use the volume. AgentsView on the host keeps its own copy of the transcripts, including any secrets in them.
+
 ## File ownership
 
 Files created inside the container appear on the host owned by the user who launched `claude-docker`, not by `root`. The wrapper forwards `HOST_UID` / `HOST_GID` and the in-container entrypoint creates a matching passwd entry and drops to it via `runuser` before exec'ing claude. Persistent state in the `claude-code-root` and `claude-code-home` named volumes is chowned on first start, so an existing volume from before this change is fixed up the next time you run `claude-docker`.
