@@ -1429,7 +1429,9 @@ egress_sidecar_port_rules() {
 # model traffic off the endpoint. The URL alone isn't enough: a project that
 # switches on another backend sends the traffic to that backend's own base
 # URL, so every backend switch is pinned off, in Claude Code's selection
-# order. tests/integration/managed-settings-precedence.sh fails when a Claude
+# order. CLAUDE_CODE_USE_GATEWAY_AUTH (new in 2.1.355, undocumented) picks no
+# backend on its own; it is pinned off too, since a project has no reason to
+# set it. tests/integration/managed-settings-precedence.sh fails when a Claude
 # Code release adds one this list lacks. Mounted read-only; the agent
 # can't replace it, and /etc/claude-code is root's. ANTHROPIC_BASE_URL has
 # passed validate_opts' URL character check, so it needs no JSON escaping.
@@ -1451,6 +1453,7 @@ gen_egress_managed_settings() {
   printf '    "no_proxy": "%s",\n' "$EGRESS_NO_PROXY"
   printf '    "NO_PROXY": "%s",\n' "$EGRESS_NO_PROXY"
   printf '    "CLAUDE_CODE_USE_GATEWAY": "0",\n'
+  printf '    "CLAUDE_CODE_USE_GATEWAY_AUTH": "0",\n'
   printf '    "CLAUDE_CODE_USE_BEDROCK": "0",\n'
   printf '    "CLAUDE_CODE_USE_FOUNDRY": "0",\n'
   printf '    "CLAUDE_CODE_USE_ANTHROPIC_AWS": "0",\n'

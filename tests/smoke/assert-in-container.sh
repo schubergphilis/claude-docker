@@ -808,7 +808,7 @@ check_egress() {
   local ms=/etc/claude-code/managed-settings.json ms_json px="${https_proxy:-}"
   ms_json=$(jq -c '.env' "$ms" 2>/dev/null) || ms_json=""
   assert_eq "egress-managed: managed settings pin the endpoint and proxy env, other backends off" "$ms_json" \
-    "{\"ANTHROPIC_BASE_URL\":\"${EXPECT_EGRESS_MANAGED_URL:-}\",\"http_proxy\":\"$px\",\"https_proxy\":\"$px\",\"HTTP_PROXY\":\"$px\",\"HTTPS_PROXY\":\"$px\",\"no_proxy\":\"localhost,127.0.0.1,::1\",\"NO_PROXY\":\"localhost,127.0.0.1,::1\",\"CLAUDE_CODE_USE_GATEWAY\":\"0\",\"CLAUDE_CODE_USE_BEDROCK\":\"0\",\"CLAUDE_CODE_USE_FOUNDRY\":\"0\",\"CLAUDE_CODE_USE_ANTHROPIC_AWS\":\"0\",\"CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD\":\"0\",\"CLAUDE_CODE_USE_MANTLE\":\"0\",\"CLAUDE_CODE_USE_VERTEX\":\"0\"}"
+    "{\"ANTHROPIC_BASE_URL\":\"${EXPECT_EGRESS_MANAGED_URL:-}\",\"http_proxy\":\"$px\",\"https_proxy\":\"$px\",\"HTTP_PROXY\":\"$px\",\"HTTPS_PROXY\":\"$px\",\"no_proxy\":\"localhost,127.0.0.1,::1\",\"NO_PROXY\":\"localhost,127.0.0.1,::1\",\"CLAUDE_CODE_USE_GATEWAY\":\"0\",\"CLAUDE_CODE_USE_GATEWAY_AUTH\":\"0\",\"CLAUDE_CODE_USE_BEDROCK\":\"0\",\"CLAUDE_CODE_USE_FOUNDRY\":\"0\",\"CLAUDE_CODE_USE_ANTHROPIC_AWS\":\"0\",\"CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD\":\"0\",\"CLAUDE_CODE_USE_MANTLE\":\"0\",\"CLAUDE_CODE_USE_VERTEX\":\"0\"}"
   if ( : >>"$ms" ) 2>/dev/null; then
     fail "egress-managed-ro: the agent can write $ms"
   else
