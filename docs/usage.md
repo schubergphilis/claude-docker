@@ -43,6 +43,7 @@ Credential flags (`--aws`, `--gh`, …) are covered in [Credential opt-in](auth.
 | `--ro`         | Mount every workspace read-only. Prevents the agent from modifying your code.                                                                        |
 | `--ro=PATH`    | Add PATH as a workspace mounted read-only; the others stay writable. Repeatable. Not isolation for untrusted repos.                                  |
 | `--host-paths` | Tell claude which host directory each workspace is mounted from, so it gives host paths when it points you to a file. See [Host paths](#host-paths). |
+| `--audio`      | Mount WSLg's PulseAudio socket so `/voice` dictation works. WSL2 only; the session can then use the microphone. See [Voice dictation](#voice-dictation---audio).|
 
 `--ro` does **not** block credential flags or restrict network egress (only `--egress-lock` and `--egress-allowlist` do, see [API egress lock](auth.md#api-egress-lock) and [Egress allowlist](auth.md#egress-allowlist)) — for an isolated review session, combine `--ephemeral` and `--ro` and pass no credential flags:
 
@@ -236,6 +237,18 @@ export CLAUDE_DOCKER_ADD_HOSTS=gitlab.example.com:10.1.2.3,devops.example.com:10
 ```
 
 Each entry is passed to the runtime as `--add-host`, and so lands in the container's `/etc/hosts`; the `--gh` auth-proxy sidecar gets them too, and so does the `--egress-lock` proxy, which resolves every name the session connects to. Under `--egress-allowlist` an entry decides where a listed name connects, not whether it may: the name must still be on the [allowlist](auth.md#egress-allowlist), and the session's `.meta` records the entries. Under `--gh`, entries for `github.com`, `api.github.com` and `uploads.github.com` are skipped for the agent container with a warning, since those must resolve to the sidecar. An entry that isn't `host:ip` stops `claude-docker` before any container starts.
+
+## Voice dictation (`--audio`)
+
+Claude Code's `/voice` records with SoX, which the image includes. In a plain session there is no audio server to record from, so `/voice` reports that it can't find a working audio recorder. On WSL2 with WSLg, start the session with `--audio`:
+
+```bash
+claude-docker --audio ~/repo
+```
+
+`run.sh` mounts WSLg's PulseAudio socket (`/mnt/wslg/PulseServer`, and nothing else under `/mnt/wslg`) into the container and sets `PULSE_SERVER` to it. It stops with an error on any other host, when the socket is missing (update WSL with `wsl --update`, then restart it with `wsl --shutdown`), and with `--egress-lock`. Windows decides which microphone WSLg records from: check *Settings → Privacy & security → Microphone* if `/voice` records silence.
+
+While `--audio` is on, anything in the session can record from the microphone and play sound, not only `/voice`. See [Threat model](security.md#threat-model). Native Linux and macOS hosts aren't supported yet.
 
 ## Pasting images
 

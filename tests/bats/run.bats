@@ -4066,3 +4066,66 @@ allowlist_main() {
        <(grep -o '^ *save_for_harness [a-z0-9-][a-z0-9-]*' "$BATS_TEST_FILENAME" \
          | awk '{print $2 ".conf"}' | sort -u)
 }
+
+# --- --audio (build_audio_args) ---
+
+audio_fixture() {
+  AUDIO_OSRELEASE="$BATS_TEST_TMPDIR/osrelease"
+  printf '%s\n' "${1:-6.6.87.2-microsoft-standard-WSL2}" >"$AUDIO_OSRELEASE"
+  AUDIO_WSLG_SOCKET="$BATS_TEST_TMPDIR/PulseServer"
+  command -v python3 >/dev/null || skip "python3 makes the test socket"
+  python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$AUDIO_WSLG_SOCKET"
+}
+
+@test "audio: nothing is mounted without --audio" {
+  audio_fixture
+  parse_args "$BATS_TEST_TMPDIR"
+  build_audio_args
+  [[ "${MOUNT_ARGS[*]-}" != *PulseServer* ]]
+  [[ "${ENV_ARGS[*]}" != *PULSE_SERVER* ]]
+}
+
+@test "audio: --audio on WSLg mounts the socket only and sets PULSE_SERVER" {
+  audio_fixture
+  parse_args --audio "$BATS_TEST_TMPDIR"
+  run build_audio_args
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"can record from the microphone"* ]]
+  build_audio_args 2>/dev/null
+  [ "${MOUNT_ARGS[*]}" = "-v $AUDIO_WSLG_SOCKET:/run/claude-docker/pulse/native" ]
+  [[ " ${ENV_ARGS[*]} " == *" PULSE_SERVER=unix:/run/claude-docker/pulse/native "* ]]
+}
+
+@test "audio: --audio is refused off WSL" {
+  audio_fixture 6.8.0-49-generic
+  WITH_AUDIO=1
+  run build_audio_args
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--audio needs WSL2 with WSLg"* ]]
+}
+
+@test "audio: --audio is refused when the WSLg socket is missing or not a socket" {
+  audio_fixture
+  WITH_AUDIO=1
+  rm "$AUDIO_WSLG_SOCKET"
+  run build_audio_args
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"$AUDIO_WSLG_SOCKET is not a socket"* ]]
+  : >"$AUDIO_WSLG_SOCKET"
+  run build_audio_args
+  [ "$status" -eq 1 ]
+}
+
+@test "audio: --audio and --egress-lock are mutually exclusive" {
+  WITH_AUDIO=1 WITH_EGRESS_LOCK=1 WITH_API=1 ANTHROPIC_BASE_URL=https://gw.eu ANTHROPIC_AUTH_TOKEN=t
+  run validate_opts
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--audio and --egress-lock are mutually exclusive"* ]]
+}
+
+@test "audio: --help lists the flag, WSLg and the microphone" {
+  run print_help
+  [[ "$output" == *"--audio"* ]]
+  [[ "$output" == *"WSLg"* ]]
+  [[ "$output" == *"microphone"* ]]
+}

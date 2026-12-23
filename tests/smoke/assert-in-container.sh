@@ -257,6 +257,18 @@ check_path_order() {
   assert_eq "path-git-resolves-system" "$(command -v git)" "/usr/bin/git"
 }
 
+# SoX for Claude Code's voice dictation (run.sh --audio). The smoke run has no
+# audio server, so this checks only that rec exists and SoX has its PulseAudio
+# driver.
+check_sox() {
+  if command -v rec >/dev/null 2>&1; then pass "sox-rec-on-path"; else fail "sox-rec-on-path"; fi
+  if sox --help 2>&1 | grep -q 'AUDIO DEVICE DRIVERS:.*pulseaudio'; then
+    pass "sox-pulseaudio-driver"
+  else
+    fail "sox-pulseaudio-driver: sox --help lists no pulseaudio driver"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # 3a. git ownership check — only the workspaces run.sh vouched for are trusted
 # ---------------------------------------------------------------------------
@@ -929,6 +941,7 @@ main() {
   check_git_config_ro
   check_git_hooks_ro
   check_git_stat
+  check_sox
   check_workspace_write
   check_credentials
   check_aws_state_masking
