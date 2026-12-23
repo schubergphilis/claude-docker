@@ -86,6 +86,20 @@ ignore:
       Bundled by npm 12.2.1 (pinned) at 6.29.0; no npm release carries
       6.29.1 yet. Moves with pins/npm.env.
 
+  # promzard GHSA-fc4x-77cm-c82f (CVE-2026-127109): code injection through
+  # property names of the context object. No fixed release exists (4.0.0 is the
+  # latest), and npm bundles 4.0.0 for `npm init`. npm's only caller,
+  # init-package-json, passes a fixed set of property names, so npm itself
+  # doesn't expose it. Scoped to version and npm's tree, so a bump that moves
+  # it, or any other copy, stays enforced.
+  - package:
+      name: promzard
+      version: 4.0.0
+      location: "**/node_modules/npm/**"
+    reason: >-
+      Bundled by npm 12.2.3 (pinned, the latest) at 4.0.0; no fixed
+      promzard release yet. Moves with pins/npm.env.
+
   # node-tar's 22 HIGH CVEs (CVE-2026-140118 and the rest, see .trivyignore),
   # fixed only in tar 8.x. grype matches them only through NVD CPEs today, which
   # it skips for npm, so these rules are inert until the GitHub advisory for
