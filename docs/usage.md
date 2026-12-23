@@ -163,13 +163,15 @@ It reads the transcripts in the `claude-code-home` volume, so it reports contain
 
 [AgentsView](https://github.com/kenn-io/agentsview) on the host misses your claude-docker sessions, so its session list and usage numbers are incomplete. The transcripts are in the `claude-code-home` volume, not in `~/.claude` on the host. The same goes for any other viewer that reads transcripts on the host.
 
-To include them, run a second AgentsView in a container that reads the volume, and let the one on the host pull from it. [#323](https://github.com/schubergphilis/claude-docker/issues/323) has the full steps. Mount only the transcripts, read-only, because the volume also holds your Claude login:
+To include them, run a second AgentsView in a container that reads the volume, and let the one on the host pull from it. [#323](https://github.com/schubergphilis/claude-docker/issues/323) has the full steps. Mount only `projects/`, read-only, because the volume also holds your Claude login:
 
 ```bash
 --mount type=volume,src=claude-code-home,dst=/agents/claude,volume-subpath=projects,readonly
 ```
 
-`volume-subpath` needs Docker Engine 26 or podman 5.4, or later. `--ephemeral` sessions stay missing, because they don't use the volume. AgentsView on the host keeps its own copy of the transcripts, including any secrets in them.
+Run at least one `claude-docker` session first: the mount fails if `projects/` doesn't exist yet. `volume-subpath` needs Docker Engine 26 or podman 5.4, or later. With the `docker` CLI on a podman socket it needs podman 6.0: older versions ignore the option and mount the whole volume, login included.
+
+`--ephemeral` sessions stay missing, because they don't use the volume. Both AgentsViews keep their own copy of the transcripts, including any secrets in them, and clearing `claude-code-home` doesn't remove those. Remove the reader container before you [clear the volume](security.md#threat-model): `docker volume rm` fails while it exists.
 
 ## File ownership
 
