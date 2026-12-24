@@ -92,7 +92,9 @@ cleanup() {
 # an explicit TMPDIR override for no-template invocations, hence the explicit
 # template. Same rationale as run.sh's stage_root.
 setup_workspace() {
-  local smoke_stage_root="${HOME}/.cache/claude-docker" script_dir assert_script
+  local smoke_stage_root="${HOME}/.cache/claude-docker-tests" script_dir assert_script
+  # Under $HOME for Colima, but not in run.sh's stage root ~/.cache/claude-docker:
+  # run.sh refuses a writable workspace there.
   mkdir -p "${smoke_stage_root}" || die "cannot create ${smoke_stage_root}"
   TMPROOT=$(mktemp -d "${smoke_stage_root}/smoke.XXXXXX") || die "mktemp failed"
   # Per-cell named volumes, substituted for run.sh's claude-code-root/-home by
@@ -219,6 +221,25 @@ setup_settings() {
   fi
 }
 
+# Forwarded plugin fixture: a minimal plugin in the fake config dir's
+# plugins.docker/, approved ahead of time with run.sh's own functions, since a
+# cell has no terminal to approve it at. The fake home is outside the
+# workspace, so the writable-workspace check lets it through.
+setup_plugin() {
+  local dir="${FAKE_HOME}/.claude/plugins.docker/smoke-plugin" state fns
+  # The repo's run.sh for its functions, not $RUN_SH: tests swap that for a
+  # fake. In a real cell both are the same file.
+  fns="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/run.sh"
+  mkdir -p "${dir}/.claude-plugin" "${dir}/skills/smoke" || die "cannot create the plugin fixture"
+  printf '{"name": "smoke-plugin"}\n' > "${dir}/.claude-plugin/plugin.json"
+  printf -- '---\nname: smoke\ndescription: smoke fixture\n---\nsmoke\n' > "${dir}/skills/smoke/SKILL.md"
+  # shellcheck disable=SC2016  # $1, $2 and $HOME are the inner bash's
+  state=$(env -i HOME="${FAKE_HOME}" PATH="${PATH}" bash -c \
+    'source "$1"; CLAUDE_CONFIG_DIR="$HOME/.claude"; d=$(plugin_state_dir) && mkdir -p "$d" && plugin_manifest "$2" > "$d/smoke-plugin.manifest" && echo "$d"' \
+    _ "${fns}" "${dir}") || die "cannot pre-approve the plugin fixture"
+  [ -s "${state}/smoke-plugin.manifest" ] || die "plugin fixture approval is empty"
+}
+
 # Fake credentials at the host paths run.sh reads, under the fake $HOME.
 # Each fake cred embeds the literal SMOKE-SENTINEL string. The in-container
 # assertion greps the mounted path for it, proving the EXPECTED fixture was
@@ -298,7 +319,8 @@ run_container() {
   local entry rc
   entry="export EXPECT_UID=${HOST_UID_ARG} EXPECT_GID=${HOST_GID_ARG} EXPECT_OPTINS=${OPTINS}"
   entry+=" EXPECT_RO=${RO} EXPECT_EPHEMERAL=${EPHEMERAL} WORKSPACE=/workspaces/smoke"
-  entry+=" EXPECT_SETTINGS=${EXPECT_SETTINGS_MODE} EXPECT_SETTINGS_SENTINEL=${SETTINGS_SENTINEL};"
+  entry+=" EXPECT_SETTINGS=${EXPECT_SETTINGS_MODE} EXPECT_SETTINGS_SENTINEL=${SETTINGS_SENTINEL}"
+  entry+=" EXPECT_PLUGIN=1 EXPECT_PLUGIN_NAME=smoke-plugin;"
   entry+=" exec /workspaces/smoke/assert-in-container.sh"
   # Capture stderr to a file for the host-side WARN assertion, and also
   # forward it to the terminal so CI logs show container output.
@@ -422,6 +444,7 @@ main() {
   setup_workspace
   write_docker_shim
   setup_settings
+  setup_plugin
   parse_optins
   CELL_DESC="uid=${HOST_UID_ARG} gid=${HOST_GID_ARG} optins='${OPTINS}' volstate=${VOLSTATE} ro=${RO} ephemeral=${EPHEMERAL} settings=${SETTINGS}"
   log "Cell: ${CELL_DESC}"
