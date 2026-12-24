@@ -59,7 +59,7 @@ The container narrows blast radius vs. running `claude --yolo` on the host, but 
 
 ## Auto mode
 
-Claude Code's [auto mode](https://code.claude.com/docs/en/permission-modes#eliminate-prompts-with-auto-mode) runs without routine permission prompts: a separate classifier model reviews each action first and blocks what looks destructive, irreversible or aimed outside your environment. Recent Claude Code versions start interactive sessions in it, so a plain `claude-docker ~/repo` session is usually an auto-mode session.
+Claude Code's [auto mode](https://code.claude.com/docs/en/permission-modes#eliminate-prompts-with-auto-mode) runs without routine permission prompts: a separate classifier model reviews each action first and blocks what looks destructive, irreversible or aimed outside your environment. `claude-docker` sets no permission mode, so a session starts in whatever mode Claude Code itself defaults to, and auto mode applies once you turn it on in Claude Code.
 
 **What it allows out of the box.** The built-in rules were read with `claude auto-mode defaults` on Claude Code 2.1.322, and they change between releases:
 
@@ -67,7 +67,7 @@ Claude Code's [auto mode](https://code.claude.com/docs/en/permission-modes#elimi
 - A package the agent picks itself (`npm install foo`, `npx foo`, `uvx foo`) is not covered by that exception, but no built-in rule blocks it outright either. In practice the agent can build a throwaway test harness and pull new packages from the public registry for it.
 - Routing an install around a private registry is blocked only once the classifier has been told a private registry exists.
 
-So without a policy of your own, auto mode will not keep a session to the packages your project already uses.
+That fits how the image is meant to be used: it ships `npx`, `pnpm dlx` and `uvx` so the agent can fetch a tool when it needs one (see [Vision and scope](vision-and-scope.md#principles)), and the threat model above lists [runtime code-fetch](#threat-model) as an accepted trade-off. A team that wants a session kept to the packages its project already declares can choose a stricter policy, below.
 
 **It is not an enforcement boundary.**
 
@@ -76,9 +76,9 @@ So without a policy of your own, auto mode will not keep a session to the packag
 - Under `--yolo` (`--dangerously-skip-permissions`) it does not run at all.
 - `/root/.claude/settings.json` in the container is a writable copy. Editing it to loosen the policy is itself a blocked action in auto mode, but nothing at the OS level stops it. The copy is replaced from your host file at the next start.
 
-### A starting policy
+### A stricter policy
 
-[`examples/settings.docker.auto-mode.json`](../examples/settings.docker.auto-mode.json) is a starting point to adapt, not a policy that fits every team. Merge its `autoMode` block into your `~/.claude/settings.docker.json` (see [Host config parity](usage.md#host-config-parity)). Claude Code reads `autoMode` from user settings, which is where that file lands, and ignores it in a project's `.claude/settings.json`, so a workspace can't supply its own rules.
+[`examples/settings.docker.auto-mode.json`](../examples/settings.docker.auto-mode.json) is an opt-in, stricter policy a team can choose, and a starting point to adapt, not a policy that fits every team. Merge its `autoMode` block into your `~/.claude/settings.docker.json` (see [Host config parity](usage.md#host-config-parity)). Claude Code reads `autoMode` from user settings, which is where that file lands, and ignores it in a project's `.claude/settings.json`, so a workspace can't supply its own rules.
 
 | Rule | List | Effect |
 |---|---|---|
@@ -87,6 +87,8 @@ So without a policy of your own, auto mode will not keep a session to the packag
 | Third-Party Code Disclosure | `hard_deny` | Repository contents are never sent to code-review APIs, paste sites, upload services or webhooks, even when asked. |
 
 A `soft_deny` rule gives way when you name the exact action in your message ("install `left-pad`"); a `hard_deny` rule does not.
+
+**What it gives up.** *Undeclared Package Install* takes away the agent's own runtime fetching: it can no longer reach for a one-off `npx`, `pnpm dlx` or `uvx` tool, or build a throwaway harness with new dependencies, without you naming the package first. Expect a session to stop and ask more often. A tool you ask for by name, such as [`pnpm dlx ccusage`](usage.md#cost), still runs.
 
 Three things to know when you adapt it:
 
