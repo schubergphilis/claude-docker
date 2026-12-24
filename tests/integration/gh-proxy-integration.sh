@@ -283,34 +283,10 @@ capture_baseline() {
 # flavor only decides argv shape. A timeout guards against hangs where one
 # exists (GNU/BSD `timeout`, coreutils `gtimeout`); its absence (stock macOS
 # pre-13) just means no hang guard, not a hard dependency. `-k 10 300` is the
-# flag spelling both GNU and BSD timeout accept. From a terminal the guard
-# also needs --foreground (see timeout_cmd). SHELL is pinned to bash so
+# flag spelling both GNU and BSD timeout accept. SHELL is pinned to bash so
 # the inner shell parses the same quoting `printf %q` just produced. The full
 # session transcript lands in $1 for later grepping (e.g. the sidecar name
 # run.sh prints); the live copy is discarded.
-# Prints the hang-guard prefix for run_wrapped, or nothing when no timeout(1)
-# exists. timeout moves itself into its own process group. From a terminal
-# that group is not the foreground one, so the kernel stops script(1) on its
-# first tcsetattr and run.sh never starts (#179). --foreground keeps timeout
-# in the caller's group. It then signals only script(1) on expiry, not the
-# children, so it is passed only when stdin is a terminal (never in CI) and
-# timeout knows the flag; the cleanup trap's kill_tree covers the rest.
-timeout_cmd() {
-  local bin
-  for bin in timeout gtimeout; do
-    command -v "$bin" >/dev/null 2>&1 || continue
-    if stdin_is_tty && "$bin" --help 2>&1 | grep -q -- '--foreground'; then
-      echo "$bin --foreground -k 10 300"
-    else
-      echo "$bin -k 10 300"
-    fi
-    return 0
-  done
-}
-
-# A function so the BATS tests can stub it.
-stdin_is_tty() { [ -t 0 ]; }
-
 run_wrapped() {
   local logfile="$1"; shift
   local quoted rcfile rc
@@ -320,9 +296,11 @@ run_wrapped() {
     *util-linux*) set -- script -qec "$quoted" "$logfile" ;;
     *) set -- script -q "$logfile" /bin/bash -c "$quoted" ;;
   esac
-  # Unquoted on purpose: timeout_cmd prints nothing or a word-split prefix.
-  # shellcheck disable=SC2046
-  set -- $(timeout_cmd) "$@"
+  if command -v timeout >/dev/null 2>&1; then
+    set -- timeout -k 10 300 "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    set -- gtimeout -k 10 300 "$@"
+  fi
   SHELL=/bin/bash "$@" >/dev/null 2>&1 || true
   rc=$(cat "$rcfile" 2>/dev/null) || rc=""
   rm -f "$rcfile"

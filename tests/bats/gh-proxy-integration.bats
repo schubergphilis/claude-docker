@@ -129,37 +129,6 @@ SKIP: lbl: c" ]
   [ -z "$(find "$SCRATCH" -name 'rc.*')" ]
 }
 
-@test "timeout_cmd adds --foreground only from a terminal, when timeout has it" {
-  command() { [ "$2" = timeout ]; }
-  timeout() { echo "Usage: timeout [--foreground] DURATION COMMAND"; }
-  stdin_is_tty() { return 0; }
-  [ "$(timeout_cmd)" = "timeout --foreground -k 10 300" ]
-  stdin_is_tty() { return 1; }
-  [ "$(timeout_cmd)" = "timeout -k 10 300" ]
-  stdin_is_tty() { return 0; }
-  timeout() { echo "usage: timeout [-k time] duration command"; }
-  [ "$(timeout_cmd)" = "timeout -k 10 300" ]
-}
-
-@test "timeout_cmd falls back to gtimeout, then to no guard" {
-  stdin_is_tty() { return 1; }
-  command() { [ "$2" = gtimeout ]; }
-  [ "$(timeout_cmd)" = "gtimeout -k 10 300" ]
-  command() { return 1; }
-  [ -z "$(timeout_cmd)" ]
-}
-
-@test "run_wrapped runs the command without a timeout binary" {
-  timeout_cmd() { :; }
-  script() {
-    [ "$1" = --version ] && return 1
-    shift 2
-    "$@"
-  }
-  run run_wrapped "$SCRATCH/log" sh -c 'exit 5'
-  [ "$status" -eq 5 ]
-}
-
 @test "gen_assert_script quotes values containing single quotes" {
   mkdir -p "$SCRATCH/ws"
   gen_assert_script "$SCRATCH/ws/assert.sh" main "tok'en \$x" "1"
