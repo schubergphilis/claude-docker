@@ -63,6 +63,9 @@ STUBS = {
         """,
     "docker": """\
         #!/bin/bash
+        # run.sh's background sidecar watcher (`wait`) would race the call
+        # numbering below; answer it as "already removed", unrecorded.
+        [ "$1" = wait ] && exit 1
         n=$(ls "$RECORD" | grep -c '^call\\.' || true)
         printf '%s\\0' "$@" >"$RECORD/call.$n"
         unwin() { printf '%s' "${1#W:}"; }
@@ -204,17 +207,19 @@ class GitBashTest(unittest.TestCase):
             a / "terraform.d" / "credentials.tfrc.json": "/root/.terraform.d/credentials.tfrc.json:ro",
             a / "uv" / "uv.toml": "/root/.config/uv/uv.toml:ro",
             a / "pip" / "pip.ini": "/root/.config/pip/pip.conf:ro",
-            a / "glab-cli": "/root/.config/glab-cli:ro",
         }
         for path in files:
-            if path.name == "glab-cli":
-                path.mkdir(parents=True)
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("x")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+        # glab's folder is mounted as a staged copy (stage_glab_config); with
+        # no ~/.config/glab-cli in this home, a glab mount means APPDATA was used.
+        (a / "glab-cli").mkdir(parents=True)
         mounts = pairs(self.start("--tfe", "--registry", "--glab"), "-v")
         for path, target in files.items():
             self.assertIn(f"W:{path}:{target}", mounts)
+        glab = [m for m in mounts if m.endswith(":/root/.config/glab-cli:ro")]
+        self.assertEqual(len(glab), 1, mounts)
+        self.assertTrue(glab[0].startswith("W:") and "/.cache/claude-docker/host." in glab[0], glab)
 
     def test_appdata_lookups_stay_behind_their_optin(self):
         (self.h.appdata / "terraform.d").mkdir(parents=True)

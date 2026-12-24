@@ -2,6 +2,7 @@
 
 [![GitHub release](https://img.shields.io/github/v/release/schubergphilis/claude-docker)](https://github.com/schubergphilis/claude-docker/releases)
 [![License](https://img.shields.io/github/license/schubergphilis/claude-docker)](LICENSE)
+[![CI](https://github.com/schubergphilis/claude-docker/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/schubergphilis/claude-docker/actions/workflows/ci.yml?query=branch%3Amain)
 
 <img src="./assets/logos/claude-docker.png" width="250"></a>
 

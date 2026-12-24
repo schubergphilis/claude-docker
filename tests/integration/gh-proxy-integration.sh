@@ -42,6 +42,9 @@
 #        git paths, nothing on web paths, URL-encoded project DELETE blocked
 #        before the mock, gateway path prefix kept with the key injected and
 #        a stray bearer dropped.
+#   phase 7 (#9): run.sh's startup prune removes a running, labelled sidecar
+#        whose run.sh is gone and that has nothing attached; one with a
+#        container attached keeps running.
 #
 # Known deviations / assumptions (see the final report to the orchestrator for
 # the full list):
@@ -181,7 +184,9 @@ CLEANUP_DONE=0
 # Fails hard instead of leaving SCRATCH empty: every later path is built as
 # "$SCRATCH/...", which would otherwise resolve under /.
 setup_scratch() {
-  local root="$HOME/.cache/claude-docker"
+  local root="$HOME/.cache/claude-docker-tests"
+  # Under $HOME for Colima, but not in run.sh's stage root ~/.cache/claude-docker:
+  # run.sh refuses a writable workspace there.
   if ! mkdir -p "$root" || ! SCRATCH=$(mktemp -d "$root/ghtest.XXXXXX"); then
     echo "FATAL: could not create a scratch dir under $root" >&2
     SCRATCH=""
@@ -1421,6 +1426,59 @@ phase6_glab_api_fail_closed() {
   fi
 }
 
+# 7: run.sh's startup prune against a real engine (#9): a running, labelled
+# sidecar whose owner is a dead PID on this host and that has nothing else on
+# its network is removed; one with an "agent" attached stays. Exercises the
+# label/network Go templates and `ps --filter network=`, which the BATS stubs
+# can't. Stand-in containers (sleep in the mock image), no real sessions.
+phase7_orphan_reap() {
+  echo
+  echo "=== Phase 7: running orphaned sidecars are reaped (#9) ==="
+
+  local sid now owner dead orphan live agent
+  sid="reap$$"
+  now=$(date +%s)
+  sh -c 'exit 0' &
+  dead=$!
+  wait "$dead" || true
+  # shellcheck source=../../run.sh
+  owner="$(uname -n):$(source "$RUN_SH"; pid_ns):$dead"
+  orphan="claude-auth-proxy-${sid}o" live="claude-auth-proxy-${sid}l" agent="ghtest-agent-$sid"
+  if ! { docker network create "claude-auth-${sid}o" >/dev/null &&
+         docker network create "claude-auth-${sid}l" >/dev/null &&
+         docker run -d --name "$orphan" --network "claude-auth-${sid}o" \
+           --label "claude-docker.started=$now" --label "claude-docker.owner=$owner" \
+           --entrypoint sleep "$MOCK_IMAGE" 600 >/dev/null &&
+         docker run -d --name "$live" --network "claude-auth-${sid}l" \
+           --label "claude-docker.started=$now" --label "claude-docker.owner=$owner" \
+           --entrypoint sleep "$MOCK_IMAGE" 600 >/dev/null &&
+         docker run -d --name "$agent" --network "claude-auth-${sid}l" \
+           --entrypoint sleep "$MOCK_IMAGE" 600 >/dev/null; }; then
+    record_fail "7 could not set up the stand-in sidecars"
+  else
+    # shellcheck source=../../run.sh
+    # shellcheck disable=SC2034  # RUNTIME is read by the sourced prune
+    ( source "$RUN_SH"; RUNTIME=docker; prune_stale_auth_proxy )
+    if [ -z "$(docker ps -aq --filter "name=^$orphan$")" ]; then
+      record_pass "7 a running sidecar of a dead run.sh with nothing attached is removed"
+    else
+      record_fail "7 the orphaned sidecar $orphan is still there"
+    fi
+    if [ -z "$(docker network ls -q --filter "name=^claude-auth-${sid}o$")" ]; then
+      record_pass "7 the orphan's network is removed with it"
+    else
+      record_fail "7 the orphan's network claude-auth-${sid}o is still there"
+    fi
+    if [ -n "$(docker ps -q --filter "name=^$live$" --filter status=running)" ]; then
+      record_pass "7 a sidecar with a container attached keeps running"
+    else
+      record_fail "7 the sidecar $live with an attached container was removed"
+    fi
+  fi
+  docker rm -f "$orphan" "$live" "$agent" >/dev/null 2>&1 || true
+  docker network rm "claude-auth-${sid}o" "claude-auth-${sid}l" >/dev/null 2>&1 || true
+}
+
 summary() {
   echo
   echo "=== gh-proxy-integration summary ==="
@@ -1447,6 +1505,7 @@ main() {
   phase3_flags
   phase5_glab_api
   phase6_glab_api_fail_closed
+  phase7_orphan_reap
   summary
 }
 

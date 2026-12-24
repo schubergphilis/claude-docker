@@ -29,7 +29,12 @@ setup() {
   # stopped-container list, STUB_ALIVE the running sidecar id, STUB_LOGS what
   # `logs` prints (what the sidecar has logged so far), STUB_LOGS_ERR what it
   # prints on stderr (the container's stderr, e.g. squid's cache_log).
+  # Orphan reaping: STUB_RUNNING is the running-sidecar list, STUB_LABELS what
+  # inspect prints for its labels and networks, STUB_ATTACHED the containers on
+  # a network. STUB_STATE is a sidecar's "<status> <exit code>", STUB_WAIT
+  # what `wait` prints (an exit code).
   STUB_FAIL="" STUB_PS="" STUB_ALIVE="cid" STUB_IP="10.0.0.2"
+  STUB_RUNNING="" STUB_LABELS="" STUB_ATTACHED="" STUB_STATE="running 0" STUB_WAIT="137"
   STUB_LOGS="serving initial configuration" STUB_LOGS_ERR=""
   # What the --egress-allowlist DNS probes print, and where the stub copies
   # the squid config the proxy is started with.
@@ -41,10 +46,20 @@ setup() {
     case "$1" in
       ps)
         if [ "$2" = "-aq" ]; then [ -z "$STUB_PS" ] || printf '%s\n' $STUB_PS
-        else echo "$STUB_ALIVE"; fi ;;
+        else case "$*" in
+          *status=running*) [ -z "$STUB_RUNNING" ] || printf '%s\n' $STUB_RUNNING ;;
+          *network=*) [ -z "$STUB_ATTACHED" ] || printf '%s\n' $STUB_ATTACHED ;;
+          *) echo "$STUB_ALIVE" ;;
+        esac; fi ;;
       network) [ "$2" = "ls" ] && echo "net1"; return 0 ;;
       cp) echo "CA" >"$3" ;;
-      inspect) echo "$STUB_IP" ;;
+      inspect)
+        case "$*" in
+          *claude-docker.started*) echo "$STUB_LABELS" ;;
+          *.State.Status*) echo "$STUB_STATE" ;;
+          *) echo "$STUB_IP" ;;
+        esac ;;
+      wait) echo "$STUB_WAIT" ;;
       run)
         local a
         case "$*" in
@@ -90,6 +105,7 @@ lines_of() { printf '%s\n' "$@"; }
 export_stubs() {
   export -f docker podman gh glab git sleep
   export CALLS STUB_FAIL STUB_PS STUB_ALIVE STUB_IP STUB_LOGS STUB_LOGS_ERR \
+    STUB_RUNNING STUB_LABELS STUB_ATTACHED STUB_STATE STUB_WAIT \
     STUB_PROBE_CONTROL STUB_PROBE_CHECK STUB_SQUID_CONF
 }
 run_script() {
@@ -372,7 +388,7 @@ http_access allow all" ]
   [ "$status" -eq 0 ]
   # Exactly these keys, as Claude Code reads them: valid JSON, env strings.
   [ "$(printf '%s' "$output" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), sort_keys=True))')" = \
-    '{"env": {"ANTHROPIC_BASE_URL": "https://u:p@gw.eu:8443/v1?a=1&b=%20", "CLAUDE_CODE_USE_ANTHROPIC_AWS": "0", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD": "0", "CLAUDE_CODE_USE_BEDROCK": "0", "CLAUDE_CODE_USE_FOUNDRY": "0", "CLAUDE_CODE_USE_GATEWAY": "0", "CLAUDE_CODE_USE_MANTLE": "0", "CLAUDE_CODE_USE_VERTEX": "0", "HTTPS_PROXY": "http://10.89.0.2:3128", "HTTP_PROXY": "http://10.89.0.2:3128", "NO_PROXY": "localhost,127.0.0.1,::1", "http_proxy": "http://10.89.0.2:3128", "https_proxy": "http://10.89.0.2:3128", "no_proxy": "localhost,127.0.0.1,::1"}}' ]
+    '{"env": {"ANTHROPIC_BASE_URL": "https://u:p@gw.eu:8443/v1?a=1&b=%20", "CLAUDE_CODE_USE_ANTHROPIC_AWS": "0", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD": "0", "CLAUDE_CODE_USE_BEDROCK": "0", "CLAUDE_CODE_USE_FOUNDRY": "0", "CLAUDE_CODE_USE_GATEWAY": "0", "CLAUDE_CODE_USE_GATEWAY_AUTH": "0", "CLAUDE_CODE_USE_MANTLE": "0", "CLAUDE_CODE_USE_VERTEX": "0", "HTTPS_PROXY": "http://10.89.0.2:3128", "HTTP_PROXY": "http://10.89.0.2:3128", "NO_PROXY": "localhost,127.0.0.1,::1", "http_proxy": "http://10.89.0.2:3128", "https_proxy": "http://10.89.0.2:3128", "no_proxy": "localhost,127.0.0.1,::1"}}' ]
 }
 
 @test "validate_opts: missing CLAUDE_DOCKER_AZ_CA is fatal" {
@@ -483,7 +499,8 @@ http_access allow all" ]
     grep -qx "docker ps -aq --filter name=^$prefix-proxy- --filter status=exited --filter status=created --filter status=dead" "$CALLS"
     grep -qx "docker network ls -q --filter name=^$prefix-" "$CALLS"
   done
-  run ! grep -q "status=running" "$CALLS"
+  # The unconditional removal lists stopped containers only.
+  run ! grep -q "^docker ps -aq .*status=running" "$CALLS"
 }
 
 @test "prune_stale_auth_proxy: also sweeps stopped egress proxies and egress networks" {
@@ -498,6 +515,214 @@ http_access allow all" ]
   STUB_PS="old1" STUB_FAIL="rm ps network"
   run prune_stale_auth_proxy
   [ "$status" -eq 0 ]
+}
+
+# --- reap_orphaned_sidecars ---
+
+# A PID that is not running: a finished background job's.
+dead_pid() { sh -c 'exit 0' & wait "$!"; echo "$!"; }
+# The owner label for PID $1 in this shell's host and PID namespace.
+owner_here() { echo "$(uname -n):$(pid_ns):$1"; }
+# What the stub's inspect prints: name|started|owner|log label|networks.
+labels() { STUB_LABELS="$1|$2|$3|$4|$5"; }
+
+@test "reap_orphaned_sidecars: removes a sidecar whose run.sh here is gone and nothing else is attached" {
+  STUB_RUNNING="orphan" STUB_ATTACHED="claude-auth-proxy-x"
+  labels /claude-auth-proxy-x "$(date +%s)" "$(owner_here "$(dead_pid)")" "" "claude-auth-x "
+  run reap_orphaned_sidecars claude-auth
+  grep -qx "docker ps -a --filter network=claude-auth-x --format {{.Names}}" "$CALLS"
+  grep -qx "docker rm -f orphan" "$CALLS"
+  [ "$output" = "claude-docker: removed claude-auth-proxy-x, left running by a session whose run.sh was killed" ]
+}
+
+@test "reap_orphaned_sidecars: keeps a sidecar whose run.sh is still running (session still starting)" {
+  STUB_RUNNING="starting" STUB_ATTACHED=""
+  labels claude-auth-proxy-x "$(( $(date +%s) - 86400 ))" "$(owner_here $$)" "" "claude-auth-x "
+  reap_orphaned_sidecars claude-auth
+  run ! grep -q "rm -f starting" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: keeps a days-old sidecar with its agent attached" {
+  STUB_RUNNING="live" STUB_ATTACHED="claude-auth-proxy-x sleepy_agent"
+  labels claude-auth-proxy-x "$(( $(date +%s) - 3 * 86400 ))" "$(owner_here "$(dead_pid)")" "" "claude-auth-x claude-egress-x "
+  reap_orphaned_sidecars claude-auth
+  run ! grep -q "rm -f live" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: keeps unlabelled sidecars from older versions" {
+  STUB_RUNNING="legacy"
+  labels claude-gh-proxy-x "" "" "" "claude-gh-x "
+  reap_orphaned_sidecars claude-gh
+  run ! grep -q "rm -f legacy" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: same host, other PID namespace: the PID is not trusted, only the grace" {
+  # WSL2 distros and Git Bash share the Windows host name but not PIDs: our
+  # own live PID means nothing there.
+  STUB_RUNNING="wsl" STUB_ATTACHED=""
+  labels claude-auth-proxy-x "$(( $(date +%s) - 60 ))" "$(uname -n):999999999:$(dead_pid)" "" "claude-auth-x "
+  reap_orphaned_sidecars claude-auth 2>/dev/null
+  run ! grep -q "rm -f wsl" "$CALLS"
+  labels claude-auth-proxy-x "$(( $(date +%s) - ORPHAN_GRACE - 60 ))" "$(uname -n):999999999:$$" "" "claude-auth-x "
+  reap_orphaned_sidecars claude-auth 2>/dev/null
+  grep -qx "docker rm -f wsl" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: a sidecar from another host goes only after the grace" {
+  STUB_RUNNING="remote" STUB_ATTACHED="claude-auth-proxy-x"
+  labels claude-auth-proxy-x "$(( $(date +%s) - 60 ))" "other-host.invalid:0:1" "" "claude-auth-x "
+  reap_orphaned_sidecars claude-auth 2>/dev/null
+  run ! grep -q "rm -f remote" "$CALLS"
+  labels claude-auth-proxy-x "$(( $(date +%s) - ORPHAN_GRACE - 60 ))" "other-host.invalid:0:1" "" "claude-auth-x "
+  reap_orphaned_sidecars claude-auth 2>/dev/null
+  grep -qx "docker rm -f remote" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: a failed attachment lookup keeps the sidecar" {
+  STUB_RUNNING="unsure" STUB_FAIL="ps:-a"
+  labels claude-auth-proxy-x "$(date +%s)" "$(owner_here "$(dead_pid)")" "" "claude-auth-x "
+  run reap_orphaned_sidecars claude-auth
+  grep -q "^docker ps -a --filter network=claude-auth-x" "$CALLS"
+  run ! grep -q "rm -f unsure" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: an orphaned egress proxy's log is saved under its session's name first" {
+  STUB_RUNNING="egress" STUB_LOGS="1.000 5 10.0.0.3 TCP_TUNNEL/200 0 CONNECT example.org:443"
+  labels /claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" 20260101T000000Z-abc "claude-egress-abc claude-egress-out-abc "
+  run reap_orphaned_sidecars claude-egress
+  [ "$(cat "$EGRESS_LOG_DIR/20260101T000000Z-abc.log")" = "$STUB_LOGS" ]
+  [ "$(stat -c %a "$EGRESS_LOG_DIR/20260101T000000Z-abc.log" 2>/dev/null || stat -f %Lp "$EGRESS_LOG_DIR/20260101T000000Z-abc.log")" = 600 ]
+  [ "$(grep -n "^docker logs egress" "$CALLS" | cut -d: -f1)" -lt "$(grep -n "^docker rm -f egress" "$CALLS" | cut -d: -f1)" ]
+  [[ "$output" == *"saved the egress log of claude-egress-proxy-abc"* ]]
+}
+
+@test "reap_orphaned_sidecars: the orphan's log keeps squid's stderr out, and never replaces an existing log" {
+  STUB_RUNNING="egress" STUB_LOGS="access line" STUB_LOGS_ERR="squid cache.log line"
+  mkdir -p "$EGRESS_LOG_DIR"
+  echo existing >"$EGRESS_LOG_DIR/20260101T000000Z-abc.log"
+  labels claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" 20260101T000000Z-abc "claude-egress-abc "
+  reap_orphaned_sidecars claude-egress 2>/dev/null
+  [ "$(cat "$EGRESS_LOG_DIR/20260101T000000Z-abc.log")" = existing ]
+  [ "$(cat "$EGRESS_LOG_DIR/20260101T000000Z-abc.orphan.log")" = "access line" ]
+  grep -qx "docker rm -f egress" "$CALLS"
+}
+
+@test "reap_orphaned_sidecars: an egress proxy whose log can't be saved is kept" {
+  STUB_RUNNING="egress" STUB_FAIL="logs"
+  labels claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" 20260101T000000Z-abc "claude-egress-abc "
+  run reap_orphaned_sidecars claude-egress
+  run ! grep -q "rm -f egress" "$CALLS"
+  # Nothing half-written under the session's name, and no temp file left.
+  [ -z "$(ls -A "$EGRESS_LOG_DIR")" ]
+  # A label that isn't a session base name (no path tricks) keeps it too.
+  STUB_FAIL=""
+  labels claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" "../../x" "claude-egress-abc "
+  reap_orphaned_sidecars claude-egress 2>/dev/null
+  run ! grep -q "rm -f egress" "$CALLS"
+  [ ! -e "$EGRESS_LOG_DIR/../../x.log" ]
+}
+
+@test "prune_stale_auth_proxy: keeps a stopped sidecar while its agent is attached (crashed mid-session)" {
+  STUB_PS="crashed" STUB_ATTACHED="claude-egress-proxy-abc sleepy_agent"
+  labels /claude-egress-proxy-abc "$(date +%s)" "$(owner_here "$(dead_pid)")" 20260101T000000Z-abc "claude-egress-abc "
+  prune_stale_auth_proxy
+  grep -q "^docker ps -a --filter network=claude-egress-abc" "$CALLS"
+  run ! grep -q "rm -f crashed" "$CALLS"
+  run ! grep -q "^docker logs crashed" "$CALLS"
+}
+
+@test "prune_stale_auth_proxy: keeps a stopped sidecar when the attachment lookup fails" {
+  STUB_PS="unsure" STUB_FAIL="ps:-a"
+  labels claude-auth-proxy-x "" "" "" "claude-auth-x "
+  prune_stale_auth_proxy
+  run ! grep -q "rm -f unsure" "$CALLS"
+}
+
+@test "prune_stale_auth_proxy: a stopped orphaned egress proxy's log is saved before it is removed" {
+  STUB_PS="stopped" STUB_ATTACHED="claude-egress-proxy-abc" STUB_LOGS="access line"
+  # Its owner PID is ours, so alive: a stopped container ignores it (PIDs are
+  # reused after a reboot).
+  labels /claude-egress-proxy-abc "$(date +%s)" "$(owner_here $$)" 20260101T000000Z-abc "claude-egress-abc "
+  prune_stale_auth_proxy 2>/dev/null
+  [ "$(cat "$EGRESS_LOG_DIR/20260101T000000Z-abc.log")" = "access line" ]
+  # STUB_PS answers for every prefix: compare the first save and removal.
+  [ "$(grep -n "^docker logs stopped" "$CALLS" | head -1 | cut -d: -f1)" -lt "$(grep -n "^docker rm -f stopped" "$CALLS" | head -1 | cut -d: -f1)" ]
+}
+
+@test "prune_stale_auth_proxy: a stopped egress proxy whose log can't be saved is kept" {
+  STUB_PS="stopped" STUB_FAIL="logs"
+  labels claude-egress-proxy-abc "" "" 20260101T000000Z-abc "claude-egress-abc "
+  prune_stale_auth_proxy 2>/dev/null
+  run ! grep -q "rm -f stopped" "$CALLS"
+}
+
+@test "prune_stale_auth_proxy: reaps running orphans for every prefix" {
+  prune_stale_auth_proxy
+  for prefix in claude-auth claude-gh claude-egress; do
+    grep -qx "docker ps -q --filter name=^$prefix-proxy- --filter status=running" "$CALLS"
+  done
+}
+
+@test "set_sidecar_labels: start time and owning run.sh" {
+  set_sidecar_labels
+  [ "${SIDECAR_LABELS[0]}" = --label ]
+  [[ "${SIDECAR_LABELS[1]}" =~ ^claude-docker\.started=[0-9]+$ ]]
+  [ "${SIDECAR_LABELS[3]}" = "claude-docker.owner=$(owner_here $$)" ]
+}
+
+@test "pid_ns: a number; Git Bash and MSYS2 key it by the installation root" {
+  [[ "$(pid_ns)" =~ ^[0-9]+$ ]]
+  readlink() { return 1; }
+  # Whatever uname -s says (MSYS2 uses $MSYSTEM, e.g. UCRT64_NT-10.0).
+  cygpath() { echo "C:/Program Files/Git"; }
+  local a b
+  a=$(pid_ns)
+  cygpath() { echo "C:/msys64"; }
+  b=$(pid_ns)
+  [[ "$a" =~ ^[0-9]+$ ]] && [ "$a" != "$b" ]
+}
+
+# --- watch_sidecar / report_sidecar_exit ---
+
+@test "watch_sidecar: a sidecar exit is announced" {
+  SIDECAR_WATCHERS=()
+  watch_sidecar claude-auth-proxy-x "auth-proxy sidecar" "gh access through it fails from here on" 2>"$BATS_TEST_TMPDIR/err"
+  wait "${SIDECAR_WATCHERS[0]}"
+  grep -q "the auth-proxy sidecar claude-auth-proxy-x stopped (exit code 137); gh access through it fails from here on" "$BATS_TEST_TMPDIR/err"
+  grep -qx "docker wait claude-auth-proxy-x" "$CALLS"
+}
+
+@test "watch_sidecar: a failed wait (sidecar removed) prints nothing" {
+  SIDECAR_WATCHERS=() STUB_FAIL="wait"
+  watch_sidecar claude-auth-proxy-x "auth-proxy sidecar" "x" 2>"$BATS_TEST_TMPDIR/err"
+  wait "${SIDECAR_WATCHERS[0]}"
+  [ ! -s "$BATS_TEST_TMPDIR/err" ]
+}
+
+@test "report_sidecar_exit: prints the exit code and last log lines of a stopped sidecar" {
+  SESSION_STARTED=1 STUB_STATE="exited 2" STUB_LOGS="panic: boom"
+  run report_sidecar_exit claude-auth-proxy-x "auth-proxy sidecar"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the auth-proxy sidecar claude-auth-proxy-x stopped during the session (exited, exit code 2)"* ]]
+  [[ "$output" == *"  | panic: boom"* ]]
+}
+
+@test "report_sidecar_exit: silent for a running sidecar or before the session started" {
+  SESSION_STARTED=1 STUB_STATE="running 0"
+  run report_sidecar_exit claude-auth-proxy-x "auth-proxy sidecar"
+  [ -z "$output" ]
+  SESSION_STARTED=0 STUB_STATE="exited 2"
+  run report_sidecar_exit claude-auth-proxy-x "auth-proxy sidecar"
+  [ -z "$output" ]
+}
+
+@test "watch_sidecars: watches the auth proxy and the egress proxy that are active" {
+  SIDECAR_WATCHERS=() AUTH_PROXY_SERVICES="gh" WITH_EGRESS_LOCK=1
+  AUTH_PROXY_SIDECAR=claude-auth-proxy-x EGRESS_SIDECAR=claude-egress-proxy-x
+  watch_sidecars 2>/dev/null
+  [ "${#SIDECAR_WATCHERS[@]}" = 2 ]
+  [ "$SESSION_STARTED" = 1 ]
+  wait
 }
 
 # --- detect_msys / hostpath ---
@@ -1473,6 +1698,42 @@ TABLE
   grep -q "docker network rm claude-auth-" "$CALLS"
 }
 
+@test "create_stage: once the session ran, the EXIT trap reports a stopped sidecar before removing it" {
+  STUB_STATE="exited 2" STUB_LOGS="panic: boom"
+  (
+    create_stage
+    SESSION_STARTED=1
+  ) 2>"$BATS_TEST_TMPDIR/stderr"
+  grep -q "the auth-proxy sidecar claude-auth-proxy-.* stopped during the session (exited, exit code 2)" "$BATS_TEST_TMPDIR/stderr"
+  [ "$(grep -n "^docker logs claude-auth-proxy-" "$CALLS" | head -1 | cut -d: -f1)" -lt \
+    "$(grep -n "^docker rm -f claude-auth-proxy-" "$CALLS" | cut -d: -f1)" ]
+}
+
+@test "create_stage: the EXIT trap stops the watchers before removing any sidecar" {
+  # A real `docker wait` returns as soon as teardown removes the sidecar, and
+  # the watcher would then print a false notice: the kill must come first.
+  STUB_STATE="running 0"
+  (
+    create_stage
+    AUTH_PROXY_SERVICES=gh
+    kill() { echo "kill $*" >>"$CALLS"; builtin kill "$@"; }
+    docker() { echo "docker $*" >>"$CALLS"; [ "$1" = wait ] && { command sleep 5; echo 0; }; return 0; }
+    watch_sidecars
+    echo "${SIDECAR_WATCHERS[0]}" >"$BATS_TEST_TMPDIR/watcher"
+  ) 2>"$BATS_TEST_TMPDIR/stderr"
+  grep -qx "kill $(cat "$BATS_TEST_TMPDIR/watcher")" "$CALLS"
+  [ "$(grep -n "^kill " "$CALLS" | cut -d: -f1)" -lt \
+    "$(grep -n "^docker rm -f" "$CALLS" | head -1 | cut -d: -f1)" ]
+  run ! builtin kill -0 "$(cat "$BATS_TEST_TMPDIR/watcher")" 2>/dev/null
+  run ! grep -q "stopped" "$BATS_TEST_TMPDIR/stderr"
+}
+
+@test "main: the sidecars are watched from just before the agent starts" {
+  local body
+  body=$(declare -f main)
+  [[ "$body" == *$'watch_sidecars;\n    run_container'* ]]
+}
+
 @test "create_stage: an unwritable cache dir aborts" {
   : >"$HOME/.cache"
   run create_stage
@@ -1680,6 +1941,8 @@ sidecar_setup() {
   [[ "$(lines_of "${ENV_ARGS[@]}")" == *"GH_TOKEN=claude-docker-proxy"* ]]
   [[ "$(lines_of "${ENV_ARGS[@]}")" == *"UV_SYSTEM_CERTS=1"* ]]
   grep -q "^docker run -d --name claude-auth-proxy-x --network claude-auth-x .* -v $stage/auth-proxy/caddy:/etc/caddy:ro" "$CALLS"
+  # Labelled for the orphan prune: start time and the owning run.sh.
+  grep -q "^docker run -d --name claude-auth-proxy-x .* --label claude-docker.started=[0-9]* --label claude-docker.owner=$(uname -n):$(pid_ns):$$ " "$CALLS"
   # The real token is passed by name, never on argv.
   run ! grep -q gho_secret "$CALLS"
   run ! grep -rq gho_secret "$stage"
@@ -1913,12 +2176,14 @@ egress_setup() {
 
 @test "start_egress_sidecar: wires the agent to the proxy on the internal network only" {
   egress_setup
+  proxy_sid=x
   start_egress_sidecar 2>/dev/null
   # squid from its own image (cached here: inspect succeeds, so no build),
   # unprivileged, on the outbound network, then attached to the internal one.
   run ! grep -q "^docker build" "$CALLS"
   grep -q "^docker run -d --name claude-egress-proxy-x --network claude-egress-out-x --user squid --cap-drop ALL --security-opt no-new-privileges .*--entrypoint /usr/sbin/squid claude-docker-egress-proxy:[0-9]* -N$" "$CALLS"
   grep -qx "docker network connect claude-egress-x claude-egress-proxy-x" "$CALLS"
+  grep -q "^docker run -d --name claude-egress-proxy-x .* --label claude-docker.started=[0-9]* --label claude-docker.owner=$(uname -n):$(pid_ns):$$ --label claude-docker.log=[0-9]*T[0-9]*Z-x " "$CALLS"
   grep -qx "acl egress_model_endpoint dstdomain -n llm.example.eu" "$stage/egress-squid.conf"
   # The internal network, and Claude Code's managed settings, read-only.
   [ "$(lines_of "${MOUNT_ARGS[@]}")" = "--network
@@ -2315,6 +2580,521 @@ run_statusline() {
   stage_host_config
   run_statusline "$CLAUDE_CONFIG_DIR/statusline-command.sh"
   [ "$output" = bash ]
+}
+
+# --- stage_plugins (plugins.docker) ---
+
+# A plugin checkout outside every workspace, linked into plugins.docker, with
+# a manifest, a skill and a hook. No workspaces unless a test adds them.
+setup_plugin() {
+  CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/cfg"
+  stage="$BATS_TEST_TMPDIR/stage"
+  PLUG="$BATS_TEST_TMPDIR/git-work/demo"
+  mkdir -p "$CLAUDE_CONFIG_DIR/plugins.docker" "$stage" "$PLUG/.claude-plugin" \
+    "$PLUG/skills/hello" "$PLUG/hooks" "$PLUG/.git"
+  printf '{\n  "name": "demo",\n  "author": {\n    "name": "ada"\n  },\n  "mcpServers": {"x": {"name": "x"}}\n}\n' \
+    >"$PLUG/.claude-plugin/plugin.json"
+  echo "say hello" >"$PLUG/skills/hello/SKILL.md"
+  echo '{"hooks":{}}' >"$PLUG/hooks/hooks.json"
+  echo obj >"$PLUG/.git/HEAD"
+  ln -s "$PLUG" "$CLAUDE_CONFIG_DIR/plugins.docker/demo"
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=() MOUNT_ARGS=() ENV_ARGS=()
+  plugin_tty() { return 1; }
+}
+# Add workspace $1 (made if missing) as build_workspace_mounts would record
+# it; $2=1 for read-only.
+add_ws() {
+  mkdir -p "$1"
+  SEEN_PATHS+=("$(cd -P "$1" && pwd -P)") SEEN_SHOWN+=("$1") SEEN_RO+=("${2:+1}")
+}
+# Approve every plugin present now, as a "y" at the prompt would.
+approve_plugins() {
+  plugin_tty() { return 0; }
+  stage_plugins <<<y >/dev/null 2>&1
+  plugin_tty() { return 1; }
+  rm -rf "$stage" && mkdir -p "$stage"
+  MOUNT_ARGS=() ENV_ARGS=() PLUGINS_MOUNTED=0
+}
+
+@test "stage_plugins: a new plugin is asked about, and yes loads it read-only and records it" {
+  setup_plugin
+  echo docs >"$PLUG/README.md"
+  plugin_tty() { return 0; }
+  run --separate-stderr stage_plugins <<<y
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"plugin 'demo'"*"new or changed"* ]]
+  [[ "$stderr" == *"added	hooks/hooks.json (may run code)"* ]]
+  [[ "$stderr" == *"added	skills/hello/SKILL.md (may run code)"* ]]
+  [[ "$stderr" == *"added	skills/hello/"$'\n'* ]]
+  [[ "$stderr" != *"README.md (may run code)"* ]]
+  [[ "$stderr" == *"8 file(s) or folder(s) differ, 3 of them may run code"* ]]
+  [[ "$stderr" == *"to review exactly what would be loaded, look in $stage/plugins.docker/demo"* ]]
+  [[ "$stderr" == *"approval covers these files, not code they fetch or run from elsewhere"* ]]
+  [[ "$stderr" == *"[y/N]"* ]]
+  stage_plugins <<<y 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 1 ]
+  [ "$(cat "$stage/plugins.docker/demo/skills/hello/SKILL.md")" = "say hello" ]
+  [ ! -e "$stage/plugins.docker/demo/.git" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/plugins.docker:/run/claude-docker/plugins.src:ro"* ]]
+  # The entrypoint gets the hash of what was approved, and loads only a copy
+  # that hashes the same.
+  sum=$(printf '%s\n' "$(plugin_manifest "$stage/plugins.docker/demo")" | sha256_stdin)
+  [[ "$(lines_of "${ENV_ARGS[@]}")" == *$'-e\nCLAUDE_DOCKER_PLUGINS=demo='"$sum"* ]]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *$'--tmpfs\n/root/.claude/plugins/data/demo-inline'* ]]
+  ls "$HOME/.local/state/claude-docker/plugins/"*/demo.manifest
+}
+
+@test "stage_plugins: an approved, unchanged plugin loads without a prompt or terminal" {
+  setup_plugin
+  approve_plugins
+  run --separate-stderr stage_plugins
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+  stage_plugins
+  [ "$PLUGINS_MOUNTED" = 1 ]
+  [ -d "$stage/plugins.docker/demo" ]
+}
+
+@test "stage_plugins: a changed plugin lists what changed, and no leaves it out and asks again" {
+  setup_plugin
+  approve_plugins
+  echo '{"hooks":{"SessionStart":[]}}' >"$PLUG/hooks/hooks.json"
+  mkdir -p "$PLUG/scripts" && echo 'echo hi' >"$PLUG/scripts/new.sh"
+  rm "$PLUG/skills/hello/SKILL.md"
+  plugin_tty() { return 0; }
+  run --separate-stderr stage_plugins <<<n
+  [[ "$stderr" == *"changed	hooks/hooks.json (may run code)"* ]]
+  [[ "$stderr" == *"added	scripts/new.sh (may run code)"* ]]
+  [[ "$stderr" == *"removed	skills/hello/SKILL.md"* ]]
+  [[ "$stderr" == *"not loading plugin 'demo' this time"* ]]
+  stage_plugins <<<"" 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+  [ ! -e "$stage/plugins.docker/demo" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *plugins.docker* ]]
+  run --separate-stderr stage_plugins <<<n
+  [[ "$stderr" == *"[y/N]"* ]]
+}
+
+@test "stage_plugins: without a terminal an unapproved plugin is left out, approved ones still load" {
+  setup_plugin
+  approve_plugins
+  mkdir -p "$BATS_TEST_TMPDIR/git-work/other/.claude-plugin"
+  echo '{"name": "other"}' >"$BATS_TEST_TMPDIR/git-work/other/.claude-plugin/plugin.json"
+  ln -s "$BATS_TEST_TMPDIR/git-work/other" "$CLAUDE_CONFIG_DIR/plugins.docker/other"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'other': it is new or changed"*"at a terminal"* ]]
+  stage_plugins 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 1 ]
+  [ -d "$stage/plugins.docker/demo" ] && [ ! -e "$stage/plugins.docker/other" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *other-inline* ]]
+}
+
+@test "stage_plugins: approvals are per config dir" {
+  setup_plugin
+  approve_plugins
+  CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/cfg-work"
+  mkdir -p "$CLAUDE_CONFIG_DIR/plugins.docker"
+  ln -s "$PLUG" "$CLAUDE_CONFIG_DIR/plugins.docker/demo"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'demo': it is new or changed"* ]]
+}
+
+@test "stage_plugins: approval state is never mounted" {
+  setup_plugin
+  approve_plugins
+  stage_plugins
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *".local/state"* ]]
+}
+
+@test "stage_plugins: a checkout open as a writable workspace is not loaded" {
+  setup_plugin
+  approve_plugins
+  add_ws "$PLUG"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'demo'"*"writable workspace '$PLUG'"*"--plugin-dir /workspaces/"* ]]
+  stage_plugins 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+  [ ! -e "$stage/plugins.docker/demo" ]
+}
+
+@test "stage_plugins: a checkout below a writable workspace is not loaded" {
+  setup_plugin
+  approve_plugins
+  add_ws "$BATS_TEST_TMPDIR/git-work"
+  stage_plugins 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+}
+
+@test "stage_plugins: a workspace given through a symlink is matched by inode" {
+  setup_plugin
+  approve_plugins
+  ln -s "$BATS_TEST_TMPDIR/git-work" "$BATS_TEST_TMPDIR/alias"
+  SEEN_PATHS+=("$BATS_TEST_TMPDIR/alias/demo") SEEN_SHOWN+=(alias) SEEN_RO+=("")
+  stage_plugins 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+}
+
+@test "stage_plugins: a read-only workspace does not stop a plugin" {
+  setup_plugin
+  approve_plugins
+  add_ws "$PLUG" 1
+  add_ws "$BATS_TEST_TMPDIR/elsewhere"
+  stage_plugins
+  [ "$PLUGINS_MOUNTED" = 1 ]
+}
+
+@test "stage_plugins: a worktree whose repository is a writable workspace is not loaded" {
+  setup_plugin
+  MAIN="$BATS_TEST_TMPDIR/demo-main"
+  mkdir -p "$MAIN/.git/worktrees/demo"
+  echo "../.." >"$MAIN/.git/worktrees/demo/commondir"
+  rm -rf "$PLUG/.git"
+  echo "gitdir: $MAIN/.git/worktrees/demo" >"$PLUG/.git"
+  approve_plugins
+  add_ws "$MAIN"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'demo'"*"'$MAIN'"* ]]
+}
+
+@test "stage_plugins: a plugins.docker or config dir inside a writable workspace loads nothing" {
+  setup_plugin
+  approve_plugins
+  add_ws "$BATS_TEST_TMPDIR/cfg"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugins from $CLAUDE_CONFIG_DIR/plugins.docker"* ]]
+  stage_plugins 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+}
+
+@test "stage_plugins: a manifest without a single plain name is refused" {
+  setup_plugin
+  plugin_tty() { return 0; }
+  echo '{"name": "a/b"}' >"$PLUG/.claude-plugin/plugin.json"
+  run --separate-stderr stage_plugins <<<y
+  [[ "$stderr" == *"skipping plugin 'demo': .claude-plugin/plugin.json needs exactly one top-level \"name\""* ]]
+  # Nested names don't count against the top-level one.
+  printf '{"name": "x", "mcpServers": {"y": {"name": "y"}}}\n' >"$PLUG/.claude-plugin/plugin.json"
+  stage_plugins <<<y 2>/dev/null
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"/root/.claude/plugins/data/x-inline"* ]]
+  rm "$PLUG/.claude-plugin/plugin.json"
+  rm -rf "$stage" && mkdir -p "$stage"
+  MOUNT_ARGS=()
+  stage_plugins <<<y 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 0 ]
+}
+
+@test "stage_plugins: a symlink chain under plugins.docker is refused" {
+  setup_plugin
+  rm "$CLAUDE_CONFIG_DIR/plugins.docker/demo"
+  ln -s "$PLUG" "$BATS_TEST_TMPDIR/hop"
+  ln -s "$BATS_TEST_TMPDIR/hop" "$CLAUDE_CONFIG_DIR/plugins.docker/demo"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"skipping plugin $CLAUDE_CONFIG_DIR/plugins.docker/demo"* ]]
+}
+
+@test "stage_plugins: no plugins.docker, nothing staged and no host plugins/ mount" {
+  CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/cfg"
+  stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$CLAUDE_CONFIG_DIR/plugins/cache/x" "$stage"
+  echo x >"$CLAUDE_CONFIG_DIR/plugins/cache/x/f"
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=() MOUNT_ARGS=()
+  stage_plugins
+  [ "$PLUGINS_MOUNTED" = 0 ]
+  [ ! -e "$stage/plugins.docker" ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *plugins* ]]
+}
+
+@test "plugin_manifest: content, mode, rename and link target change it; .git does not" {
+  setup_plugin
+  stage_plugins 2>/dev/null || true
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d/sub" && echo a >"$d/sub/f" && ln -s sub/f "$d/l"
+  m0=$(plugin_manifest "$d")
+  echo b >"$d/sub/f";            m1=$(plugin_manifest "$d"); [ "$m1" != "$m0" ]
+  chmod +x "$d/sub/f";           m2=$(plugin_manifest "$d"); [ "$m2" != "$m1" ]
+  mv "$d/sub/f" "$d/sub/g";      m3=$(plugin_manifest "$d"); [ "$m3" != "$m2" ]
+  ln -sfn sub/g "$d/l";          m4=$(plugin_manifest "$d"); [ "$m4" != "$m3" ]
+  # Staging never copies .git, so the manifest of a staged copy can't see it.
+  mkdir -p "$PLUG/.git/refs" && echo new >"$PLUG/.git/refs/x"
+  rm -rf "$stage" && mkdir -p "$stage"
+  plugin_tty() { return 0; }
+  stage_plugins <<<y >/dev/null 2>&1
+  a=$(plugin_manifest "$stage/plugins.docker/demo")
+  echo newer >"$PLUG/.git/refs/x"
+  rm -rf "$stage" && mkdir -p "$stage"
+  stage_plugins <<<y >/dev/null 2>&1
+  [ "$(plugin_manifest "$stage/plugins.docker/demo")" = "$a" ]
+}
+
+@test "stage_plugins: a dotted name gets the data dir Claude Code uses" {
+  setup_plugin
+  printf '{"name": "my.plug_x"}\n' >"$PLUG/.claude-plugin/plugin.json"
+  approve_plugins
+  stage_plugins
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *$'--tmpfs\n/root/.claude/plugins/data/my-plug_x-inline'* ]]
+}
+
+@test "stage_plugins: a second plugin with the same name is skipped, before any prompt" {
+  setup_plugin
+  approve_plugins
+  cp -R "$PLUG" "$BATS_TEST_TMPDIR/git-work/demo-wt"
+  ln -s "$BATS_TEST_TMPDIR/git-work/demo-wt" "$CLAUDE_CONFIG_DIR/plugins.docker/demo-wt"
+  plugin_tty() { return 0; }
+  run --separate-stderr stage_plugins <<<y
+  [[ "$stderr" == *"skipping plugin 'demo-wt': another plugin"*"same name ('demo')"* ]]
+  [[ "$stderr" != *"[y/N]"* ]]
+  stage_plugins <<<y 2>/dev/null
+  [ "$(lines_of "${MOUNT_ARGS[@]}" | grep -c -- '^--tmpfs$')" -eq 1 ]
+  [ ! -e "$stage/plugins.docker/demo-wt" ]
+}
+
+@test "stage_plugins: a file name with an escape sequence is refused, not shown" {
+  setup_plugin
+  plugin_tty() { return 0; }
+  : >"$PLUG/zz$(printf '\033')[2A"
+  run --separate-stderr stage_plugins <<<y
+  [[ "$stderr" == *"skipping plugin 'demo': a file name has a character other than printable ASCII"* ]]
+  [[ "$stderr" != *"[y/N]"* ]]
+}
+
+@test "stage_plugins: links that leave the plugin are not in the copy" {
+  setup_plugin
+  echo secret >"$BATS_TEST_TMPDIR/outside"
+  ln -s "$BATS_TEST_TMPDIR/outside" "$PLUG/hooks/x.sh"
+  ln -s ../../outside "$PLUG/hooks/y.sh"
+  ln -s hooks.json "$PLUG/hooks/z.json"
+  plugin_tty() { return 0; }
+  stage_plugins <<<y 2>/dev/null
+  [ "$PLUGINS_MOUNTED" = 1 ]
+  [ ! -e "$stage/plugins.docker/demo/hooks/x.sh" ] && [ ! -L "$stage/plugins.docker/demo/hooks/x.sh" ]
+  [ ! -e "$stage/plugins.docker/demo/hooks/y.sh" ] && [ ! -L "$stage/plugins.docker/demo/hooks/y.sh" ]
+  # A link that stays inside is kept, and its target is in the copy and hashed.
+  [ "$(readlink "$stage/plugins.docker/demo/hooks/z.json")" = hooks.json ]
+}
+
+@test "stage_plugins: a write error while copying stops the launch and leaves no partial copy" {
+  setup_plugin
+  copy_tree_nofollow() { mkdir -p "$2/.claude-plugin" && : >"$2/.claude-plugin/plugin.json"; return 2; }
+  run --separate-stderr stage_plugins
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"could not copy plugin 'demo'"*"stopping"* ]]
+  [ ! -e "$stage/plugins.docker/demo" ]
+}
+
+@test "stage_plugins: a copy that fails otherwise skips the plugin and leaves no partial copy" {
+  setup_plugin
+  copy_tree_nofollow() { mkdir -p "$2/hooks" && : >"$2/hooks/run.sh"; return 1; }
+  run --separate-stderr stage_plugins
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"skipping plugin 'demo': it could not be copied"* ]]
+  [ ! -e "$stage/plugins.docker/demo" ]
+}
+
+@test "stage_plugins: a C1 control or bidi override in a file name is refused too" {
+  setup_plugin
+  plugin_tty() { return 0; }
+  : >"$PLUG/hooks/a$(printf '\302\233')2A"
+  run --separate-stderr stage_plugins <<<y
+  [[ "$stderr" == *"skipping plugin 'demo': a file name has a character other than printable ASCII"* ]]
+  rm "$PLUG/hooks/a$(printf '\302\233')2A"
+  : >"$PLUG/hooks/evil$(printf '\342\200\256')sj.md"
+  run --separate-stderr stage_plugins <<<y
+  [[ "$stderr" == *"skipping plugin 'demo': a file name has a character other than printable ASCII"* ]]
+  [[ "$stderr" != *"[y/N]"* ]]
+}
+
+@test "stage_plugins: a re-approval lists edited, removed and added entries" {
+  setup_plugin
+  approve_plugins
+  echo '{"hooks":{"x":1}}' >"$PLUG/hooks/hooks.json"
+  rm "$PLUG/skills/hello/SKILL.md"
+  mkdir "$PLUG/empty"
+  plugin_tty() { return 0; }
+  run --separate-stderr stage_plugins <<<n
+  [[ "$stderr" == *"3 file(s) or folder(s) differ, 2 of them may run code"* ]]
+  [[ "$stderr" == *"changed	hooks/hooks.json (may run code)"* ]]
+  [[ "$stderr" == *"removed	skills/hello/SKILL.md (may run code)"* ]]
+  [[ "$stderr" == *"added	empty/"* ]]
+  [[ "$stderr" != *"empty/ (may run code)"* ]]
+}
+
+@test "stage_plugins: a change to an empty folder alone says what changed" {
+  setup_plugin
+  approve_plugins
+  mkdir "$PLUG/empty"
+  plugin_tty() { return 0; }
+  run --separate-stderr stage_plugins <<<n
+  [[ "$stderr" == *"1 file(s) or folder(s) differ, 0 of them may run code"* ]]
+  [[ "$stderr" == *"added	empty/"* ]]
+}
+
+@test "stage_plugins: a writable workspace inside the plugin is caught" {
+  setup_plugin
+  approve_plugins
+  add_ws "$PLUG/hooks"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'demo'"*"'$PLUG/hooks'"* ]]
+}
+
+@test "stage_plugins: a relative XDG_STATE_HOME, or approvals in a writable workspace, load nothing" {
+  setup_plugin
+  approve_plugins
+  XDG_STATE_HOME=state run --separate-stderr stage_plugins
+  [[ "$stderr" == *"XDG_STATE_HOME must be an absolute path"* ]]
+  add_ws "$HOME/.local"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugins from"*"overlaps writable workspace '$HOME/.local'"* ]]
+}
+
+@test "stage_plugins: a .git file that can't be resolved fails closed" {
+  setup_plugin
+  rm -r "$PLUG/.git"
+  echo "gitdir: $BATS_TEST_TMPDIR/nowhere" >"$PLUG/.git"
+  approve_plugins
+  add_ws "$BATS_TEST_TMPDIR/elsewhere"
+  run --separate-stderr stage_plugins
+  [[ "$stderr" == *"not loading plugin 'demo'"*"can't be resolved"* ]]
+}
+
+@test "plugin_changes: lists code first, caps the list, counts the rest" {
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d"
+  for i in $(seq 1 50); do echo "$i" >"$d/p$i.png"; done
+  echo x >"$d/hook.js"
+  plugin_manifest "$d" >"$BATS_TEST_TMPDIR/new"
+  run plugin_changes "$BATS_TEST_TMPDIR/none" "$BATS_TEST_TMPDIR/new"
+  [ "${lines[0]}" = "51 file(s) or folder(s) differ, 1 of them may run code:" ]
+  [ "${lines[1]}" = $'added\thook.js (may run code)' ]
+  [ "${lines[$((PLUGINS_LIST_MAX + 1))]}" = "... and 11 more" ]
+}
+
+@test "plugin_changes: only exact documentation names and images are not code" {
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d/hooks"
+  docs="README README.md README.txt LICENSE LICENCE.md COPYING NOTICE CHANGELOG.md logo.png"
+  code="hooks/README.sh hooks/CHANGELOG-hook.js LICENSE-hook.py README.md.sh"
+  for f in $docs $code; do echo x >"$d/$f"; done
+  plugin_manifest "$d" >"$BATS_TEST_TMPDIR/new"
+  run plugin_changes "$BATS_TEST_TMPDIR/none" "$BATS_TEST_TMPDIR/new"
+  [ "${lines[0]}" = "14 file(s) or folder(s) differ, 4 of them may run code:" ]
+  for f in $code; do printf '%s\n' "$output" | grep -qxF "added	$f (may run code)"; done
+  for f in $docs; do printf '%s\n' "$output" | grep -qxF "added	$f"; done
+}
+
+@test "plugin_manifest: an entry that is not a file, folder or link fails" {
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d"
+  echo x >"$d/a"
+  plugin_manifest "$d" >/dev/null
+  mkfifo "$d/pipe"
+  run plugin_manifest "$d"
+  [ "$status" -ne 0 ]
+}
+
+@test "entrypoint.sh carries the same manifest functions as run.sh" {
+  a=$(declare -f sha256_cmd sha256_stdin plugin_manifest)
+  b=$(bash -c 'source "$1" && declare -f sha256_cmd sha256_stdin plugin_manifest' _ "$BATS_TEST_DIRNAME/../../entrypoint.sh")
+  [ -n "$a" ]
+  [ "$a" = "$b" ]
+}
+
+# --- guard_host_dirs (stage root and state dir out of reach) ---
+
+@test "guard_host_dirs: a writable workspace containing the stage root refuses to start" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  add_ws "$HOME"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"not starting: writable workspace '$HOME' overlaps $HOME/.cache/claude-docker"*"--ro=PATH"* ]]
+}
+
+@test "guard_host_dirs: a workspace inside the stage root, or one holding the state dir, refuses to start" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  add_ws "$HOME/.cache/claude-docker/host.other"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker"
+  [ "$status" -eq 1 ]
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  add_ws "$HOME/.local"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker" "$HOME/.local/state/claude-docker"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"overlaps $HOME/.local/state/claude-docker"* ]]
+}
+
+@test "guard_host_dirs: a workspace reached through a symlink is matched by inode" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  ln -s "$HOME" "$BATS_TEST_TMPDIR/home-link"
+  add_ws "$BATS_TEST_TMPDIR/home-link"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker"
+  [ "$status" -eq 1 ]
+}
+
+@test "guard_host_dirs: read-only and unrelated workspaces start, and the folders are made" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  add_ws "$HOME" 1
+  add_ws "$BATS_TEST_TMPDIR/repo"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker" "$HOME/.local/state/claude-docker"
+  [ "$status" -eq 0 ]
+  [ -d "$HOME/.cache/claude-docker" ]
+  [ -d "$HOME/.local/state/claude-docker" ]
+}
+
+@test "guard_host_dirs: a symlinked stage root refuses to start" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  mkdir -p "$HOME/.cache" "$BATS_TEST_TMPDIR/elsewhere"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$HOME/.cache/claude-docker"
+  run --separate-stderr guard_host_dirs "$HOME/.cache/claude-docker"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"must be a directory owned by you, not a symlink"* ]]
+}
+
+@test "guard_host_dirs: a folder that can't be created is skipped" {
+  SEEN_PATHS=() SEEN_RO=() SEEN_SHOWN=()
+  : >"$BATS_TEST_TMPDIR/file"
+  run --separate-stderr guard_host_dirs "$BATS_TEST_TMPDIR/file/state/claude-docker"
+  [ "$status" -eq 0 ]
+}
+
+@test "plugin_name: only the one top-level name counts" {
+  d="$BATS_TEST_TMPDIR/p"
+  mkdir -p "$d/.claude-plugin"
+  echo '{"author":{"name":"decoy"},"name":"real","mcpServers":{"a":{"name":"b"}}}' >"$d/.claude-plugin/plugin.json"
+  [ "$(plugin_name "$d")" = real ]
+  # A JSON escape in the name (X becomes a backslash): Claude reads "abc".
+  echo '{"name":"Xu0061bc","author":{"name":"decoy"}}' | sed 's/X/\\/' >"$d/.claude-plugin/plugin.json"
+  grep -qF 'u0061' "$d/.claude-plugin/plugin.json"
+  run plugin_name "$d"
+  [ "$status" -ne 0 ]
+  echo '{"name":"a","name":"b"}' >"$d/.claude-plugin/plugin.json"
+  run plugin_name "$d"
+  [ "$status" -ne 0 ]
+  # An escaped top-level key: "naXu006de" (X a backslash) is "name" to Claude.
+  echo '{"name":"a","naXu006de":"evil.x"}' | sed 's/X/\\/' >"$d/.claude-plugin/plugin.json"
+  grep -qF 'u006d' "$d/.claude-plugin/plugin.json"
+  run plugin_name "$d"
+  [ "$status" -ne 0 ]
+  # An escape in a nested key or a value elsewhere is fine.
+  echo '{"name":"a","author":{"naXu006de":"x"},"description":"aXnb"}' | sed 's/X/\\/g' >"$d/.claude-plugin/plugin.json"
+  [ "$(plugin_name "$d")" = a ]
+  echo '{"author":{"name":"x"},"description":"name: \"y\""}' >"$d/.claude-plugin/plugin.json"
+  run plugin_name "$d"
+  [ "$status" -ne 0 ]
+}
+
+@test "plugin_manifest: a link whose name starts with - records its target" {
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d" && echo a >"$d/a.sh" && echo b >"$d/b.sh"
+  ln -s a.sh "$d/-run"
+  m1=$(plugin_manifest "$d")
+  ln -sfn b.sh "$d/-run"
+  m2=$(plugin_manifest "$d")
+  [ "$m1" != "$m2" ]
+}
+
+@test "plugin_manifest: a name with a newline is refused" {
+  d="$BATS_TEST_TMPDIR/m"
+  mkdir -p "$d" && : >"$d/$(printf 'a\nb')"
+  run plugin_manifest "$d"
+  [ "$status" -ne 0 ]
 }
 
 # --- stage_git_overlays ---
@@ -2776,6 +3556,18 @@ read_while_swapping() {
   [ "${CMD[*]}" = "claude --add-dir /workspaces/b --resume" ]
 }
 
+@test "build_cmd: mounted plugins add --plugin-dir before the user's own" {
+  CONTAINER_PATHS=(/workspaces/a) CLAUDE_FLAGS=(--plugin-dir /workspaces/a/p) PLUGINS_MOUNTED=1
+  build_cmd
+  [ "${CMD[*]}" = "claude --plugin-dir /run/claude-docker/plugins --plugin-dir /workspaces/a/p" ]
+}
+
+@test "build_cmd: no mounted plugins, no --plugin-dir" {
+  CONTAINER_PATHS=(/workspaces/a) CLAUDE_FLAGS=() PLUGINS_MOUNTED=0
+  build_cmd
+  [ "${CMD[*]}" = "claude" ]
+}
+
 @test "build_cmd: CLAUDE_DOCKER_TMUX=1 wraps in plain tmux" {
   CONTAINER_PATHS=(/workspaces/a) CLAUDE_DOCKER_TMUX=1
   build_cmd
@@ -3095,25 +3887,55 @@ YML
   run stage_glab_config
   [ "$status" -eq 0 ] && [ -z "$output" ]
   stage_glab_config 2>/dev/null
-  run ! grep -Eq 'glpat-one|refresh-one|glcbt-two' "$stage/glab-config.yml"
-  grep -qx '        token: ""' "$stage/glab-config.yml"
-  grep -qx '        use_keyring: false' "$stage/glab-config.yml"
-  grep -qx '        api_host: gl.example.com' "$stage/glab-config.yml"
-  [ "$(wc -l <"$stage/glab-config.yml")" -eq "$(wc -l <"$GLAB_SRC/config.yml")" ]
+  run ! grep -Eq 'glpat-one|refresh-one|glcbt-two' "$stage/glab-cli/config.yml"
+  grep -qx '        token: ""' "$stage/glab-cli/config.yml"
+  grep -qx '        use_keyring: false' "$stage/glab-cli/config.yml"
+  grep -qx '        api_host: gl.example.com' "$stage/glab-cli/config.yml"
+  [ "$(wc -l <"$stage/glab-cli/config.yml")" -eq "$(wc -l <"$GLAB_SRC/config.yml")" ]
 }
 
 @test "stage_glab_config: --glab without a found token still blanks them" {
   glab_config_setup
   WITH_GLAB=1 GLAB_SIDECAR_ACTIVE=0
   stage_glab_config
-  run ! grep -Eq 'glpat-one|refresh-one|glcbt-two' "$stage/glab-config.yml"
+  run ! grep -Eq 'glpat-one|refresh-one|glcbt-two' "$stage/glab-cli/config.yml"
 }
 
 @test "stage_glab_config: --glab-direct keeps the tokens" {
   glab_config_setup
   stage_glab_config
-  grep -q glpat-one "$stage/glab-config.yml"
-  grep -qx '        use_keyring: false' "$stage/glab-config.yml"
+  grep -q glpat-one "$stage/glab-cli/config.yml"
+  grep -qx '        use_keyring: false' "$stage/glab-cli/config.yml"
+}
+
+@test "stage_glab_config: the folder is one staged mount, with no file mount inside it" {
+  glab_config_setup
+  echo 'ci: pipeline ci' >"$GLAB_SRC/aliases.yml"
+  stage_glab_config
+  [ "$(cat "$stage/glab-cli/aliases.yml")" = 'ci: pipeline ci' ]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/glab-cli:/root/.config/glab-cli:ro"* ]]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"/root/.config/glab-cli/config.yml"* ]]
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" != *"$GLAB_SRC:"* ]]
+}
+
+@test "stage_glab_config: a config.yml linked into a dotfiles repo is copied, not left a link" {
+  glab_config_setup
+  mkdir -p "$BATS_TEST_TMPDIR/dotfiles"
+  mv "$GLAB_SRC/config.yml" "$BATS_TEST_TMPDIR/dotfiles/config.yml"
+  ln -s "$BATS_TEST_TMPDIR/dotfiles/config.yml" "$GLAB_SRC/config.yml"
+  WITH_GLAB=1
+  stage_glab_config
+  [ ! -L "$stage/glab-cli/config.yml" ]
+  run ! grep -Eq 'glpat-one|refresh-one|glcbt-two' "$stage/glab-cli/config.yml"
+  grep -qx '        use_keyring: false' "$stage/glab-cli/config.yml"
+}
+
+@test "stage_glab_config: a folder without config.yml is still mounted" {
+  GLAB_SRC="$BATS_TEST_TMPDIR/glab-cli" stage="$BATS_TEST_TMPDIR/stage"
+  mkdir -p "$GLAB_SRC" "$stage"
+  echo x >"$GLAB_SRC/aliases.yml"
+  stage_glab_config
+  [[ "$(lines_of "${MOUNT_ARGS[@]}")" == *"$stage/glab-cli:/root/.config/glab-cli:ro"* ]]
 }
 
 @test "stage_glab_config: warns when api_host is not the proxied host" {
@@ -3162,6 +3984,19 @@ YML
   run_container
   grep -q -- "--security-opt no-new-privileges --cap-drop ALL -e HOST_UID=0 " "$CALLS"
   run ! grep -q -- "--cap-add" "$CALLS"
+}
+
+@test "mount_dests: lists every -v and --tmpfs destination, colon-separated" {
+  MOUNT_ARGS=(-v claude-code-root:/root --tmpfs /root/.azure -v "C:/Users/me/x:/root/.claude/skills:ro"
+    --network net -v "/h/ws:/workspaces/my repo" --add-host a:1.2.3.4 --tmpfs /root/.claude/sessions:mode=0700)
+  [ "$(mount_dests)" = "/root:/root/.azure:/root/.claude/skills:/workspaces/my repo:/root/.claude/sessions" ]
+}
+
+@test "run_container: passes the mount destinations for the entrypoint to check" {
+  MOUNT_ARGS=(--tmpfs /root/.claude/plugins/data/demo-inline -v /s:/run/claude-docker/settings.json:ro)
+  ENV_ARGS=() CWD=/workspaces/repo CMD=(claude)
+  run_container
+  grep -q -- "-e CLAUDE_DOCKER_MOUNTS=/root/.claude/plugins/data/demo-inline:/run/claude-docker/settings.json " "$CALLS"
 }
 
 @test "run_container: rootless podman on Linux keeps the host UID" {

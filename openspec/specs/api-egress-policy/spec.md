@@ -26,7 +26,7 @@ When `--egress-lock` is passed and the auth-proxy sidecar is active (for `--gh`,
 
 ### Requirement: Fail-closed lifecycle
 
-The internal network, the outbound network and the proxy sidecar SHALL be named per session (`claude-egress-<id>`, `claude-egress-out-<id>`, `claude-egress-proxy-<id>`) and removed by the EXIT trap, which SHALL be installed before any of them is created. Failure to build the proxy image, to create either network, to start the proxy, or to detect it accepting connections within 15 seconds, or the proxy exiting during startup, SHALL abort the session before the agent container starts. It SHALL never fall back to unfiltered egress. The startup prune SHALL remove stopped `claude-egress-proxy-*` containers and unused `claude-egress-*` networks.
+The internal network, the outbound network and the proxy sidecar SHALL be named per session (`claude-egress-<id>`, `claude-egress-out-<id>`, `claude-egress-proxy-<id>`) and removed by the EXIT trap, which SHALL be installed before any of them is created. Failure to build the proxy image, to create either network, to start the proxy, or to detect it accepting connections within 15 seconds, or the proxy exiting during startup, SHALL abort the session before the agent container starts. It SHALL never fall back to unfiltered egress.
 
 #### Scenario: Proxy fails to start
 
@@ -662,3 +662,51 @@ Under `--egress-allowlist`, `run.sh` SHALL write the generated squid config to `
 - **GIVEN** an `--egress-allowlist` session whose engine can't return the proxy's log
 - **WHEN** the session exits
 - **THEN** the `.conf` file is still present
+
+### Requirement: Orphaned egress proxies are reaped
+
+The startup prune SHALL remove a running `claude-egress-proxy-*` container under the auth-proxy sidecar's orphan rule, after saving its log to the egress log directory under its session's base name. A proxy whose log can't be saved SHALL be kept.
+
+#### Scenario: Proxy of a killed session is removed
+
+- **GIVEN** a running `claude-egress-proxy-<id>` whose `run.sh` on this host was killed and whose agent container is gone
+- **WHEN** `run.sh` starts
+- **THEN** its log is saved as `<start>-<id>.log` in the egress log directory
+- **AND** that proxy is removed
+
+### Requirement: An egress proxy exit during the session is reported
+
+While the agent container runs, an exit of the `--egress-lock` proxy SHALL be reported on stderr. When the session ends with the proxy stopped, its exit code and last log lines SHALL be printed before the proxy is removed.
+
+#### Scenario: Proxy crash is reported
+
+- **GIVEN** an `--egress-lock` session whose proxy exits mid-session
+- **WHEN** the proxy stops
+- **THEN** the terminal shows that the egress proxy stopped and outbound connections now fail
+
+### Requirement: A stopped egress proxy is kept while its session is open
+
+The startup prune SHALL remove unused `claude-egress-*` networks. It SHALL remove a stopped `claude-egress-proxy-*` container only when no container other than a session sidecar is attached to its networks, and SHALL keep it when that cannot be determined. A labelled proxy's log SHALL be saved first, as for an orphaned proxy; one whose log can't be saved SHALL be kept.
+
+#### Scenario: Crashed proxy of an open session is kept
+
+- **GIVEN** a stopped `claude-egress-proxy-<id>` whose agent container is still attached to its network
+- **WHEN** another `run.sh` starts
+- **THEN** that proxy is kept, and its log is saved when its own session ends
+
+#### Scenario: Stopped proxy of an ended session is removed
+
+- **GIVEN** a stopped `claude-egress-proxy-<id>` with no agent attached, left by a host reboot
+- **WHEN** `run.sh` starts
+- **THEN** its log is saved as `<start>-<id>.log` in the egress log directory
+- **AND** that proxy is removed
+
+### Requirement: The gateway auth switch is pinned off
+
+Under `--egress-lock`, the Claude Code managed settings SHALL also set `CLAUDE_CODE_USE_GATEWAY_AUTH` to `0`. Claude Code 2.1.355 added the switch without documenting it, and it selects no backend on its own.
+
+#### Scenario: A project sets the gateway auth switch
+
+- **GIVEN** an `--egress-lock` session whose workspace `.claude/settings.json` sets `CLAUDE_CODE_USE_GATEWAY_AUTH=1` and an `ANTHROPIC_BASE_URL` of its own
+- **WHEN** Claude Code sends a model request
+- **THEN** the request goes to the session's endpoint, not to the project's host

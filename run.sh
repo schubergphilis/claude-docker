@@ -170,7 +170,8 @@ Wrapper flags:
                       Env: CLAUDE_DOCKER_HOST_PATHS=1.
   --claude-dir=PATH   Use PATH as the host Claude config dir instead of
                       ~/.claude. Affects agents, commands, skills, themes,
-                      CLAUDE.md, and statusline. Env: CLAUDE_DOCKER_CONFIG_DIR.
+                      plugins.docker, CLAUDE.md, and statusline.
+                      Env: CLAUDE_DOCKER_CONFIG_DIR.
 
 Separator:
   --                  Ends wrapper-flag parsing. Everything after is passed
@@ -228,7 +229,8 @@ Environment:
                            flag has no =FILE. Read only under --egress-allowlist.
   XDG_STATE_HOME           --egress-lock logs are saved under
                            $XDG_STATE_HOME/claude-docker/egress (default
-                           ~/.local/state/claude-docker/egress).
+                           ~/.local/state/claude-docker/egress), and
+                           plugin approvals under .../claude-docker/plugins.
 
 Credentials are off by default; combine opt-ins as needed:
   claude-docker --aws --gh ~/repo
@@ -243,6 +245,13 @@ Signing, credential helpers, and hooks are NOT forwarded.
 If <config-dir>/settings.docker.json exists it is copied to settings.json in
 the container at startup — writable in-session, re-seeded from the host file
 on every run; the regular settings.json is never forwarded automatically.
+
+Each plugin in <config-dir>/plugins.docker/ (a directory, or one symlink to a
+checkout) is copied read-only into the container and loaded with
+--plugin-dir, after you approve it at a terminal prompt; a new or changed
+plugin asks again. A plugin inside a writable workspace is not loaded. A
+writable workspace that overlaps ~/.cache/claude-docker or claude-docker's
+state folder (for example ~ itself) refuses to start: open it with --ro=PATH.
 EOF
 }
 
@@ -273,6 +282,9 @@ WITH_EGRESS_LOCK=0
 WITH_EGRESS_ALLOWLIST=0
 EGRESS_ALLOWLIST_ARG=""
 CLAUDE_CONFIG_DIR="${CLAUDE_DOCKER_CONFIG_DIR:-$HOME/.claude}"
+# 1 once stage_plugins mounts at least one approved plugin; build_cmd then
+# passes --plugin-dir.
+PLUGINS_MOUNTED=0
 MOUNT_ARGS=()
 # 1 once stage_git_overlays mounts a read-only .git/config; add_claude_flags
 # then tells the agent.
@@ -589,15 +601,10 @@ validate_allowlist() {
   fi
   read_host_file "$f" "$src"
   egress_allowlist_file="$HOST_FILE_PATH"
-  if command -v sha256sum >/dev/null 2>&1; then
-    h=$(printf '%s' "$HOST_FILE_CONTENT" | sha256sum) || exit 1
-  elif command -v shasum >/dev/null 2>&1; then
-    h=$(printf '%s' "$HOST_FILE_CONTENT" | shasum -a 256) || exit 1
-  else
+  if ! egress_allowlist_sha256=$(printf '%s' "$HOST_FILE_CONTENT" | sha256_stdin); then
     echo "claude-docker: --egress-allowlist needs sha256sum or shasum to hash the allowlist for the evidence; neither is on PATH" >&2
     exit 1
   fi
-  egress_allowlist_sha256="${h%% *}"
   parse_allowlist "$egress_allowlist_file"
   if [ "$WITH_GH" = "1" ] && [ -n "${CLAUDE_DOCKER_GH_POLICY:-}" ]; then
     read_host_file "$CLAUDE_DOCKER_GH_POLICY" CLAUDE_DOCKER_GH_POLICY
@@ -813,21 +820,41 @@ select_runtime() {
   fi
 }
 
+# Seconds a running sidecar from another host (or PID namespace) must be old
+# before the prune may treat it as orphaned (see reap_orphaned_sidecars).
+ORPHAN_GRACE=1800
+
+# Which PID space this shell's $$ lives in, so a PID check is only trusted
+# from the same one. Same host name doesn't mean same PIDs: WSL2 distros and
+# Git Bash on one Windows machine all report the Windows host name. Linux
+# (WSL included): the PID namespace inode. Git Bash / MSYS / Cygwin: a hash of
+# the installation root, since each installation keeps its own PID table.
+# Elsewhere (macOS) one PID space per host: 0.
+pid_ns() {
+  local ns
+  ns=$(readlink "/proc/$$/ns/pid" 2>/dev/null) || ns=""
+  # cygpath, not a `uname -s` match: MSYS2 names that after $MSYSTEM
+  # (UCRT64_NT-…, CLANGARM64_NT-…), and only MSYS and Cygwin ship cygpath.
+  if [ -z "$ns" ] && command -v cygpath >/dev/null 2>&1; then
+    ns=$(cygpath -m / 2>/dev/null | cksum) || ns=""
+  fi
+  ns=${ns//[!0-9]/}
+  printf '%s' "${ns:-0}"
+}
+
 prune_stale_auth_proxy() {
   local stale_prefix stale_cid stale_nid
   # Best-effort prune of auth-proxy resources stranded by a prior run.sh that
   # died before its EXIT trap could run — the trap installed below (right after
   # this session's own stage dir exists) is the primary teardown path; this is
-  # only insurance. Containers: STOPPED states only (exited/created/dead) — a
-  # running claude-auth-proxy-* almost certainly belongs to a concurrent live
-  # session, and `rm -f` would sever its access mid-flight, so running
-  # strays (hard-killed run.sh whose sidecar lives on) are deliberately left
-  # for manual cleanup; the name prefix makes them easy to spot. Networks:
-  # removal of an in-use network fails and is swallowed, so live sessions are
-  # safe; an empty network belonging to a session inside its create→sidecar-run
-  # window can race and lose, which fails that session closed with a clear
-  # error — rare, safe, retry succeeds. Every failure here is swallowed: a
-  # stale resource that resists removal must never abort this run.
+  # only insurance. Containers: stopped ones (exited/created/dead) go once no
+  # agent is attached (remove_stopped_sidecar); running ones only when
+  # reap_orphaned_sidecars can tell their session is gone. Networks: removal of an in-use network fails and is
+  # swallowed, so live sessions are safe; an empty network belonging to a
+  # session inside its create→sidecar-run window can race and lose, which fails
+  # that session closed with a clear error — rare, safe, retry succeeds. Every
+  # failure here is swallowed: a stale resource that resists removal must never
+  # abort this run.
   # claude-gh-* is the pre-rename prefix (the sidecar served only --gh then);
   # swept too so strays from an older version still get cleaned up. The
   # --egress-lock proxy (claude-egress-proxy-*, claude-egress-* networks)
@@ -837,13 +864,132 @@ prune_stale_auth_proxy() {
         --filter "status=exited" --filter "status=created" --filter "status=dead" \
         2>/dev/null | while IFS= read -r stale_cid; do
       [ -z "$stale_cid" ] && continue
-      "$RUNTIME" rm -f "$stale_cid" >/dev/null 2>&1 || true
+      remove_stopped_sidecar "$stale_cid" || true
     done || true
+    reap_orphaned_sidecars "$stale_prefix" || true
     "$RUNTIME" network ls -q --filter "name=^$stale_prefix-" 2>/dev/null | while IFS= read -r stale_nid; do
       [ -z "$stale_nid" ] && continue
       "$RUNTIME" network rm "$stale_nid" >/dev/null 2>&1 || true
     done || true
   done
+}
+
+# Succeed when a container other than a session sidecar is attached to one of
+# networks $@, or when that can't be told: either way the session may be live.
+sidecar_in_use() {
+  local net names n
+  for net in "$@"; do
+    names=$("$RUNTIME" ps -a --filter "network=$net" --format '{{.Names}}' 2>/dev/null) || return 0
+    for n in $names; do
+      case "$n" in
+        claude-auth-proxy-*|claude-gh-proxy-*|claude-egress-proxy-*) ;;
+        *) return 0 ;;
+      esac
+    done
+  done
+  return 1
+}
+
+# Inspect sidecar $1 as name|started|owner|log label|networks. |-separated: a
+# missing label leaves its field empty instead of shifting the rest.
+# shellcheck disable=SC2016  # Go template, not shell
+sidecar_info() {
+  "$RUNTIME" inspect --format '{{.Name}}|{{index .Config.Labels "claude-docker.started"}}|{{index .Config.Labels "claude-docker.owner"}}|{{index .Config.Labels "claude-docker.log"}}|{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$1" 2>/dev/null
+}
+
+# Remove stopped sidecar $1 unless its session may still be open (#317 review).
+# A sidecar that crashed mid-session is stopped while its agent is still
+# attached; removing it would lose the crash report and, for an egress proxy,
+# the session's log. The owner PID is not used: a stopped container outlives
+# reboots, after which PIDs are reused. A labelled egress proxy's log is saved
+# first, as for a running orphan; one whose log can't be saved is kept.
+remove_stopped_sidecar() {
+  local cid="$1" info name started owner log nets
+  info=$(sidecar_info "$cid") || return 0
+  IFS='|' read -r name started owner log nets <<<"$info"
+  name=${name#/}
+  # shellcheck disable=SC2086  # nets is a space-separated list
+  [ -z "$nets" ] || ! sidecar_in_use $nets || return 0
+  case "$name" in
+    claude-egress-proxy-*) [ -z "$log" ] || save_orphan_egress_log "$cid" "$name" "$log" || return 0 ;;
+  esac
+  "$RUNTIME" rm -f "$cid" >/dev/null 2>&1 || true
+}
+
+# Remove running <prefix>-proxy-* sidecars whose session is gone (#9). A
+# hard-killed run.sh never runs its EXIT trap, and its auth-proxy sidecar
+# would otherwise hold the real credentials indefinitely. Age alone is no
+# signal (sessions run for days), and neither is attachment alone: the agent
+# joins the network last, after image pulls and the egress image build. So a
+# sidecar goes only when
+#   - nothing but session sidecars is attached to any of its networks, and
+#   - the run.sh that started it (claude-docker.owner=<host>:<pid ns>:<pid>)
+#     shares this host and PID namespace and is no longer running, or, owned
+#     from elsewhere, it started (claude-docker.started) over ORPHAN_GRACE ago.
+# Unlabelled sidecars (older versions) are left alone. Any lookup that fails
+# keeps the sidecar: a wrong removal cuts a live session off mid-flight. An
+# egress proxy's log is the session's evidence: it is saved first
+# (save_orphan_egress_log), and a proxy whose log can't be saved is kept.
+reap_orphaned_sidecars() {
+  local prefix="$1" cid info name started owner log nets now here pid
+  now=$(date +%s)
+  here="$(uname -n 2>/dev/null):$(pid_ns)"
+  "$RUNTIME" ps -q --filter "name=^$prefix-proxy-" --filter "status=running" 2>/dev/null |
+    while IFS= read -r cid; do
+      [ -n "$cid" ] || continue
+      # Docker prefixes .Name with /, podman doesn't.
+      info=$(sidecar_info "$cid") || continue
+      IFS='|' read -r name started owner log nets <<<"$info"
+      name=${name#/}
+      [[ $started =~ ^[0-9]{1,10}$ ]] || continue
+      [[ $owner =~ ^[^:[:space:]]+:[0-9]+:[0-9]+$ ]] || continue
+      [ -n "$nets" ] || continue
+      # shellcheck disable=SC2086  # nets is a space-separated list
+      ! sidecar_in_use $nets || continue
+      pid="${owner##*:}"
+      if [ "${owner%:*}" = "$here" ]; then
+        # kill -0 fails with EPERM for another user's live process; ps -p
+        # still sees it.
+        if kill -0 "$pid" 2>/dev/null || ps -p "$pid" >/dev/null 2>&1; then continue; fi
+      else
+        [ $((now - started)) -gt "$ORPHAN_GRACE" ] || continue
+      fi
+      case "$name" in
+        claude-egress-proxy-*) save_orphan_egress_log "$cid" "$name" "$log" || continue ;;
+      esac
+      if "$RUNTIME" rm -f "$cid" >/dev/null 2>&1; then
+        echo "claude-docker: removed ${name:-$cid}, left running by a session whose run.sh was killed" >&2
+      fi
+    done
+}
+
+# Save the log of orphaned egress proxy $1 ($2 its name) as
+# $EGRESS_LOG_DIR/<$3>.log, the base name its session would have used
+# (claude-docker.log label; beside the .conf under --egress-allowlist). Same
+# format as egress_save_log: stdout only, squid's access log. There is no
+# .meta, which only the EXIT trap writes; an existing .log is kept and this one
+# becomes .orphan.log. Written to a temp file and renamed, so a failed copy
+# leaves nothing under the session's name. Fails, so the proxy is kept, when
+# the label is unusable or the copy fails: losing the evidence is worse than a
+# proxy that holds no secret staying up.
+save_orphan_egress_log() {
+  local cid="$1" name="$2" base="$3" old_umask tmp="" rc=0
+  [[ $base =~ ^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]+$ ]] || return 1
+  base="$EGRESS_LOG_DIR/$base"
+  [ ! -e "$base.log" ] || base="$base.orphan"
+  old_umask=$(umask)
+  umask 077
+  { mkdir -p "$EGRESS_LOG_DIR" && chmod 700 "$EGRESS_LOG_DIR" \
+    && tmp=$(mktemp "$EGRESS_LOG_DIR/.orphan.XXXXXX") \
+    && "$RUNTIME" logs "$cid" >"$tmp" 2>/dev/null \
+    && mv -f "$tmp" "$base.log"; } 2>/dev/null || rc=1
+  umask "$old_umask"
+  if [ "$rc" != 0 ]; then
+    [ -z "$tmp" ] || rm -f "$tmp"
+    echo "claude-docker: kept ${name:-$cid}, left by a session that ended without cleanup: its egress log could not be saved to $base.log" >&2
+    return 1
+  fi
+  echo "claude-docker: saved the egress log of ${name:-$cid} (its session ended without cleanup) to $base.log" >&2
 }
 
 detect_msys() {
@@ -1290,7 +1436,9 @@ egress_sidecar_port_rules() {
 # model traffic off the endpoint. The URL alone isn't enough: a project that
 # switches on another backend sends the traffic to that backend's own base
 # URL, so every backend switch is pinned off, in Claude Code's selection
-# order. tests/integration/managed-settings-precedence.sh fails when a Claude
+# order. CLAUDE_CODE_USE_GATEWAY_AUTH (new in 2.1.355, undocumented) picks no
+# backend on its own; it is pinned off too, since a project has no reason to
+# set it. tests/integration/managed-settings-precedence.sh fails when a Claude
 # Code release adds one this list lacks. Mounted read-only; the agent
 # can't replace it, and /etc/claude-code is root's. ANTHROPIC_BASE_URL has
 # passed validate_opts' URL character check, so it needs no JSON escaping.
@@ -1312,6 +1460,7 @@ gen_egress_managed_settings() {
   printf '    "no_proxy": "%s",\n' "$EGRESS_NO_PROXY"
   printf '    "NO_PROXY": "%s",\n' "$EGRESS_NO_PROXY"
   printf '    "CLAUDE_CODE_USE_GATEWAY": "0",\n'
+  printf '    "CLAUDE_CODE_USE_GATEWAY_AUTH": "0",\n'
   printf '    "CLAUDE_CODE_USE_BEDROCK": "0",\n'
   printf '    "CLAUDE_CODE_USE_FOUNDRY": "0",\n'
   printf '    "CLAUDE_CODE_USE_ANTHROPIC_AWS": "0",\n'
@@ -1362,8 +1511,10 @@ ensure_egress_image() {
 # or incomplete evidence instead of "saved". squid's startup lines are on
 # stderr, but an engine that merges the streams puts them in the .log, so both
 # are searched.
-# ponytail: a SIGKILLed run.sh never runs the trap and loses the session log;
-# bind-mount squid's access_log to the host if that matters.
+# A SIGKILLed run.sh never runs the trap; the next start saves the log of its
+# proxy, running or stopped (save_orphan_egress_log), without the .meta. A
+# proxy that is gone by then took its log with it; bind-mount squid's access_log to the
+# host if that matters.
 egress_save_log() {
   [ -n "${egress_started:-}" ] || return 0
   local base="$EGRESS_LOG_DIR/$egress_started-$proxy_sid" denied old_umask errs reason copy_rc=0
@@ -1863,7 +2014,7 @@ build_cred_mounts() {
     elif [ -d "$HOME/.config/glab-cli" ]; then
       GLAB_SRC="$HOME/.config/glab-cli"
     fi
-    [ -n "$GLAB_SRC" ] && MOUNT_ARGS+=("-v" "$(hostpath "$GLAB_SRC"):/root/.config/glab-cli:ro")
+    # Mounted by stage_glab_config, as a staged copy.
   fi
 
   # Scoped AWS mount: only non-secret config + short-lived SSO bearer cache.
@@ -2291,6 +2442,39 @@ build_flags_env() {
   fi
 }
 
+# Refuse to start when a host folder that other sessions rely on, $1 and on,
+# is within reach of this session: the stage root (each session's staged
+# config, plugins and proxy configs, mounted from there) and claude-docker's
+# state dir (plugin approvals, egress evidence). A session whose writable
+# workspace contains one, or lies inside one, could change what another
+# session loads, or approve a plugin for it; read-only stops only this
+# session's own mount from writing, not another one's. Compared by device and
+# inode (ws_overlap), so a symlink or a different letter case doesn't hide
+# it. Each folder must also be a real directory owned by the user: a link an
+# earlier session planted there would move every later stage.
+guard_host_dirs() {
+  local d ws rc
+  for d in "$@"; do
+    if [ -L "$d" ] || { [ -e "$d" ] && { [ ! -d "$d" ] || [ ! -O "$d" ]; }; }; then
+      echo "claude-docker: not starting: $d must be a directory owned by you, not a symlink; remove it and start again" >&2
+      exit 1
+    fi
+    # One that can't be created holds nothing to protect, and no session
+    # running as the user can create it either; whatever needs it says so.
+    mkdir -p "$d" 2>/dev/null || continue
+    rc=0
+    ws=$(ws_overlap "$d") || rc=$?
+    case $rc in
+      0)
+        echo "claude-docker: not starting: writable workspace $ws overlaps $d, which other claude-docker sessions load from or keep plugin approvals in, so this session could change what they run. Open a narrower folder, or open this one read-only with --ro=PATH" >&2
+        exit 1 ;;
+      2)
+        echo "claude-docker: not starting: can't resolve $d to check it against the workspaces" >&2
+        exit 1 ;;
+    esac
+  done
+}
+
 create_stage() {
   local stage_root
   # Host Claude config parity: mount host config items read-only into the container.
@@ -2303,7 +2487,10 @@ create_stage() {
   # the container. $TMPDIR on macOS is /var/folders/... (not shared by either
   # runtime); /tmp is shared by Docker Desktop only.
   stage_root="$HOME/.cache/claude-docker"
-  mkdir -p "$stage_root" || exit 1
+  guard_host_dirs "$stage_root"
+  case ${XDG_STATE_HOME:-$HOME/.local/state} in
+    /*) guard_host_dirs "${XDG_STATE_HOME:-$HOME/.local/state}/claude-docker" ;;
+  esac
   stage=$(mktemp -d "$stage_root/host.XXXXXX") || exit 1
 
   # Auth-proxy sidecar session identity, derived from the stage-dir
@@ -2319,7 +2506,8 @@ create_stage() {
   EGRESS_NETWORK="claude-egress-$proxy_sid"
   EGRESS_OUT_NETWORK="claude-egress-out-$proxy_sid"
   EGRESS_SIDECAR="claude-egress-proxy-$proxy_sid"
-  # Under the stopped-only prune's claude-egress-proxy- prefix.
+  # Under the prune's claude-egress-proxy- prefix; unlabelled, so only a stopped
+  # one is removed there (they run with --rm anyway).
   EGRESS_PROBE_CONTROL="$EGRESS_SIDECAR-probe-control"
   EGRESS_PROBE_CHECK="$EGRESS_SIDECAR-probe-check"
 
@@ -2335,7 +2523,11 @@ create_stage() {
   # egress_save_log only warns, but `|| true` keeps a failure in it from
   # skipping the removals under set -e. The --egress-allowlist DNS probes run
   # with --rm, so removing them is normally a no-op.
+  SIDECAR_WATCHERS=() SESSION_STARTED=0 AUTH_PROXY_SERVICES=""
   trap '
+  [ "${#SIDECAR_WATCHERS[@]}" = 0 ] || kill "${SIDECAR_WATCHERS[@]}" 2>/dev/null || true
+  report_sidecar_exit "$AUTH_PROXY_SIDECAR" "auth-proxy sidecar" || true
+  [ "$WITH_EGRESS_LOCK" = "1" ] && { report_sidecar_exit "$EGRESS_SIDECAR" "--egress-lock proxy" || true; }
   case "$stage" in "$HOME/.cache/claude-docker/host."*) rm -rf "$stage" ;; esac
   egress_save_log || true
   if [ "$WITH_EGRESS_ALLOWLIST" = "1" ]; then
@@ -2685,6 +2877,15 @@ http://claude-docker-api-proxy:8080 {
 CADDY
 }
 
+# The labels reap_orphaned_sidecars decides by, in SIDECAR_LABELS: when the
+# sidecar started and which run.sh (host name, PID namespace and PID) owns it.
+set_sidecar_labels() {
+  SIDECAR_LABELS=(
+    --label "claude-docker.started=$(date +%s)"
+    --label "claude-docker.owner=$(uname -n 2>/dev/null || echo unknown):$(pid_ns):$$"
+  )
+}
+
 start_auth_sidecar() {
   local proxy_dir caddy_dir cfg_loaded ca_ready proxy_exited proxy_logs i entry agent_network
   local tls_active=0 services="" direct_hint="" sidecar_env sidecar_hosts
@@ -2761,18 +2962,20 @@ start_auth_sidecar() {
   # the container *starts*, so a Caddy that exits immediately (most often an
   # invalid policy snippet) needs its logs to diagnose — with --rm the
   # container, and its logs, would already be gone by the time we notice. The
-  # EXIT trap removes it on session end; a stopped stray from a hard-killed
-  # run.sh is swept by the stopped-only prune at the next start.
+  # EXIT trap removes it on session end; a stray from a hard-killed run.sh is
+  # swept by the next start's prune (set_sidecar_labels says how it knows).
   # The sidecar dials the upstreams itself, so it needs the static entries too.
   sidecar_hosts=()
   for entry in ${ADD_HOSTS[@]+"${ADD_HOSTS[@]}"}; do
     sidecar_hosts+=("--add-host" "$entry")
   done
+  set_sidecar_labels
   if ! "$RUNTIME" run -d \
       --name "$AUTH_PROXY_SIDECAR" \
       --network "$AUTH_PROXY_NETWORK" \
       --cap-drop ALL --cap-add NET_BIND_SERVICE \
       --security-opt no-new-privileges \
+      "${SIDECAR_LABELS[@]}" \
       "${sidecar_env[@]}" \
       ${sidecar_hosts[@]+"${sidecar_hosts[@]}"} \
       -v "$(hostpath "$caddy_dir"):/etc/caddy:ro" \
@@ -2888,6 +3091,7 @@ start_auth_sidecar() {
       "-e" "UV_SYSTEM_CERTS=1"
     )
   fi
+  AUTH_PROXY_SERVICES="$services"
   echo "claude-docker: auth-proxy sidecar '$AUTH_PROXY_SIDECAR' is active for $services — view the audit log with: $RUNTIME logs $AUTH_PROXY_SIDECAR" >&2
 }
 
@@ -3028,12 +3232,17 @@ start_egress_sidecar() {
     # needs none, and the proxy holds no secret. egress_started, which makes
     # the EXIT trap save a log, is set only once the container exists: a proxy
     # that never started has no log to save.
+    # Plus the base name of this session's evidence files, so the prune can
+    # save the log of a proxy whose run.sh was killed under the same name.
+    set_sidecar_labels
+    SIDECAR_LABELS+=(--label "claude-docker.log=$started-$proxy_sid")
     if ! "$RUNTIME" run -d \
         --name "$EGRESS_SIDECAR" \
         --network "$EGRESS_OUT_NETWORK" \
         --user squid \
         --cap-drop ALL \
         --security-opt no-new-privileges \
+        "${SIDECAR_LABELS[@]}" \
         ${EGRESS_SIDECAR_ARGS[@]+"${EGRESS_SIDECAR_ARGS[@]}"} \
         -v "$(hostpath "$stage/egress-squid.conf"):/etc/squid/squid.conf:ro" \
         --entrypoint /usr/sbin/squid \
@@ -3092,6 +3301,399 @@ start_egress_sidecar() {
     [ "$API_SIDECAR_ACTIVE" = "1" ] && via=" (via the auth-proxy sidecar)"
     echo "claude-docker: egress proxy '$EGRESS_SIDECAR' is active; model traffic goes only to $egress_api_host$via, connections through it are logged to $EGRESS_LOG_DIR" >&2
   fi
+}
+
+# --- Forwarded plugins (<config-dir>/plugins.docker/) ---
+#
+# A plugin's hooks, MCP, LSP and monitor processes start without a permission
+# prompt and see every credential the session's opt-ins expose. A plugin whose
+# files a session could change would let that session run code in every later
+# one, --ephemeral included. So a plugin is loaded only when (1) neither it,
+# its git dirs, the plugins.docker folder, the config dir nor the approval
+# store overlaps a writable workspace of this session, and (2) its staged copy
+# matches what the user last approved on the host. (1) protects the session
+# that has the checkout open; (2) covers sessions that had it earlier.
+# The stage dir is on the host, so the staged copy is mounted read-only at
+# PLUGINS_SRC only for the entrypoint, which copies each approved plugin into
+# the container's own filesystem at PLUGINS_MOUNT and keeps it only when the
+# copy's manifest hash matches the approved one run.sh passes in
+# CLAUDE_DOCKER_PLUGINS. claude loads that copy, which nothing outside the
+# container can change. PLUGINS_MOUNT is outside /root, so nothing a plugin
+# resolves by walking up parent directories (Node's node_modules lookup) lands
+# on a volume a session writes.
+PLUGINS_MOUNT=/run/claude-docker/plugins
+PLUGINS_SRC=/run/claude-docker/plugins.src
+# Most files the approval prompt lists one by one; the rest are counted.
+PLUGINS_LIST_MAX=40
+
+# Whether a terminal is there to ask on. A function so the tests can stand in.
+plugin_tty() { [ -t 0 ] && [ -t 2 ]; }
+
+# The SHA-256 command: sha256sum (Linux, Git Bash) or shasum (macOS).
+sha256_cmd() {
+  if command -v sha256sum >/dev/null 2>&1; then echo sha256sum
+  elif command -v shasum >/dev/null 2>&1; then echo "shasum -a 256"
+  else return 1
+  fi
+}
+
+# SHA-256 of stdin as bare hex.
+sha256_stdin() {
+  local cmd out
+  cmd=$(sha256_cmd) || return 1
+  # shellcheck disable=SC2086  # "shasum -a 256" is meant to split
+  out=$($cmd) || return 1
+  printf '%s\n' "${out%% *}"
+}
+
+# Where approvals for the current config dir live: one manifest per plugin,
+# keyed by the config dir's physical path so --claude-dir profiles don't share
+# approvals. On the host only, never mounted. A relative XDG_STATE_HOME is
+# refused (the XDG spec says to ignore one): it would put approvals wherever
+# claude-docker happens to be started.
+plugin_state_dir() {
+  local base="${XDG_STATE_HOME:-$HOME/.local/state}" cfg key
+  case $base in /*) ;; *) return 1 ;; esac
+  cfg=$(cd -P "$CLAUDE_CONFIG_DIR" 2>/dev/null && pwd -P) || return 1
+  key=$(printf '%s' "$cfg" | sha256_stdin) || return 1
+  printf '%s\n' "$base/claude-docker/plugins/$key"
+}
+
+# Manifest of staged plugin dir $1: one line per entry, sorted by path,
+# tab-separated type, executable bit, SHA-256 of contents or link target,
+# relative path. run.sh hashes the staged copy for the approval; the
+# entrypoint hashes its own copy inside the container again and loads the
+# plugin only when the two match, so a change to the stage dir after approval
+# (another session can reach it through a workspace) is never loaded. The
+# entrypoint keeps an identical copy of this function and of sha256_cmd and
+# sha256_stdin (a bats test compares them). Files are hashed in batches (one
+# process per few thousand files, not per file). Fails on a name with anything
+# but printable ASCII (an escape sequence, a C1 control or a bidi override in a
+# name could redraw or reorder the approval prompt) or a backslash (sha256sum
+# escapes those in its output), on an entry that is not a file, folder or
+# link, and on any read error.
+plugin_manifest() {
+  (
+    set -o pipefail
+    cd -- "$1" || exit 1
+    cmd=$(sha256_cmd) || exit 1
+    tab=$(printf '\t')
+    bad=$(LC_ALL=C find . -mindepth 1 \( -name '*[! -~]*' -o -name '*\\*' -o \( ! -type f ! -type d ! -type l \) \) -print -quit) || exit 1
+    [ -z "$bad" ] || exit 1
+    {
+      LC_ALL=C find . -mindepth 1 -type d -print | sed 's|^\./||' | awk '{ print "d\t-\t-\t" $0 }' || exit 1
+      LC_ALL=C find . -type l -print | while IFS= read -r p; do
+        # ./-prefixed, so a name starting with - is not read as an option.
+        t=$(readlink "$p") || exit 1
+        printf 'l\t-\t%s\t%s\n' "$(printf '%s' "$t" | sha256_stdin)" "${p#./}"
+      done || exit 1
+      # shellcheck disable=SC2086  # "shasum -a 256" is meant to split
+      LC_ALL=C awk '
+        FILENAME == ARGV[1] { x[$0] = 1; next }
+        { h = $1; p = substr($0, length(h) + 2)
+          # sha256sum -b and Git Bash mark binary mode with "*".
+          if (substr(p, 1, 1) == " " || substr(p, 1, 1) == "*") p = substr(p, 2)
+          print "f\t" ((p in x) ? "x" : "-") "\t" h "\t" substr(p, 3) }
+      ' <(LC_ALL=C find . -type f -perm -100 -print) <(LC_ALL=C find . -type f -exec $cmd {} +) || exit 1
+    } | LC_ALL=C sort -t "$tab" -k4
+  )
+}
+
+# The entries that differ between approved manifest $1 (may be missing) and
+# new manifest $2. Prints a summary line, then one
+# "added|removed|changed<TAB>path" line per entry (a folder with a trailing /),
+# those that may run code first and marked " (may run code)", at most
+# PLUGINS_LIST_MAX of them. Every file may run code except a non-executable
+# image and one named exactly README, LICENSE, LICENCE, COPYING, NOTICE or
+# CHANGELOG, bare or with .md or .txt: a plugin.json can point hooks, MCP, LSP
+# and monitor config at any path, a hook can run any file with an interpreter
+# (so hooks/README.sh is code, whatever its name starts with), a SKILL.md can
+# declare hooks and commands, and a hook can print any file into the session's
+# context.
+plugin_changes() {
+  local old=$1
+  [ -f "$old" ] || old=/dev/null
+  awk -F '\t' -v max="$PLUGINS_LIST_MAX" '
+    function code(t, x, p) {
+      if (t == "d") return 0
+      return x == "x" || p !~ /(^|\/)(README|LICEN[CS]E|COPYING|NOTICE|CHANGELOG)(\.(md|txt))?$|\.(png|jpe?g|gif|webp|ico)$/
+    }
+    function add(what, t, x, p) {
+      n++
+      if (t == "d") p = p "/"
+      if (code(t, x, p)) { nc++; c[nc] = what "\t" p " (may run code)" }
+      else { ni++; o[ni] = what "\t" p }
+    }
+    # FILENAME, not FNR == NR: with no approval yet the old file is empty and
+    # FNR == NR would hold for the new one too.
+    FILENAME == ARGV[1] { old[$4] = $1 FS $2 FS $3; ox[$4] = $2; ot[$4] = $1; next }
+    { seen[$4] = 1
+      if (!($4 in old)) add("added", $1, $2, $4)
+      else if (old[$4] != $1 FS $2 FS $3) add("changed", $1, $2, $4) }
+    END {
+      for (p in old) if (!(p in seen)) add("removed", ot[p], ox[p], p)
+      printf "%d file(s) or folder(s) differ, %d of them may run code:\n", n, nc
+      shown = 0
+      for (i = 1; i <= nc && shown < max; i++) { print c[i]; shown++ }
+      for (i = 1; i <= ni && shown < max; i++) { print o[i]; shown++ }
+      if (n > shown) printf "... and %d more\n", n - shown
+    }
+  ' "$old" "$2"
+}
+
+# Whether directory $1 overlaps a writable workspace of the session: is one,
+# lies inside one, or contains one. By device and inode, so case and symlink
+# aliases of a path don't slip past. Prints the workspace as given. Returns 0
+# on overlap, 1 on none, 2 when $1 can't be resolved. Relies on SEEN_PATHS,
+# SEEN_RO and SEEN_SHOWN from build_workspace_mounts.
+ws_overlap() {
+  local target tid wid id p i n
+  target=$(cd -P "$1" 2>/dev/null && pwd -P) || return 2
+  tid=$(file_id "$target") || return 2
+  n=${#SEEN_PATHS[@]}
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ -z "${SEEN_RO[$i]}" ] && wid=$(file_id "${SEEN_PATHS[$i]}"); then
+      # The workspace is $1 or above it.
+      p=$target
+      while id=$(file_id "$p"); do
+        if [ "$id" = "$wid" ]; then printf "'%s'\n" "${SEEN_SHOWN[$i]}"; return 0; fi
+        [ "$p" != / ] || break
+        p=$(dirname "$p")
+      done
+      # The workspace is below $1.
+      p=$(cd -P "${SEEN_PATHS[$i]}" 2>/dev/null && pwd -P) || p=/
+      while [ "$p" != / ] && id=$(file_id "$p"); do
+        if [ "$id" = "$tid" ]; then printf "'%s'\n" "${SEEN_SHOWN[$i]}"; return 0; fi
+        p=$(dirname "$p")
+      done
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# Like ws_overlap, for plugin dir $1 and the git dirs it uses: a .git pointer
+# file's gitdir and that gitdir's commondir (a worktree of a repo open as a
+# workspace), or a .git link's target. A .git directory lies inside $1 and is
+# covered by checking $1. Fails closed: a .git that can't be resolved counts as
+# an overlap, with the reason printed in place of a workspace.
+plugin_overlap() {
+  local d=$1 gd cd ws rc
+  if ws=$(ws_overlap "$d"); then printf '%s\n' "$ws"; return 0; fi
+  if [ -L "$d/.git" ]; then
+    rc=0; ws=$(ws_overlap "$d/.git") || rc=$?
+    case $rc in 0) printf '%s\n' "$ws"; return 0 ;; 2) echo "(its .git link can't be resolved)"; return 0 ;; esac
+  elif [ -f "$d/.git" ]; then
+    gd=$(sed -n 's/^gitdir: //p' "$d/.git" 2>/dev/null | tr -d '\r' | head -1)
+    if [ -z "$gd" ]; then echo "(its .git file can't be read)"; return 0; fi
+    case "$gd" in /*) ;; *) gd="$d/$gd" ;; esac
+    rc=0; ws=$(ws_overlap "$gd") || rc=$?
+    case $rc in 0) printf '%s\n' "$ws"; return 0 ;; 2) echo "(its git dir $gd can't be resolved)"; return 0 ;; esac
+    if [ -f "$gd/commondir" ]; then
+      cd=$(head -1 "$gd/commondir" 2>/dev/null | tr -d '\r')
+      case "$cd" in /*) ;; *) cd="$gd/$cd" ;; esac
+      rc=0; ws=$(ws_overlap "$cd") || rc=$?
+      case $rc in 0) printf '%s\n' "$ws"; return 0 ;; 2) echo "(its git dir $cd can't be resolved)"; return 0 ;; esac
+    fi
+  fi
+  return 1
+}
+
+# The top-level "name" in staged dir $1/.claude-plugin/plugin.json, read
+# without jq (the host may lack it): a small scanner that tracks nesting, so a
+# nested "author": {"name": …} is never taken for it. Exactly one top-level
+# "name" whose value is a plain plugin name (no JSON escapes) is required, and
+# no top-level key may hold an escape: "na\u006de" is "name" to Claude Code.
+plugin_name() {
+  local f="$1/.claude-plugin/plugin.json" n
+  [ -f "$f" ] || return 1
+  n=$(LC_ALL=C awk '
+    BEGIN { RS = "\001" }
+    { s = s $0 }
+    END {
+      L = length(s); d = 0; key = ""; want = 0; cnt = 0
+      for (i = 1; i <= L; i++) {
+        ch = substr(s, i, 1)
+        if (ch == "\"") {
+          str = ""
+          for (j = i + 1; j <= L; j++) {
+            c = substr(s, j, 1)
+            if (c == "\\") { str = str c substr(s, j + 1, 1); j++; continue }
+            if (c == "\"") break
+            str = str c
+          }
+          if (d == 1 && want) { if (key == "name") { cnt++; val = str }; want = 0; key = "" }
+          else if (d == 1) { key = str; if (index(str, "\\")) esc = 1 }
+          i = j
+        } else if (ch == ":") { if (d == 1 && key != "") want = 1 }
+        else if (ch == "{" || ch == "[") { d++; want = 0 }
+        else if (ch == "}" || ch == "]") d--
+        else if (ch == ",") { if (d == 1) { key = ""; want = 0 } }
+      }
+      if (cnt != 1 || esc) exit 1
+      print val
+    }' "$f") || return 1
+  printf '%s\n' "$n" | grep -Eq '^[a-z0-9][a-z0-9._-]*$' || return 1
+  printf '%s\n' "$n"
+}
+
+# The data dir Claude Code gives --plugin-dir plugin $1: ~/.claude/plugins/
+# data/<name>-inline, with every character other than a letter, digit, _ or
+# - replaced by - (checked against Claude Code 2.1.322: "my.plug_x" gets
+# my-plug_x-inline).
+plugin_data_dir() {
+  printf '/root/.claude/plugins/data/%s-inline\n' "${1//[!A-Za-z0-9_-]/-}"
+}
+
+# Ask on the terminal whether to load plugin $1 whose changes are in file $2
+# and whose staged copy is $3: that copy, not the checkout, is what gets
+# loaded (a running session may change the checkout back afterwards). Default
+# no.
+plugin_ask() {
+  local ans
+  {
+    echo "claude-docker: plugin '$1' in $CLAUDE_CONFIG_DIR/plugins.docker is new or changed since you last approved it."
+    sed 's/^/  /' "$2"
+    echo "claude-docker: to review exactly what would be loaded, look in $3"
+    echo "claude-docker: approval covers these files, not code they fetch or run from elsewhere (npx, uvx, a script on a volume or in a workspace)."
+    printf 'claude-docker: its hooks, MCP, LSP and monitor processes run without asking, with this session'"'"'s credentials. Load it? [y/N] '
+  } >&2
+  read -r ans || ans=""
+  case $ans in y | Y | yes | YES | Yes) return 0 ;; esac
+  return 1
+}
+
+# Stage, check and approve the plugins in $CLAUDE_CONFIG_DIR/plugins.docker.
+# Mounts the approved ones read-only at $PLUGINS_SRC with their hashes in
+# CLAUDE_DOCKER_PLUGINS (the entrypoint copies them to $PLUGINS_MOUNT), gives
+# each a tmpfs data dir, and sets PLUGINS_MOUNTED=1 for build_cmd. main runs it before any
+# sidecar starts, so a prompt left waiting holds up nothing but the launch.
+stage_plugins() {
+  local item="$CLAUDE_CONFIG_DIR/plugins.docker" src hop e n t dest name data ws state man chg rc sum
+  local datas=() mounted=0 i dup sums=""
+  PLUGINS_MOUNTED=0
+  [ -e "$item" ] || [ -L "$item" ] || return 0
+  if ! src=$(one_hop "$item") || [ ! -d "$src" ]; then
+    echo "claude-docker: skipping $item: not a directory reached by at most one symlink" >&2
+    return 0
+  fi
+  if ! state=$(plugin_state_dir) || ! mkdir -p "$state"; then
+    echo "claude-docker: not loading plugins from $item: no sha256sum or shasum to check them with, or no usable state dir (XDG_STATE_HOME must be an absolute path)" >&2
+    return 0
+  fi
+  for t in "$CLAUDE_CONFIG_DIR" "$src" "$state"; do
+    if ws=$(ws_overlap "$t"); then
+      echo "claude-docker: not loading plugins from $item: $t overlaps writable workspace $ws, so a session could change them or their approvals. Keep them outside your workspaces, or open that workspace with --ro=PATH, not inside another writable one" >&2
+      return 0
+    fi
+  done
+  hop=1
+  [ -L "$item" ] && hop=0
+  for e in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    n=${e##*/}
+    case $n in
+      *[!A-Za-z0-9._-]*)
+        echo "claude-docker: skipping plugin $e: name has characters other than letters, digits, '.', '_' and '-'" >&2
+        continue ;;
+    esac
+    if [ -L "$e" ]; then
+      if [ "$hop" = 0 ]; then
+        echo "claude-docker: skipping plugin $e: a symlink inside a linked plugins.docker" >&2
+        continue
+      fi
+      if ! t=$(one_hop "$e") || [ ! -d "$t" ]; then
+        echo "claude-docker: skipping plugin $e: not a directory reached by one symlink" >&2
+        continue
+      fi
+    elif [ -d "$e" ]; then
+      t=$e
+    else
+      continue
+    fi
+    if ws=$(plugin_overlap "$t"); then
+      echo "claude-docker: not loading plugin '$n': $t overlaps writable workspace $ws, so a session could change it. To work on it, load the live copy with: -- --plugin-dir /workspaces/<name>" >&2
+      continue
+    fi
+    dest="$stage/plugins.docker/$n"
+    # A failed copy may be partial; --plugin-dir loads every child of the
+    # mounted folder, so it must not stay there.
+    rc=0
+    copy_tree_nofollow "$t" "$dest" 0 0 || rc=$?
+    if [ "$rc" != 0 ]; then
+      plugin_drop "$dest"
+      if [ "$rc" = 2 ]; then
+        echo "claude-docker: could not copy plugin '$n' into $stage (disk full, or no permission); stopping" >&2
+        exit 2
+      fi
+      echo "claude-docker: skipping plugin '$n': it could not be copied" >&2
+      continue
+    fi
+    if ! name=$(plugin_name "$dest"); then
+      echo "claude-docker: skipping plugin '$n': .claude-plugin/plugin.json needs exactly one top-level \"name\" of letters a-z, digits, '.', '_' and '-', and no escapes in its top-level keys" >&2
+      plugin_drop "$dest"
+      continue
+    fi
+    # Two entries with one name (a checkout and a worktree of it) would share
+    # a data dir, and docker refuses two mounts at one path.
+    data=$(plugin_data_dir "$name")
+    dup=""
+    i=0
+    while [ "$i" -lt "${#datas[@]}" ]; do
+      [ "${datas[$i]}" != "$data" ] || dup=1
+      i=$((i + 1))
+    done
+    if [ -n "$dup" ]; then
+      echo "claude-docker: skipping plugin '$n': another plugin in $item has the same name ('$name')" >&2
+      plugin_drop "$dest"
+      continue
+    fi
+    if ! man=$(plugin_manifest "$dest") || ! sum=$(printf '%s\n' "$man" | sha256_stdin); then
+      echo "claude-docker: skipping plugin '$n': a file name has a character other than printable ASCII, or a backslash, in it, or a file could not be read" >&2
+      plugin_drop "$dest"
+      continue
+    fi
+    if [ "$man" != "$(cat "$state/$n.manifest" 2>/dev/null)" ]; then
+      chg="$stage/plugins.docker.$n.changes"
+      printf '%s\n' "$man" >"$stage/plugins.docker.$n.manifest"
+      plugin_changes "$state/$n.manifest" "$stage/plugins.docker.$n.manifest" >"$chg"
+      if ! plugin_tty; then
+        echo "claude-docker: not loading plugin '$n': it is new or changed since you last approved it; run claude-docker at a terminal to review and approve it" >&2
+        plugin_drop "$dest"
+        continue
+      fi
+      if ! plugin_ask "$n" "$chg" "$dest"; then
+        echo "claude-docker: not loading plugin '$n' this time" >&2
+        plugin_drop "$dest"
+        continue
+      fi
+      if ! { printf '%s\n' "$man" >"$state/$n.manifest.tmp" && mv -f "$state/$n.manifest.tmp" "$state/$n.manifest"; }; then
+        echo "claude-docker: warning: could not record approval of plugin '$n' in $state; you will be asked again" >&2
+      fi
+    fi
+    mounted=1
+    datas+=("$data")
+    # The hash of what was approved, computed before the prompt: the
+    # entrypoint loads the plugin only if its own copy hashes the same.
+    sums="$sums${sums:+:}$n=$sum"
+  done
+  [ "$mounted" = 1 ] || return 0
+  MOUNT_ARGS+=("-v" "$(hostpath "$stage/plugins.docker"):$PLUGINS_SRC:ro")
+  ENV_ARGS+=("-e" "CLAUDE_DOCKER_PLUGINS=$sums")
+  # Claude Code keeps a --plugin-dir plugin's data (${CLAUDE_PLUGIN_DATA}) on
+  # the volume a session can write: a fresh tmpfs per session keeps it from
+  # carrying anything forward.
+  for data in "${datas[@]}"; do
+    MOUNT_ARGS+=("--tmpfs" "$data")
+  done
+  PLUGINS_MOUNTED=1
+}
+
+# Remove staged plugin copy $1, which is never mounted then. Only a path in
+# this launch's stage dir.
+plugin_drop() {
+  case $1 in "$stage"/plugins.docker/?*) rm -r -f -- "$1" ;; esac
 }
 
 stage_host_config() {
@@ -3289,23 +3891,38 @@ copy_git_hooks() {
   )
 }
 
-# The in-container glab reads job_token through the OS keyring whenever the
-# host's config.yml says use_keyring: true, even with GITLAB_TOKEN set (no env
-# var covers job_token), and that read fails hard without D-Bus. Overlay a copy
-# with the keyring turned off; the token itself arrives as GITLAB_TOKEN. Under
-# --glab, proxied or not (no token found), the copy also has every *token value
-# blanked (token, job_token, oauth2_refresh_token — for every host, since
-# tokens for other hosts have no business in the container either); the
-# placeholder GITLAB_TOKEN env wins over config in glab, so nothing reads them.
-# glab refuses a config.yml that others can read, so write the copy as 0600
-# rather than whatever the umask gives (#168).
+# Stage the host's glab config folder and mount the copy read-only as
+# /root/.config/glab-cli: one mount, with no file mount nested inside it. A
+# config.yml that is a link (into a dotfiles repo, say) gets one hop, like an
+# entry of skills/; mounted live, it would be a link to a host path the
+# container doesn't have, which the entrypoint's mount check refuses.
+# In the copy, config.yml has the keyring off: the in-container glab reads
+# job_token through the OS keyring whenever use_keyring is true, even with
+# GITLAB_TOKEN set (no env var covers job_token), and that read fails hard
+# without D-Bus. The token itself arrives as GITLAB_TOKEN. Under --glab,
+# proxied or not (no token found), every *token value is blanked too (token,
+# job_token, oauth2_refresh_token, for every host, since tokens for other hosts
+# have no business in the container either); the placeholder GITLAB_TOKEN env
+# wins over config in glab, so nothing reads them. glab refuses a config.yml
+# that others can read, so the copy is made under umask 077 (#168).
 stage_glab_config() {
-  local token_expr api_host
-  [ -n "$GLAB_SRC" ] && [ -f "$GLAB_SRC/config.yml" ] || return 0
-  token_expr='s/x/x/'
-  [ "$WITH_GLAB" = "1" ] && token_expr='s/^\([[:space:]]*[A-Za-z0-9_]*token:\).*/\1 ""/'
-  (umask 077 && sed -e 's/^\([[:space:]]*use_keyring:\).*/\1 false/' -e "$token_expr" "$GLAB_SRC/config.yml" >"$stage/glab-config.yml") || exit 1
-  MOUNT_ARGS+=("-v" "$(hostpath "$stage/glab-config.yml"):/root/.config/glab-cli/config.yml:ro")
+  local token_expr api_host rc=0 dir="$stage/glab-cli"
+  [ -n "$GLAB_SRC" ] || return 0
+  (umask 077 && copy_tree_nofollow "$GLAB_SRC" "$dir" 1 0) || rc=$?
+  [ "$rc" != 2 ] || exit 2
+  if [ "$rc" != 0 ]; then
+    rm -r -f -- "$dir"
+    echo "claude-docker: not mounting glab config from $GLAB_SRC: it could not be copied" >&2
+    return 0
+  fi
+  if [ -f "$dir/config.yml" ]; then
+    token_expr='s/x/x/'
+    [ "$WITH_GLAB" = "1" ] && token_expr='s/^\([[:space:]]*[A-Za-z0-9_]*token:\).*/\1 ""/'
+    { (umask 077 && sed -e 's/^\([[:space:]]*use_keyring:\).*/\1 false/' -e "$token_expr" "$dir/config.yml" >"$dir/config.yml.new") \
+      && mv -f "$dir/config.yml.new" "$dir/config.yml"; } || exit 1
+  fi
+  MOUNT_ARGS+=("-v" "$(hostpath "$dir"):/root/.config/glab-cli:ro")
+  [ -f "$dir/config.yml" ] || return 0
   # glab sends API calls to the host's api_host, not the host itself. A
   # different api_host is not intercepted, so those calls would carry only the
   # placeholder and fail 401. Host keys sit at the indent of the first line
@@ -3320,7 +3937,7 @@ stage_glab_config() {
         if (cur == ind) { k = $1; sub(/:$/, "", k); gsub(/["'"'"']/, "", k); in_host = (k == h); next }
       }
       in_host && $1 == "api_host:" { v = $2; gsub(/["'"'"']/, "", v); print v; exit }
-    ' "$GLAB_SRC/config.yml" 2>/dev/null) || true
+    ' "$dir/config.yml" 2>/dev/null) || true
     if [ -n "$api_host" ] && [ "$api_host" != "$GLAB_PROXY_HOST" ] && [ "$api_host" != "${GLAB_PROXY_HOST%%:*}" ] \
        && [ "$api_host" != "$GLAB_PROXY_HOST:443" ]; then
       echo "claude-docker: --glab: glab's api_host for $GLAB_PROXY_HOST is '$api_host', which the auth proxy does not intercept; API calls will fail. Use --glab-direct, or drop api_host from host glab's config" >&2
@@ -3454,6 +4071,9 @@ build_cmd() {
     CMD+=("--add-dir" "${CONTAINER_PATHS[$i]}")
     i=$((i + 1))
   done
+  # Approved plugins from <config-dir>/plugins.docker (stage_plugins). Before
+  # the user's flags, so their own --plugin-dir ones still follow.
+  [ "${PLUGINS_MOUNTED:-0}" != 1 ] || CMD+=("--plugin-dir" "$PLUGINS_MOUNT")
   add_claude_flags
   # Test-only hook for the run.sh-driven integration harness (tests/): replace
   # the agent container's command entirely so the harness can run assertions
@@ -3559,6 +4179,34 @@ build_session_env() {
   ENV_ARGS+=("-e" "CLAUDE_DOCKER_RESUME_GUARD=$mode")
 }
 
+# The container paths MOUNT_ARGS mounts at (-v and --tmpfs), colon-separated,
+# for the entrypoint to check (CLAUDE_DOCKER_MOUNTS). The runtime follows a
+# symlink at a mount's destination, and much of /root is on volumes a session
+# writes: a link planted there by an earlier session moves the mount elsewhere
+# in the container (a tmpfs over /run/claude-docker hides the settings seed).
+# The entrypoint refuses to start the session when that has happened.
+mount_dests() {
+  local i=0 n=${#MOUNT_ARGS[@]} a d out=""
+  while [ "$i" -lt "$n" ]; do
+    a=${MOUNT_ARGS[$i]}
+    i=$((i + 1))
+    case $a in -v | --tmpfs) ;; *) continue ;; esac
+    [ "$i" -lt "$n" ] || break
+    d=${MOUNT_ARGS[$i]}
+    i=$((i + 1))
+    if [ "$a" = -v ]; then
+      # source:dest[:options]; a Windows source has its own colon, the
+      # destination none.
+      case ${d##*:} in /*) d=${d##*:} ;; *) d=${d%:*}; d=${d##*:} ;; esac
+    else
+      # dest[:options], e.g. /root/.claude/sessions:mode=0700.
+      d=${d%%:*}
+    fi
+    case $d in /*) out="$out${out:+:}$d" ;; esac
+  done
+  printf '%s\n' "$out"
+}
+
 run_container() {
   # CHOWN/SETUID/SETGID are needed by entrypoint.sh to chown /root and then
   # exec runuser. DAC_READ_SEARCH lets the chown step traverse HOST_UID-owned,
@@ -3574,9 +4222,9 @@ run_container() {
   # switch to.
   # --init wraps the process tree under tini so claude's bash/MCP children
   # get reaped — runuser would otherwise be PID 1 and wouldn't reap zombies.
-  local uid="${HOST_UID:-$(id -u)}" caps=(--cap-drop ALL) userns=()
+  local uid="${HOST_UID:-$(id -u)}" opts=(--cap-drop ALL) dests
   if [ "$uid" != 0 ]; then
-    caps+=(--cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_READ_SEARCH)
+    opts+=(--cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_READ_SEARCH)
   fi
   # Rootless podman on a Linux host (WSL2 included) maps the host user to
   # container root, so every host-owned bind mount shows as root-owned and the
@@ -3589,21 +4237,61 @@ run_container() {
   if [ "$RUNTIME" = podman ] && [ "$uid" != 0 ] && [ "$(uname -s 2>/dev/null)" = Linux ]; then
     local rootless
     if rootless=$("$RUNTIME" info --format '{{.Host.Security.Rootless}}' 2>/dev/null); then
-      [ "$rootless" = true ] && userns=(--userns=keep-id --user 0:0)
+      [ "$rootless" = true ] && opts+=(--userns=keep-id --user 0:0)
     else
       echo "claude-docker: warning: 'podman info' failed, so the host UID is not kept; bind mounts may show as root-owned and give permission errors" >&2
     fi
   fi
+  dests=$(mount_dests)
+  [ -z "$dests" ] || opts+=(-e "CLAUDE_DOCKER_MOUNTS=$dests")
   "$RUNTIME" run --rm -it --init \
     --security-opt no-new-privileges \
-    "${caps[@]}" \
-    ${userns[@]+"${userns[@]}"} \
+    "${opts[@]}" \
     -e "HOST_UID=${uid}" -e "HOST_GID=${HOST_GID:-$(id -g)}" \
     "${MOUNT_ARGS[@]}" \
     "${ENV_ARGS[@]}" \
     -w "$CWD" \
     "$IMAGE" \
     "${CMD[@]}"
+}
+
+# While the agent runs, report a sidecar that exits (#9): without this a crash
+# shows up only as `connection refused` from gh, glab, git or Claude Code,
+# because --add-host still points at the dead address. No --restart policy: a
+# restarted container is not guaranteed its old address on the network, so the
+# agent's --add-host entries could point nowhere. One background `wait` per
+# sidecar; stdin is /dev/null so it never competes with the agent's -it
+# terminal. The EXIT trap kills the watchers before teardown removes the
+# sidecars, so a normal exit prints nothing.
+watch_sidecars() {
+  SESSION_STARTED=1
+  if [ -n "$AUTH_PROXY_SERVICES" ]; then
+    watch_sidecar "$AUTH_PROXY_SIDECAR" "auth-proxy sidecar" "$AUTH_PROXY_SERVICES access through it fails from here on"
+  fi
+  if [ "$WITH_EGRESS_LOCK" = "1" ]; then
+    watch_sidecar "$EGRESS_SIDECAR" "--egress-lock proxy" "outbound connections fail from here on"
+  fi
+}
+
+watch_sidecar() {
+  local name="$1" what="$2" effect="$3"
+  (
+    code=$("$RUNTIME" wait "$name" 2>/dev/null) || exit 0
+    printf '\r\nclaude-docker: the %s %s stopped (exit code %s); %s. Its log follows when this session ends.\r\n' \
+      "$what" "$name" "${code:-unknown}" "$effect" >&2
+  ) </dev/null &
+  SIDECAR_WATCHERS+=("$!")
+}
+
+# From the EXIT trap, before the sidecar is removed: if the session ran and
+# sidecar $1 is no longer running, print its exit code and last log lines.
+report_sidecar_exit() {
+  local name="$1" what="$2" state
+  [ "${SESSION_STARTED:-0}" = 1 ] || return 0
+  state=$("$RUNTIME" inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$name" 2>/dev/null) || return 0
+  case "$state" in ''|running*) return 0 ;; esac
+  echo "claude-docker: the $what $name stopped during the session (${state%% *}, exit code ${state#* }). Its last log lines:" >&2
+  "$RUNTIME" logs "$name" 2>&1 | tail -15 | sed 's/^/  | /' >&2 || true
 }
 
 main() {
@@ -3625,6 +4313,7 @@ main() {
   forward_git_identity
   build_flags_env
   create_stage
+  stage_plugins
   create_egress_networks
   egress_dns_probe
   start_auth_sidecar
@@ -3637,6 +4326,7 @@ main() {
   build_cmd
   build_volume_mounts
   build_session_env
+  watch_sidecars
   run_container
 }
 

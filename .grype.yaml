@@ -33,6 +33,28 @@ ignore:
       location: "**/node_modules/@fission-ai/openspec/**"
     reason: No patched braces exists; moves with pins/openspec.env.
 
+  # CVE-2026-150246 (shadow) is fixed in 1:4.17.4-2ubuntu3.2, which the
+  # Dockerfile installs over the base image's ubuntu3 (#318). Ubuntu marks
+  # resolute "released" in that version, but grype's DB still lists the CVE
+  # as unfixed there, so the gate flags the fixed package. Scoped to this CVE
+  # and the exact fixed version: the vulnerable ubuntu3, or any other version,
+  # stays enforced. Drop once grype's DB lists the fix, or with the Dockerfile's
+  # passwd/login.defs line at the next base-image bump. See image-distribution's
+  # "A fixed version the scanner still flags is suppressed by identifier and
+  # version".
+  - vulnerability: CVE-2026-150246
+    package:
+      name: passwd
+      version: 1:4.17.4-2ubuntu3.2
+      type: deb
+    reason: Ubuntu's fixed version 1:4.17.4-2ubuntu3.2; grype's DB lags.
+  - vulnerability: CVE-2026-150246
+    package:
+      name: login.defs
+      version: 1:4.17.4-2ubuntu3.2
+      type: deb
+    reason: Ubuntu's fixed version 1:4.17.4-2ubuntu3.2; grype's DB lags.
+
   # CVE-2026-123158 is a password-auth bypass in sshd on musl libc without
   # PAM (e.g. Alpine). The image ships only openssh-client, on glibc, and
   # Ubuntu marks every resolute openssh "not-affected", so no package update
@@ -63,6 +85,20 @@ ignore:
     reason: >-
       Bundled by npm 12.2.1 (pinned) at 6.29.0; no npm release carries
       6.29.1 yet. Moves with pins/npm.env.
+
+  # promzard GHSA-fc4x-77cm-c82f (CVE-2026-127109): code injection through
+  # property names of the context object. No fixed release exists (4.0.0 is the
+  # latest), and npm bundles 4.0.0 for `npm init`. npm's only caller,
+  # init-package-json, passes a fixed set of property names, so npm itself
+  # doesn't expose it. Scoped to version and npm's tree, so a bump that moves
+  # it, or any other copy, stays enforced.
+  - package:
+      name: promzard
+      version: 4.0.0
+      location: "**/node_modules/npm/**"
+    reason: >-
+      Bundled by npm 12.2.3 (pinned, the latest) at 4.0.0; no fixed
+      promzard release yet. Moves with pins/npm.env.
 
   # node-tar's 22 HIGH CVEs (CVE-2026-140118 and the rest, see .trivyignore),
   # fixed only in tar 8.x. grype matches them only through NVD CPEs today, which
