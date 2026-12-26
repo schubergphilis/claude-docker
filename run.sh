@@ -168,6 +168,10 @@ Wrapper flags:
                       when it points you to one. Those paths (your username,
                       directory names) go to the model with every request.
                       Env: CLAUDE_DOCKER_HOST_PATHS=1.
+  --audio             Mount WSLg's PulseAudio socket so voice dictation
+                      (/voice) works. Needs WSL2 with WSLg. Anything in the
+                      session can then record from the microphone and play
+                      sound. Not with --egress-lock. See docs/usage.md.
   --claude-dir=PATH   Use PATH as the host Claude config dir instead of
                       ~/.claude. Affects agents, commands, skills, themes,
                       plugins.docker, CLAUDE.md, and statusline.
@@ -266,6 +270,11 @@ EPHEMERAL=0
 WITH_SESSION_REGISTRY=1
 RO_WORKSPACES=0
 WITH_HOST_PATHS=0
+WITH_AUDIO=0
+# --audio (build_audio_args). Globals so tests can point them at fixtures.
+AUDIO_OSRELEASE=/proc/sys/kernel/osrelease
+AUDIO_WSLG_SOCKET=/mnt/wslg/PulseServer
+AUDIO_SOCKET_IN=/run/claude-docker/pulse/native
 WITH_AWS=0
 WITH_GH=0
 WITH_GH_DIRECT=0
@@ -385,6 +394,7 @@ parse_args() {
         case "$path" in "~/"*) path="$HOME/${path#\~/}" ;; esac
         WORKSPACES+=("$path"); WORKSPACES_RO+=(1) ;;
       --host-paths)   WITH_HOST_PATHS=1 ;;
+      --audio)        WITH_AUDIO=1 ;;
       --aws)          WITH_AWS=1 ;;
       --gh)           WITH_GH=1 ;;
       --gh-direct)    WITH_GH_DIRECT=1 ;;
@@ -660,6 +670,12 @@ validate_opts() {
   fi
   if [ "$WITH_API" = "1" ] && [ "$WITH_API_DIRECT" = "1" ]; then
     echo "claude-docker: --api and --api-direct are mutually exclusive — pick the auth-proxy sidecar (--api) or direct forwarding (--api-direct)" >&2
+    exit 1
+  fi
+  # A PulseAudio client can have the server load a tunnel module and open
+  # network connections the egress proxy never sees.
+  if [ "$WITH_AUDIO" = "1" ] && [ "$WITH_EGRESS_LOCK" = "1" ]; then
+    echo "claude-docker: --audio and --egress-lock are mutually exclusive: the audio server can open network connections the egress proxy doesn't see" >&2
     exit 1
   fi
 
@@ -2404,6 +2420,27 @@ forward_git_identity() {
       ENV_ARGS+=("-e" "CLAUDE_DOCKER_GIT_USER_EMAIL=$git_email")
     fi
   fi
+}
+
+# --audio: mount WSLg's PulseAudio socket for Claude Code's voice dictation,
+# which records with SoX. The socket file only: /mnt/wslg also holds the X11
+# and Wayland sockets, which reach the user's Windows-side GUI apps. No :ro,
+# which would add nothing for a socket. Native Linux is refused: its
+# PulseAudio runs as the host user and loads modules (module-ladspa-sink
+# takes a .so path) a session could plant in a workspace.
+build_audio_args() {
+  [ "$WITH_AUDIO" = "1" ] || return 0
+  if ! grep -qi microsoft "$AUDIO_OSRELEASE" 2>/dev/null; then
+    echo "claude-docker: --audio needs WSL2 with WSLg; other hosts aren't supported yet" >&2
+    exit 1
+  fi
+  if [ ! -S "$AUDIO_WSLG_SOCKET" ]; then
+    echo "claude-docker: --audio: $AUDIO_WSLG_SOCKET is not a socket; is WSLg running? (wsl --update, then wsl --shutdown)" >&2
+    exit 1
+  fi
+  MOUNT_ARGS+=(-v "$AUDIO_WSLG_SOCKET:$AUDIO_SOCKET_IN")
+  ENV_ARGS+=(-e "PULSE_SERVER=unix:$AUDIO_SOCKET_IN")
+  echo "claude-docker: --audio: this session can record from the microphone and play sound" >&2
 }
 
 build_flags_env() {
@@ -4311,6 +4348,7 @@ main() {
   check_allowlist_session
   build_git_config
   forward_git_identity
+  build_audio_args
   build_flags_env
   create_stage
   stage_plugins

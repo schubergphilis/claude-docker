@@ -647,6 +647,7 @@ stub_checks() {
   check_git_config_ro() { pass c4c; }
   check_git_hooks_ro() { pass c4d; }
   check_git_stat() { pass c4e; }
+  check_sox() { pass c4f; }
   check_workspace_write() { pass c5; }
   check_credentials() { pass c6; }
   check_aws_state_masking() { pass c7; }
@@ -659,7 +660,7 @@ stub_checks() {
   check_settings() { fail settings; }
   run main
   [ "$status" -eq 1 ]
-  [[ "$output" == *"Results: 13 passed, 1 failed"* ]]
+  [[ "$output" == *"Results: 14 passed, 1 failed"* ]]
   [[ "$output" == *"RESULT: FAIL" ]]
   [[ "$output" != *"RESULT: PASS"* ]]
 }
@@ -670,4 +671,19 @@ stub_checks() {
   run main
   [ "$status" -eq 0 ]
   [[ "$output" == *"RESULT: PASS" ]]
+}
+
+@test "check_sox: passes with rec on PATH and a pulseaudio driver" {
+  rec() { :; }
+  sox() { echo "AUDIO DEVICE DRIVERS: alsa pulseaudio"; }
+  run check_sox
+  [[ "$output" == *"PASS: sox-rec-on-path"* ]]
+  [[ "$output" == *"PASS: sox-pulseaudio-driver"* ]]
+}
+
+@test "check_sox: fails without the pulseaudio driver" {
+  rec() { :; }
+  sox() { echo "AUDIO DEVICE DRIVERS: alsa"; }
+  run check_sox
+  [[ "$output" == *"FAIL: sox-pulseaudio-driver"* ]]
 }
