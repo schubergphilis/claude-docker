@@ -141,6 +141,14 @@ Wrapper flags:
   --api-direct        Like --api, but forward ANTHROPIC_BASE_URL and the
                       credential straight into the agent container (no
                       sidecar). Mutually exclusive with --api.
+  --secrets           Opt in to API keys for hosts you name, via the
+                      auth-proxy sidecar. Each CLAUDE_DOCKER_SECRET_<NAME>
+                      (see Environment) binds one key to one https host: the
+                      sidecar sets the real header on every request to that
+                      host, and the agent gets a placeholder. Without the
+                      flag those variables are ignored. The key must travel
+                      in a request header, and the client must trust the
+                      session CA. See docs/auth.md, "Secret sites".
   --egress-lock       With --api or --api-direct: lock model traffic to
                       ANTHROPIC_BASE_URL (required). The container joins an
                       --internal network and goes out only via a squid sidecar
@@ -202,7 +210,8 @@ Environment:
                            podman. This is the canonical way to force an engine
                            and works in scripts, CI, and non-interactive shells.
   CLAUDE_DOCKER_PROXY_IMAGE Override the digest-pinned Caddy image used by the
-                           --gh / --glab / --api auth-proxy sidecar.
+                           --gh / --glab / --api / --secrets auth-proxy
+                           sidecar.
   CLAUDE_DOCKER_EGRESS_PROXY_IMAGE
                            Use this squid image for --egress-lock instead of
                            building one on first use (e.g. without network
@@ -213,6 +222,18 @@ Environment:
   CLAUDE_DOCKER_GLAB_POLICY Path to a Caddyfile snippet imported into the
                            --glab sidecar's GitLab site block, to extend the
                            default request-filtering policy.
+  CLAUDE_DOCKER_SECRET_<NAME>
+                           Under --secrets, one key for one host, as
+                           '<host>[:port] <scheme> <spec>'. NAME is A-Z, 0-9
+                           and _. Schemes, each naming host variables (never
+                           the key itself):
+                             bearer VAR             Authorization: Bearer $VAR
+                             basic USERVAR:VAR      Authorization: Basic
+                                                    base64($USERVAR:$VAR)
+                             header=Header-Name VAR Header-Name: $VAR
+                           In the session VAR is claude-docker-secret:<NAME>;
+                           USERVAR is forwarded as it is. E.g.
+                           CLAUDE_DOCKER_SECRET_ACME='api.example.com bearer ACME_KEY'
   CLAUDE_DOCKER_API_CA     Path to a PEM CA certificate for the --api endpoint;
                            installed into the container's trust store and
                            trusted by the sidecar for the upstream. Ignored
@@ -276,6 +297,18 @@ WITH_AZ=0
 WITH_REGISTRY=0
 WITH_API=0
 WITH_API_DIRECT=0
+WITH_SECRETS=0
+# --secrets state (parse_secret_sites), as parallel arrays with one entry per
+# CLAUDE_DOCKER_SECRET_<NAME>: the name, the hostname (lowercased), its port
+# ("" for 443), the scheme (bearer, basic or header), the header it sets, the
+# variable holding the key and, for basic, the one holding the user.
+SECRET_NAMES=()
+SECRET_HOSTS=()
+SECRET_PORTS=()
+SECRET_SCHEMES=()
+SECRET_HEADERS=()
+SECRET_VARS=()
+SECRET_USERVARS=()
 # Flat key/value pairs, emitted as GIT_CONFIG_* env by build_git_config.
 GIT_CFG=()
 WITH_EGRESS_LOCK=0
@@ -395,6 +428,7 @@ parse_args() {
       --registry)     WITH_REGISTRY=1 ;;
       --api)          WITH_API=1 ;;
       --api-direct)   WITH_API_DIRECT=1 ;;
+      --secrets)      WITH_SECRETS=1 ;;
       --egress-lock)  WITH_EGRESS_LOCK=1 ;;
       --egress-allowlist) WITH_EGRESS_ALLOWLIST=1 ;;
       --egress-allowlist=*) WITH_EGRESS_ALLOWLIST=1 EGRESS_ALLOWLIST_ARG="${arg#--egress-allowlist=}" ;;
@@ -620,7 +654,7 @@ validate_allowlist() {
 # any container resource exists. The --gh / --glab sidecar sits on the
 # agent's internal network and the agent's /etc/hosts points their hosts at
 # it, so a client that ignores the proxy env reaches it without squid: its
-# hosts must be on the list. Same condition as start_auth_sidecar, which sets
+# hosts must be on the list. The --secrets hosts are served the same way. Same condition as start_auth_sidecar, which sets
 # the *_SIDECAR_ACTIVE flags only later. The DNS probe's passing codes are
 # verified on docker only (egress_dns_probe).
 check_allowlist_session() {
@@ -639,10 +673,162 @@ check_allowlist_session() {
     h=$(printf '%s' "${GLAB_PROXY_HOST%:*}" | tr '[:upper:]' '[:lower:]')
     allowlist_covers "$h" || missing="${missing:+$missing }$h"
   fi
+  for h in ${SECRET_HOSTS[@]+"${SECRET_HOSTS[@]}"}; do
+    allowlist_covers "$h" || missing="${missing:+$missing }$h"
+  done
   if [ -n "$missing" ]; then
-    echo "claude-docker: --egress-allowlist: the --gh / --glab auth-proxy sidecar reaches these hosts without the egress proxy, so they must be in $egress_allowlist_file: $missing" >&2
+    echo "claude-docker: --egress-allowlist: the --gh / --glab / --secrets auth-proxy sidecar reaches these hosts without the egress proxy, so they must be in $egress_allowlist_file: $missing" >&2
     exit 1
   fi
+}
+
+# Refuse CLAUDE_DOCKER_SECRET_$1 with reason $2. The message names the
+# variable and the rule, never the value: someone who wrote the key itself
+# where a variable name belongs would otherwise see it echoed.
+secret_fail() {
+  echo "claude-docker: --secrets: CLAUDE_DOCKER_SECRET_$1 $2" >&2
+  exit 1
+}
+
+# --secrets: read every exported CLAUDE_DOCKER_SECRET_<NAME> into the SECRET_*
+# arrays, or exit 1. The value is '<host>[:port] <scheme> <spec>':
+#   bearer VAR              Authorization: Bearer $VAR
+#   basic USERVAR:VAR       Authorization: Basic base64($USERVAR:$VAR)
+#   header=Header-Name VAR  Header-Name: $VAR
+# Host environment only, so a workspace can't bind a key to a host of its
+# choosing. NAME, the host and the header name end up in the sidecar's config
+# and in --add-host, so their grammars are the injection defence too. Checked
+# before runtime detection: a bad value aborts with nothing to undo. A host
+# --glab proxies is known only after token discovery (check_secret_session).
+parse_secret_sites() {
+  local var name f host port scheme header keyvar uservar p i j n
+  local ident='^[A-Za-z_][A-Za-z0-9_]*$' label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  local want="it must be '<host>[:port] <scheme> <spec>', with bearer VAR, basic USERVAR:VAR or header=Header-Name VAR, where VAR names the variable that holds the key"
+  SECRET_NAMES=() SECRET_HOSTS=() SECRET_PORTS=() SECRET_SCHEMES=() SECRET_HEADERS=() SECRET_VARS=() SECRET_USERVARS=()
+  while IFS= read -r var; do
+    case "$var" in CLAUDE_DOCKER_SECRET_*) ;; *) continue ;; esac
+    name="${var#CLAUDE_DOCKER_SECRET_}"
+    if ! [[ $name =~ ^[A-Z0-9_]+$ ]]; then
+      # %q: the name is from the environment, and may hold anything but =.
+      printf 'claude-docker: --secrets: %q is not a valid name; after CLAUDE_DOCKER_SECRET_ only A-Z, 0-9 and _ may follow\n' "$var" >&2
+      exit 1
+    fi
+    # Split on blanks and newlines alike; read returns 1 at the end of input.
+    f=()
+    read -r -d '' -a f <<<"${!var}" || true
+    [ "${#f[@]}" -eq 3 ] || secret_fail "$name" "does not have three fields; $want"
+    host="${f[0]}" scheme="${f[1]}" keyvar="${f[2]}" uservar="" header=Authorization
+    case "$scheme" in
+      bearer) ;;
+      basic)
+        case "$keyvar" in
+          *:*) uservar="${keyvar%%:*}" keyvar="${keyvar#*:}" ;;
+          *) secret_fail "$name" "uses basic without USERVAR:VAR; $want" ;;
+        esac
+        [[ $uservar =~ $ident ]] || secret_fail "$name" "names a user variable that is not a variable name; $want" ;;
+      header=*)
+        header="${scheme#header=}" scheme=header
+        [[ $header =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] \
+          || secret_fail "$name" "has a header name with characters other than letters, digits and -; $want" ;;
+      *) secret_fail "$name" "has an unknown scheme; $want" ;;
+    esac
+    [[ $keyvar =~ $ident ]] || secret_fail "$name" "names a key variable that is not a variable name; $want"
+    case "$host" in
+      [Hh][Tt][Tt][Pp]://*) secret_fail "$name" "names an http:// URL; the auth proxy forwards over https only, so write the host as <host>[:port]" ;;
+      *://* | */*) secret_fail "$name" "names a URL; write the host as <host>[:port], without a scheme or path" ;;
+      *\[* | *:*:*) secret_fail "$name" "names an IP address, which the auth proxy can't intercept by name; use a hostname" ;;
+    esac
+    port=""
+    case "$host" in *:*) port="${host##*:}" host="${host%:*}" ;; esac
+    # tr, not ${,,}, for bash 3.2; after the split, so the port check below
+    # sees the field as written.
+    host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+    if [ "${#host}" -gt 253 ] || ! [[ $host =~ ^($label\.)*$label$ ]]; then
+      secret_fail "$name" "has a host that is not a hostname with an optional :port"
+    fi
+    # The allowlist's test: a last label that is a number is an IP address in
+    # some spelling (10.0.0.5, 10.5, 167772165, 0x7f000001).
+    if [[ ${host##*.} =~ ^([0-9]+|0x[0-9a-f]+)$ ]]; then
+      secret_fail "$name" "names an IP address, which the auth proxy can't intercept by name; use a hostname"
+    fi
+    if [ -n "$port" ] || [ "${f[0]%:}" != "${f[0]}" ]; then
+      if ! [[ $port =~ ^[0-9]{1,5}$ ]] || [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
+        secret_fail "$name" "has an invalid port (1-65535)"
+      fi
+      port=$((10#$port))
+      [ "$port" = 443 ] && port=""
+    fi
+    # The whole value has passed the grammar: from here a message may print
+    # the host.
+    [ "$host" != localhost ] || secret_fail "$name" "names localhost, which must keep resolving to the container itself"
+    for p in $EGRESS_MODEL_PROVIDERS; do
+      case "$host" in "${p#.}" | *"$p")
+        secret_fail "$name" "names a model provider's host ($host), which would capture Claude Code's own login; use --api for a model endpoint" ;;
+      esac
+    done
+    if [ "$WITH_GH" = "1" ]; then
+      case "$host" in github.com | api.github.com | uploads.github.com)
+        secret_fail "$name" "names $host, which --gh already proxies; drop one of the two" ;;
+      esac
+    fi
+    if [ "$WITH_API" = "1" ]; then
+      [ "$host" != claude-docker-api-proxy ] || secret_fail "$name" "names $host, which --api already proxies"
+      # Caddy can't serve TLS and plain HTTP on one port.
+      [ "$port" != 8080 ] || secret_fail "$name" "uses port 8080, which collides with the --api proxy port; use --api-direct, or another port"
+    fi
+    [ -n "${!keyvar:-}" ] || secret_fail "$name" "names a key variable that is unset or empty (it takes the variable's name, not the key)"
+    if [ "$scheme" = basic ]; then
+      [ -n "${!uservar:-}" ] || secret_fail "$name" "names a user variable that is unset or empty"
+      case "${!uservar}" in *:*) secret_fail "$name" "names a user variable whose value contains ':', which Basic auth can't carry" ;; esac
+    fi
+    SECRET_NAMES+=("$name") SECRET_HOSTS+=("$host") SECRET_PORTS+=("$port") SECRET_SCHEMES+=("$scheme")
+    SECRET_HEADERS+=("$header") SECRET_VARS+=("$keyvar") SECRET_USERVARS+=("$uservar")
+  done < <(compgen -e | LC_ALL=C sort)
+  n=${#SECRET_NAMES[@]}
+  if [ "$n" -eq 0 ]; then
+    echo "claude-docker: --secrets: no CLAUDE_DOCKER_SECRET_<NAME> variable is set, so no key is proxied" >&2
+    return 0
+  fi
+  # --add-host redirects a hostname as a whole, so one host takes one secret,
+  # whatever the port. A user variable goes into the agent container as it
+  # is, so it may not be the variable that holds any secret's key.
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    j=0
+    while [ "$j" -lt "$n" ]; do
+      if [ "$j" -lt "$i" ] && [ "${SECRET_HOSTS[$j]}" = "${SECRET_HOSTS[$i]}" ]; then
+        secret_fail "${SECRET_NAMES[$i]}" "names ${SECRET_HOSTS[$i]}, which CLAUDE_DOCKER_SECRET_${SECRET_NAMES[$j]} already has; one host takes one secret"
+      fi
+      if [ -n "${SECRET_USERVARS[$i]}" ] && [ "${SECRET_USERVARS[$i]}" = "${SECRET_VARS[$j]}" ]; then
+        secret_fail "${SECRET_NAMES[$i]}" "names a user variable that holds the key of CLAUDE_DOCKER_SECRET_${SECRET_NAMES[$j]}; the user variable is forwarded into the session as it is"
+      fi
+      j=$((j + 1))
+    done
+    i=$((i + 1))
+  done
+}
+
+# --secrets, once the tokens are known and before any container resource
+# exists: the host --glab proxies comes out of token discovery, and by now
+# ENV_ARGS holds every variable another opt-in forwards by bare name. A key
+# variable among those would reach the agent container next to its
+# placeholder.
+check_secret_session() {
+  local i=0 n=${#SECRET_NAMES[@]} a glab
+  [ "$n" -gt 0 ] || return 0
+  glab=$(printf '%s' "${GLAB_PROXY_HOST%%:*}" | tr '[:upper:]' '[:lower:]')
+  while [ "$i" -lt "$n" ]; do
+    if [ "$WITH_GLAB" = "1" ] && [ -n "$GLAB_HOST_TOKEN" ] && [ "${SECRET_HOSTS[$i]}" = "$glab" ]; then
+      secret_fail "${SECRET_NAMES[$i]}" "names ${SECRET_HOSTS[$i]}, which --glab already proxies; drop one of the two"
+    fi
+    for a in ${ENV_ARGS[@]+"${ENV_ARGS[@]}"}; do
+      if [ "$a" = "${SECRET_VARS[$i]}" ]; then
+        secret_fail "${SECRET_NAMES[$i]}" "names a key variable that another flag forwards into the session ($a); drop that flag, or keep the key in a variable of its own"
+      fi
+    done
+    i=$((i + 1))
+  done
+  return 0
 }
 
 validate_opts() {
@@ -793,6 +979,9 @@ validate_opts() {
   fi
   if [ "$WITH_EGRESS_ALLOWLIST" = "1" ]; then
     validate_allowlist
+  fi
+  if [ "$WITH_SECRETS" = "1" ]; then
+    parse_secret_sites
   fi
 }
 
@@ -1296,9 +1485,9 @@ egress_allowed_names() {
 # has no env substitution for ACL values. Its variable inputs are
 # egress_api_host and egress_api_port, which have passed the hostname and port
 # validators in validate_opts, the --glab host and port (discover_tokens'
-# validator), and under --egress-allowlist the file's entries
-# (check_allowlist_entry), so no whitespace, quote, or newline can reach this
-# file.
+# validator), the --secrets hosts and ports (parse_secret_sites), and under
+# --egress-allowlist the file's entries (check_allowlist_entry), so no
+# whitespace, quote, or newline can reach this file.
 # Rule order is the security property:
 #  - the cache manager is refused first (CVE-2024-23638's workaround): the port
 #    rules below would refuse it too, but only by accident.
@@ -1325,7 +1514,7 @@ egress_allowed_names() {
 # deny. Claude Code never does that, and it would still show up in the log;
 # add the providers' published ranges if that's not enough.
 gen_egress_squid_conf() {
-  local name n i=0 k=0
+  local name n i=0 k=0 s=0
   cat <<'EOF'
 http_port 3128
 visible_hostname claude-docker-egress
@@ -1362,6 +1551,14 @@ EOF
     printf 'acl egress_auth_proxy_glab dstdomain -n %s\n' "${GLAB_PROXY_HOST%:*}"
     printf 'acl egress_auth_proxy_glab_port port %s\n' "${GLAB_PROXY_HOST##*:}"
   fi
+  # A --secrets host on a port of its own, like the --glab one.
+  while [ "$s" -lt "${#SECRET_HOSTS[@]}" ]; do
+    if [ -n "${SECRET_PORTS[$s]}" ]; then
+      printf 'acl egress_auth_proxy_secret_%d dstdomain -n %s\n' "$s" "${SECRET_HOSTS[$s]}"
+      printf 'acl egress_auth_proxy_secret_%d_port port %s\n' "$s" "${SECRET_PORTS[$s]}"
+    fi
+    s=$((s + 1))
+  done
   if [ "$WITH_EGRESS_ALLOWLIST" != "1" ]; then
     cat <<'EOF'
 
@@ -1421,12 +1618,19 @@ EOF
 
 # The allows for the auth-proxy sidecar's own ports (gen_egress_squid_conf).
 egress_sidecar_port_rules() {
+  local s=0
   if [ "$API_SIDECAR_ACTIVE" = "1" ]; then
     printf 'http_access allow egress_auth_proxy_api egress_auth_proxy_api_port\n'
   fi
   if egress_glab_port_rule; then
     printf 'http_access allow egress_auth_proxy_glab egress_auth_proxy_glab_port\n'
   fi
+  while [ "$s" -lt "${#SECRET_HOSTS[@]}" ]; do
+    if [ -n "${SECRET_PORTS[$s]}" ]; then
+      printf 'http_access allow egress_auth_proxy_secret_%d egress_auth_proxy_secret_%d_port\n' "$s" "$s"
+    fi
+    s=$((s + 1))
+  done
   return 0
 }
 
@@ -2425,6 +2629,7 @@ build_flags_env() {
   [ "$WITH_REGISTRY" = "1" ] && DOCKER_FLAGS+=("registry")
   [ "$WITH_API" = "1" ]      && DOCKER_FLAGS+=("api")
   [ "$WITH_API_DIRECT" = "1" ] && DOCKER_FLAGS+=("api-direct")
+  [ "$WITH_SECRETS" = "1" ]  && DOCKER_FLAGS+=("secrets")
   [ "$WITH_EGRESS_LOCK" = "1" ] && DOCKER_FLAGS+=("egress-lock")
   [ "$EPHEMERAL" = "1" ]     && DOCKER_FLAGS+=("ephemeral")
   while [ "$k" -lt "${#WORKSPACES[@]}" ]; do
@@ -2877,6 +3082,41 @@ http://claude-docker-api-proxy:8080 {
 CADDY
 }
 
+# --secrets: one site per CLAUDE_DOCKER_SECRET_<NAME>, for the host the user
+# bound the key to. $2 is the name, which has passed ^[A-Z0-9_]+$
+# (parse_secret_sites) and is the one thing written into the text: the
+# heredoc is a constant, and sed puts the name where @NAME@ stands. The site
+# address, the upstream and the header name reach Caddy at config load, the
+# header value per request, all as environment variables named after the
+# secret. Any Authorization header and any header of the configured name the
+# client sent are dropped, then the configured header is set to the real
+# value, on every request: the whole header is replaced, with no pattern, so
+# no byte in the key needs escaping. Request headers are dropped from the
+# access log. No policy: the sidecar knows nothing about the API behind the
+# host, so the key's own scope is the limit.
+stage_secret_proxy_site() {
+  sed "s/@NAME@/$2/g" <<'CADDY' >"$1/sites/secret-$2.caddy" || exit 1
+{$SECRET_PROXY_@NAME@_SITE} {
+	tls internal
+	log {
+		output stdout
+		format filter {
+			wrap json
+			request>headers delete
+		}
+	}
+
+	route {
+		request_header -Authorization
+		request_header -{$SECRET_PROXY_@NAME@_HEADER}
+		request_header {$SECRET_PROXY_@NAME@_HEADER} "{env.SECRET_PROXY_@NAME@_VALUE}"
+
+		reverse_proxy {$SECRET_PROXY_@NAME@_UPSTREAM}
+	}
+}
+CADDY
+}
+
 # The labels reap_orphaned_sidecars decides by, in SIDECAR_LABELS: when the
 # sidecar started and which run.sh (host name, PID namespace and PID) owns it.
 set_sidecar_labels() {
@@ -2889,9 +3129,11 @@ set_sidecar_labels() {
 start_auth_sidecar() {
   local proxy_dir caddy_dir cfg_loaded ca_ready proxy_exited proxy_logs i entry agent_network
   local tls_active=0 services="" direct_hint="" sidecar_env sidecar_hosts
+  local s=0 secret_name secret_site secret_value secret_var secret_user
   # One sidecar per session serves every proxied opt-in that has a credential.
   # --gh / --glab without a host token keep their no-token fallback and add no
-  # site; --api always has one (validate_opts). --*-direct never reach here.
+  # site; --api always has one (validate_opts), and so does every --secrets
+  # entry (parse_secret_sites). --*-direct never reach here.
   if [ "$WITH_GH" = "1" ] && [ -n "$GH_HOST_TOKEN" ]; then
     GH_SIDECAR_ACTIVE=1 tls_active=1
     services="gh" direct_hint="--gh-direct"
@@ -2904,7 +3146,13 @@ start_auth_sidecar() {
     API_SIDECAR_ACTIVE=1
     services="${services:+$services, }api" direct_hint="${direct_hint:+$direct_hint / }--api-direct"
   fi
+  if [ "${#SECRET_NAMES[@]}" -gt 0 ]; then
+    tls_active=1
+    services="${services:+$services, }secrets"
+  fi
   [ -n "$services" ] || return 0
+  # Only the flags with a -direct form have a way around the proxy.
+  [ -z "$direct_hint" ] || direct_hint=", or bypass the proxy with $direct_hint"
 
   proxy_dir="$stage/auth-proxy"
   caddy_dir="$proxy_dir/caddy"
@@ -2947,6 +3195,26 @@ start_auth_sidecar() {
     [ -n "${ANTHROPIC_API_KEY:-}" ] && sidecar_env+=(-e API_PROXY_KEY)
     [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ] && sidecar_env+=(-e API_PROXY_BEARER)
   fi
+  while [ "$s" -lt "${#SECRET_NAMES[@]}" ]; do
+    secret_name="${SECRET_NAMES[$s]}"
+    secret_site="${SECRET_HOSTS[$s]}${SECRET_PORTS[$s]:+:${SECRET_PORTS[$s]}}"
+    # The complete header value, computed host-side like the gh and glab ones.
+    secret_var="${SECRET_VARS[$s]}" secret_user="${SECRET_USERVARS[$s]}"
+    case "${SECRET_SCHEMES[$s]}" in
+      bearer) secret_value="Bearer ${!secret_var}" ;;
+      basic) secret_value="Basic $(printf '%s' "${!secret_user}:${!secret_var}" | base64 | tr -d '\n')" || exit 1 ;;
+      *) secret_value="${!secret_var}" ;;
+    esac
+    export "SECRET_PROXY_${secret_name}_SITE=$secret_site" \
+      "SECRET_PROXY_${secret_name}_UPSTREAM=https://$secret_site" \
+      "SECRET_PROXY_${secret_name}_HEADER=${SECRET_HEADERS[$s]}" \
+      "SECRET_PROXY_${secret_name}_VALUE=$secret_value"
+    stage_secret_proxy_site "$caddy_dir" "$secret_name"
+    sidecar_env+=(-e "SECRET_PROXY_${secret_name}_SITE" -e "SECRET_PROXY_${secret_name}_UPSTREAM"
+      -e "SECRET_PROXY_${secret_name}_HEADER" -e "SECRET_PROXY_${secret_name}_VALUE")
+    s=$((s + 1))
+  done
+  secret_value=""
 
   if ! "$RUNTIME" network create "$AUTH_PROXY_NETWORK" >/dev/null; then
     echo "claude-docker: failed to create network '$AUTH_PROXY_NETWORK' for the auth-proxy sidecar — aborting (no credential was forwarded)" >&2
@@ -2980,7 +3248,7 @@ start_auth_sidecar() {
       ${sidecar_hosts[@]+"${sidecar_hosts[@]}"} \
       -v "$(hostpath "$caddy_dir"):/etc/caddy:ro" \
       "$PROXY_IMAGE" >/dev/null; then
-    echo "claude-docker: failed to start the auth-proxy sidecar ($PROXY_IMAGE) — aborting; no credential was forwarded into any container. Try '$RUNTIME pull $PROXY_IMAGE', or bypass the proxy with $direct_hint." >&2
+    echo "claude-docker: failed to start the auth-proxy sidecar ($PROXY_IMAGE) — aborting; no credential was forwarded into any container. Try '$RUNTIME pull $PROXY_IMAGE'$direct_hint." >&2
     exit 1
   fi
 
@@ -3075,6 +3343,16 @@ start_auth_sidecar() {
     [ -n "${ANTHROPIC_API_KEY:-}" ] && ENV_ARGS+=("-e" "ANTHROPIC_API_KEY=claude-docker-proxy")
     [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ] && ENV_ARGS+=("-e" "ANTHROPIC_AUTH_TOKEN=claude-docker-proxy")
   fi
+  # --secrets: the key's variable holds a placeholder that names the secret,
+  # so a script that checks it is set keeps working. A basic user is not a
+  # secret and goes in by name (parse_secret_sites made sure it is no key).
+  s=0
+  while [ "$s" -lt "${#SECRET_NAMES[@]}" ]; do
+    MOUNT_ARGS+=("--add-host" "${SECRET_HOSTS[$s]}:$proxy_ip")
+    ENV_ARGS+=("-e" "${SECRET_VARS[$s]}=claude-docker-secret:${SECRET_NAMES[$s]}")
+    [ -z "${SECRET_USERVARS[$s]}" ] || ENV_ARGS+=("-e" "${SECRET_USERVARS[$s]}")
+    s=$((s + 1))
+  done
   # The session CA, for the TLS-intercepted sites only. UV_SYSTEM_CERTS makes uv
   # read the OS trust store instead of the webpki roots bundled into its rustls
   # client — without it uv is the one shipped tool that trusts neither the
@@ -3098,8 +3376,11 @@ start_auth_sidecar() {
 # Whether $1 (case-insensitive) is a name the active auth-proxy sidecar
 # answers for, so it must keep resolving to the sidecar.
 sidecar_name() {
-  local name
+  local name h
   name=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  for h in ${SECRET_HOSTS[@]+"${SECRET_HOSTS[@]}"}; do
+    [ "$name" = "$h" ] && return 0
+  done
   case "$name" in
     github.com|api.github.com|uploads.github.com) [ "$GH_SIDECAR_ACTIVE" = "1" ] && return 0 ;;
     claude-docker-api-proxy) [ "$API_SIDECAR_ACTIVE" = "1" ] && return 0 ;;
@@ -3207,6 +3488,9 @@ start_egress_sidecar() {
     if [ "$API_SIDECAR_ACTIVE" = "1" ]; then
       EGRESS_SIDECAR_ARGS+=("--add-host" "claude-docker-api-proxy:$proxy_ip")
     fi
+    for entry in ${SECRET_HOSTS[@]+"${SECRET_HOSTS[@]}"}; do
+      EGRESS_SIDECAR_ARGS+=("--add-host" "$entry:$proxy_ip")
+    done
     # squid resolves every name the agent connects to, so it needs the
     # CLAUDE_DOCKER_ADD_HOSTS entries too: the agent's own /etc/hosts is never
     # consulted for a proxied connection. Names served by the auth-proxy
@@ -4308,6 +4592,7 @@ main() {
   build_cred_mounts
   build_env_args
   discover_tokens
+  check_secret_session
   check_allowlist_session
   build_git_config
   forward_git_identity

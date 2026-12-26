@@ -4669,6 +4669,225 @@ allowlist_main() {
   [[ "$(print_help)" == *"--egress-lock       With --api or --api-direct"* ]]
 }
 
+# --- --secrets ---
+
+# Two parsed secrets, as parse_secret_sites leaves them: a basic one on 443
+# and a custom-header one on its own port.
+secrets_setup() {
+  WITH_SECRETS=1
+  SECRET_NAMES=(JIRA ACME) SECRET_HOSTS=(api.example.com acme.example.com) SECRET_PORTS=("" 8443)
+  SECRET_SCHEMES=(basic header) SECRET_HEADERS=(Authorization X-Api-Key)
+  SECRET_VARS=(JIRA_API_TOKEN ACME_KEY) SECRET_USERVARS=(JIRA_EMAIL "")
+  export JIRA_API_TOKEN=jira_secret JIRA_EMAIL=me@example.com ACME_KEY='acme$1_secret'
+  stage="$BATS_TEST_TMPDIR/stage"; mkdir -p "$stage"
+  AUTH_PROXY_NETWORK=claude-auth-x AUTH_PROXY_SIDECAR=claude-auth-proxy-x
+}
+
+@test "parse_args: --secrets" {
+  parse_args --secrets a
+  [ "$WITH_SECRETS" = 1 ]
+}
+
+@test "validate_opts: CLAUDE_DOCKER_SECRET_* is read only under --secrets" {
+  export CLAUDE_DOCKER_SECRET_ACME="not valid"
+  validate_opts
+  [ "${#SECRET_NAMES[@]}" -eq 0 ]
+  WITH_SECRETS=1
+  run validate_opts
+  [ "$status" -eq 1 ]
+  [[ "$output" == "claude-docker: --secrets: CLAUDE_DOCKER_SECRET_ACME does not have three fields"* ]]
+}
+
+@test "parse_secret_sites: the three schemes, sorted by name, host lowercased, 443 dropped" {
+  export K1=a K2=b K3=c U=me@example.com
+  export CLAUDE_DOCKER_SECRET_B_2="Two.Example.com:8443 basic U:K2"
+  export CLAUDE_DOCKER_SECRET_A="one.example.com:443 bearer K1"
+  export CLAUDE_DOCKER_SECRET_C=$'three.example.com\theader=X-Api-Key  K3'
+  parse_secret_sites
+  [ "${SECRET_NAMES[*]}" = "A B_2 C" ]
+  [ "${SECRET_HOSTS[*]}" = "one.example.com two.example.com three.example.com" ]
+  [ "${SECRET_PORTS[0]}" = "" ] && [ "${SECRET_PORTS[1]}" = 8443 ] && [ "${SECRET_PORTS[2]}" = "" ]
+  [ "${SECRET_SCHEMES[*]}" = "bearer basic header" ]
+  [ "${SECRET_HEADERS[*]}" = "Authorization Authorization X-Api-Key" ]
+  [ "${SECRET_VARS[*]}" = "K1 K2 K3" ]
+  [ "${SECRET_USERVARS[1]}" = U ] && [ -z "${SECRET_USERVARS[0]}" ] && [ -z "${SECRET_USERVARS[2]}" ]
+}
+
+@test "parse_secret_sites: no variable warns and leaves nothing to proxy" {
+  run parse_secret_sites
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no CLAUDE_DOCKER_SECRET_<NAME> variable is set"* ]]
+}
+
+@test "parse_secret_sites: a refusal names the variable and never its content" {
+  export CLAUDE_DOCKER_SECRET_ACME="api.example.com bearer sk-live-1234"
+  run parse_secret_sites
+  [ "$status" -eq 1 ]
+  [[ "$output" == "claude-docker: --secrets: CLAUDE_DOCKER_SECRET_ACME names a key variable that is not a variable name"* ]]
+  [[ "$output" != *sk-live-1234* ]]
+  export K=k CLAUDE_DOCKER_SECRET_ACME="http://api.example.com bearer K"
+  run parse_secret_sites
+  [ "$status" -eq 1 ] && [[ "$output" == *"http:// URL"* ]]
+  CLAUDE_DOCKER_SECRET_ACME="10.0.0.5 bearer K"
+  run parse_secret_sites
+  [ "$status" -eq 1 ] && [[ "$output" == *"IP address"* ]]
+  CLAUDE_DOCKER_SECRET_ACME="api.example.com bearer NOT_SET"
+  run parse_secret_sites
+  [ "$status" -eq 1 ] && [[ "$output" == *"unset or empty"* ]]
+}
+
+@test "parse_secret_sites: one host takes one secret, and --gh / --api keep theirs" {
+  export K=k CLAUDE_DOCKER_SECRET_A="api.example.com bearer K" CLAUDE_DOCKER_SECRET_B="api.example.com:8443 bearer K"
+  run parse_secret_sites
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"CLAUDE_DOCKER_SECRET_B names api.example.com, which CLAUDE_DOCKER_SECRET_A already has"* ]]
+  unset CLAUDE_DOCKER_SECRET_B
+  CLAUDE_DOCKER_SECRET_A="api.github.com bearer K"
+  parse_secret_sites
+  WITH_GH=1
+  run parse_secret_sites
+  [ "$status" -eq 1 ] && [[ "$output" == *"--gh already proxies"* ]]
+  WITH_GH=0 CLAUDE_DOCKER_SECRET_A="api.example.com:8080 bearer K"
+  parse_secret_sites
+  WITH_API=1
+  run parse_secret_sites
+  [ "$status" -eq 1 ] && [[ "$output" == *"collides with the --api proxy port"* ]]
+}
+
+@test "check_secret_session: the --glab host and a key another flag forwards are refused" {
+  secrets_setup
+  check_secret_session
+  WITH_GLAB=1 GLAB_HOST_TOKEN=t GLAB_PROXY_HOST=API.example.com:8443
+  run check_secret_session
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"CLAUDE_DOCKER_SECRET_JIRA names api.example.com, which --glab already proxies"* ]]
+  # No token, no GitLab site: nothing collides.
+  GLAB_HOST_TOKEN=""
+  check_secret_session
+  ENV_ARGS+=(-e ACME_KEY)
+  run check_secret_session
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"CLAUDE_DOCKER_SECRET_ACME names a key variable that another flag forwards into the session (ACME_KEY)"* ]]
+  [[ "$output" != *acme* ]]
+}
+
+@test "build_flags_env: secrets follows the api tags" {
+  WITH_API=1 WITH_SECRETS=1 WITH_EGRESS_LOCK=1
+  build_flags_env
+  [ "${ENV_ARGS[*]: -1}" = "CLAUDE_DOCKER_FLAGS=api,secrets,egress-lock" ]
+}
+
+@test "start_auth_sidecar: --secrets stages a site per secret and wires the agent with placeholders" {
+  secrets_setup
+  run start_auth_sidecar
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"auth-proxy sidecar 'claude-auth-proxy-x' is active for secrets"* ]]
+  start_auth_sidecar 2>/dev/null
+  [ "$SECRET_PROXY_JIRA_SITE" = api.example.com ] && [ "$SECRET_PROXY_JIRA_UPSTREAM" = https://api.example.com ]
+  [ "$SECRET_PROXY_JIRA_HEADER" = Authorization ]
+  [ "$SECRET_PROXY_JIRA_VALUE" = "Basic $(printf 'me@example.com:jira_secret' | base64)" ]
+  [ "$SECRET_PROXY_ACME_SITE" = acme.example.com:8443 ] && [ "$SECRET_PROXY_ACME_UPSTREAM" = https://acme.example.com:8443 ]
+  [ "$SECRET_PROXY_ACME_HEADER" = X-Api-Key ] && [ "$SECRET_PROXY_ACME_VALUE" = 'acme$1_secret' ]
+  grep -q '^{$SECRET_PROXY_JIRA_SITE} {$' "$stage/auth-proxy/caddy/sites/secret-JIRA.caddy"
+  grep -q 'request_header {$SECRET_PROXY_ACME_HEADER} "{env.SECRET_PROXY_ACME_VALUE}"' "$stage/auth-proxy/caddy/sites/secret-ACME.caddy"
+  [ ! -e "$stage/auth-proxy/caddy/sites/gh.caddy" ] && [ ! -e "$stage/auth-proxy/caddy/sites/api.caddy" ]
+  local mounts envs
+  mounts=$(lines_of "${MOUNT_ARGS[@]}") envs=$(lines_of "${ENV_ARGS[@]}")
+  [[ "$mounts" == *$'--add-host\napi.example.com:10.0.0.2'* ]]
+  [[ "$mounts" == *$'--add-host\nacme.example.com:10.0.0.2'* ]]
+  [[ "$mounts" == *"auth-proxy/root.crt:/usr/local/share/ca-certificates/claude-docker-auth-proxy.crt:ro"* ]]
+  [[ "$envs" == *$'-e\nJIRA_API_TOKEN=claude-docker-secret:JIRA\n-e\nJIRA_EMAIL\n'* ]]
+  [[ "$envs" == *$'-e\nACME_KEY=claude-docker-secret:ACME'* ]]
+  [[ "$envs" == *"UV_SYSTEM_CERTS=1"* ]]
+  grep -q -- "-e SECRET_PROXY_JIRA_SITE -e SECRET_PROXY_JIRA_UPSTREAM -e SECRET_PROXY_JIRA_HEADER -e SECRET_PROXY_JIRA_VALUE " "$CALLS"
+  # The keys, and the basic value built from one, are on no command line, in
+  # no staged file and in nothing the agent container is given.
+  local leak
+  for leak in jira_secret 'acme$1_secret' "$(printf 'me@example.com:jira_secret' | base64)"; do
+    run ! grep -qF -- "$leak" "$CALLS"
+    run ! grep -rqF -- "$leak" "$stage"
+    [[ "$envs" != *"$leak"* ]] && [[ "$mounts" != *"$leak"* ]]
+  done
+}
+
+@test "start_auth_sidecar: one sidecar serves gh and the secrets" {
+  secrets_setup
+  WITH_GH=1 GH_HOST_TOKEN=gho_secret
+  run start_auth_sidecar
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"is active for gh, secrets"* ]]
+  [ "$(grep -c "^docker run -d" "$CALLS")" -eq 1 ]
+}
+
+@test "start_auth_sidecar: a start failure with only secrets names no -direct flag" {
+  secrets_setup
+  STUB_FAIL="run"
+  run start_auth_sidecar
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Try 'docker pull "*"'." ]]
+  [[ "$output" != *"bypass the proxy"* ]]
+}
+
+@test "build_host_args: a secret host is skipped, whatever its port" {
+  secrets_setup
+  ADD_HOSTS=(ACME.example.com:10.1.2.3 other.example.com:10.1.2.4)
+  run build_host_args
+  [[ "$output" == *"entry 'ACME.example.com:10.1.2.3' skipped"* ]]
+  build_host_args 2>/dev/null
+  [ "$(lines_of "${MOUNT_ARGS[@]}")" = $'--add-host\nother.example.com:10.1.2.4' ]
+}
+
+@test "gen_egress_squid_conf: a secret host's own port is opened for that host only" {
+  secrets_setup
+  egress_api_host=gw.eu egress_api_port=443
+  run gen_egress_squid_conf
+  [[ "$output" == *$'\nacl egress_auth_proxy_secret_1 dstdomain -n acme.example.com\nacl egress_auth_proxy_secret_1_port port 8443\n'* ]]
+  [[ "$output" == *$'http_access allow egress_model_endpoint egress_model_port\nhttp_access allow egress_auth_proxy_secret_1 egress_auth_proxy_secret_1_port\nhttp_access deny !egress_ports\n'* ]]
+  # The secret on 443 needs no rule.
+  [[ "$output" != *egress_auth_proxy_secret_0* ]]
+  [[ "$output" != *api.example.com* ]]
+}
+
+@test "gen_egress_squid_conf: under the allowlist a secret port sits with the sidecar allows, and adds no name" {
+  allowlist_setup $'.example.com\n'
+  validate_opts
+  secrets_setup
+  run gen_egress_squid_conf
+  local rules
+  rules=$(rules_of "$output")
+  [ "$(rule_at "$rules" "allow egress_auth_proxy_secret_1 egress_auth_proxy_secret_1_port")" -gt "$(rule_at "$rules" "deny egress_model_providers")" ]
+  [ "$(rule_at "$rules" "allow egress_auth_proxy_secret_1 egress_auth_proxy_secret_1_port")" -lt "$(rule_at "$rules" "deny !egress_ports")" ]
+  run ! grep -q '^acl egress_allowed_names dstdomain -n acme.example.com$' <<<"$output"
+}
+
+@test "start_egress_sidecar: squid resolves the secret hosts to the auth sidecar" {
+  egress_setup
+  secrets_setup
+  proxy_ip=10.0.0.9
+  start_egress_sidecar 2>/dev/null
+  local run_line
+  run_line=$(grep "^docker run -d --name claude-egress-proxy-x" "$CALLS")
+  [[ "$run_line" == *"--add-host api.example.com:10.0.0.9 "* ]]
+  [[ "$run_line" == *"--add-host acme.example.com:10.0.0.9 "* ]]
+}
+
+@test "check_allowlist_session: every secret host needs an entry, port or not" {
+  allowlist_setup $'api.example.com\n'
+  validate_opts
+  secrets_setup
+  run check_allowlist_session
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--gh / --glab / --secrets auth-proxy sidecar"* ]]
+  [[ "$output" == *"team.allow: acme.example.com" ]]
+  local list
+  for list in .example.com $'api.example.com\nACME.example.com:9000'; do
+    allowlist_setup "$list"
+    validate_opts
+    secrets_setup
+    check_allowlist_session
+  done
+}
+
 @test "the squid harness's expected config list matches what these tests write" {
   local dir="${BATS_TEST_DIRNAME}/../egress-proxy"
   diff <(sed -e '/^#/d' -e '/^$/d' "$dir/expected-configs.txt" | sort) \
