@@ -76,7 +76,7 @@ The facts below were measured in the current image (npm 12.2.3, pnpm 12.27/12.29
 The smoke suite runs offline-safe checks:
 
 - `npm config get min-release-age` prints `1`;
-- the global config file is root-owned and not writable by the session user;
+- the global config file is root-owned and not writable by a non-root session user;
 - `npm ci` from a lockfile with a local `file:` dependency succeeds;
 - `uv --show-settings` outside a project shows no global `exclude-newer`.
 
