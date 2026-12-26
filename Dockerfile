@@ -375,6 +375,23 @@ EOF
 RUN ln -sfn ../g/ghostty /usr/share/terminfo/x/xterm-ghostty \
  && infocmp xterm-ghostty >/dev/null
 
+# Runtime release-age window for npm (#178): `npm install` / `npx` in a session
+# skip versions published less than a day ago, matching pnpm's own default
+# (minimumReleaseAge 1440). npm 12 already blocks unapproved dependency install
+# scripts, so no ignore-scripts here (it would also stop the project's own
+# `npm run` pre/post hooks). Written to npm's global config — the lowest
+# precedence layer — so a user ~/.npmrc (incl. the one --registry mounts), a
+# project .npmrc, npm_config_* env or a flag still override it, and installs
+# from a lockfile (`npm ci`) are unaffected. Root-owned: the session user can
+# override it but not edit it. It must come AFTER every build-time
+# `npm install -g`: a weekly pin bump can be under a day old. No uv or pnpm
+# equivalent on purpose — see docs/security.md "Runtime package installs".
+RUN npmrc="$(npm config get globalconfig)" \
+ && mkdir -p "$(dirname "$npmrc")" \
+ && printf 'min-release-age=1\n' > "$npmrc" \
+ && chmod 0644 "$npmrc" \
+ && [ "$(npm config get min-release-age)" = "1" ]
+
 # DISABLE_AUTOUPDATER=1 keeps the pinned CLAUDE_CODE_VERSION authoritative —
 # without it, claude auto-replaces itself at runtime, defeating the
 # --ignore-scripts supply-chain pinning above. Bump the image to upgrade.

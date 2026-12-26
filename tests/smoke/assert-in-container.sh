@@ -259,6 +259,81 @@ check_path_order() {
 }
 
 # ---------------------------------------------------------------------------
+# 3. (cont.) Runtime package-manager defaults (#178)
+# ---------------------------------------------------------------------------
+
+check_package_managers() {
+  # npm's global config (lowest precedence) holds back releases younger than a
+  # day. Root-owned so the session can override it but not quietly edit it.
+  local npmrc tmp
+  npmrc=$(npm config get globalconfig)
+  assert_eq "npm-min-release-age-default" "$(cd / && npm config get min-release-age)" "1"
+  assert_eq "npm-globalconfig-owner" "$(stat -c %U "$npmrc" 2>&1)" "root"
+  # A root session (a root host user, uid=0 cell) owns the file and every other
+  # image path anyway; the read-only property is for the dropped user.
+  if [ ! -f "$npmrc" ]; then
+    fail "npm-globalconfig-readonly: $npmrc does not exist"
+  elif [ "$(id -u)" = "0" ]; then
+    pass "npm-globalconfig-readonly: skipped, session runs as root"
+  elif [ -w "$npmrc" ]; then
+    fail "npm-globalconfig-readonly: $npmrc is writable by UID $(id -u)"
+  else
+    pass "npm-globalconfig-readonly: $npmrc is not writable by UID $(id -u)"
+  fi
+
+  # Everything below works offline in a scratch dir, so it holds under --ro,
+  # --ephemeral and egress-locked cells alike.
+  tmp=$(mktemp -d)
+
+  # A project .npmrc outranks the global default.
+  mkdir -p "$tmp/npm/dep"
+  printf '{"name":"dep","version":"1.0.0"}\n' >"$tmp/npm/dep/package.json"
+  printf '{"name":"proj","version":"1.0.0","dependencies":{"dep":"file:dep"}}\n' \
+    >"$tmp/npm/package.json"
+  printf 'min-release-age=0\n' >"$tmp/npm/.npmrc"
+  assert_eq "npm-project-npmrc-overrides" "$(cd "$tmp/npm" && npm config get min-release-age)" "0"
+  rm "$tmp/npm/.npmrc"
+
+  # Installs from an existing lockfile are untouched by the default.
+  if (cd "$tmp/npm" \
+      && npm install --package-lock-only --offline --no-audit --no-fund >/dev/null 2>&1 \
+      && npm ci --offline --no-audit --no-fund >/dev/null 2>&1); then
+    pass "npm-ci-lockfile: npm ci installs from package-lock.json under the default"
+  else
+    fail "npm-ci-lockfile: npm ci failed under the image's npm defaults"
+  fi
+
+  # No image-wide uv cooldown: it would break `uv sync --locked` in every
+  # project locked without one. XDG_CONFIG_HOME points away from any user
+  # uv.toml, so only system config and env are in play.
+  local uv_settings
+  uv_settings=$(cd "$tmp" && XDG_CONFIG_HOME="$tmp/xdg" \
+    uv pip install --show-settings smoke-placeholder 2>&1 | grep -A1 'exclude_newer:' || true)
+  if printf '%s\n' "$uv_settings" | grep -q 'global: None'; then
+    pass "uv-no-global-exclude-newer"
+  else
+    fail "uv-no-global-exclude-newer: uv reports a global cutoff: ${uv_settings:-<no exclude_newer in --show-settings>}"
+  fi
+
+  mkdir -p "$tmp/uv"
+  printf '[project]\nname = "smoke"\nversion = "0"\nrequires-python = ">=3.8"\ndependencies = []\n' \
+    >"$tmp/uv/pyproject.toml"
+  if (cd "$tmp/uv" && unset UV_EXCLUDE_NEWER \
+      && export XDG_CONFIG_HOME="$tmp/xdg" UV_OFFLINE=1 \
+        UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$tmp/uv-cache" \
+      && uv lock -q >/dev/null 2>&1 \
+      && cp uv.lock uv.lock.orig \
+      && uv sync --locked -q >/dev/null 2>&1 \
+      && cmp -s uv.lock uv.lock.orig); then
+    pass "uv-sync-locked: uv sync --locked succeeds and leaves uv.lock unchanged"
+  else
+    fail "uv-sync-locked: uv sync --locked failed or rewrote uv.lock"
+  fi
+
+  rm -rf "$tmp"
+}
+
+# ---------------------------------------------------------------------------
 # 3a. git ownership check — only the workspaces run.sh vouched for are trusted
 # ---------------------------------------------------------------------------
 
@@ -975,6 +1050,7 @@ main() {
   check_identity
   check_security
   check_path_order
+  check_package_managers
   check_git_trust
   check_git_config_ro
   check_git_hooks_ro

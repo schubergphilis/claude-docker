@@ -643,6 +643,7 @@ stub_checks() {
   check_identity() { pass c2; }
   check_security() { pass c3; }
   check_path_order() { pass c4; }
+  check_package_managers() { pass c4a; }
   check_git_trust() { pass c4b; }
   check_git_config_ro() { pass c4c; }
   check_git_hooks_ro() { pass c4d; }
@@ -659,7 +660,7 @@ stub_checks() {
   check_settings() { fail settings; }
   run main
   [ "$status" -eq 1 ]
-  [[ "$output" == *"Results: 13 passed, 1 failed"* ]]
+  [[ "$output" == *"Results: 14 passed, 1 failed"* ]]
   [[ "$output" == *"RESULT: FAIL" ]]
   [[ "$output" != *"RESULT: PASS"* ]]
 }
