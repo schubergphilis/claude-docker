@@ -211,6 +211,8 @@ Token alternative: instead of (or in addition to) the credentials file, export `
 
 Mounts are read-only and composable with other flags; `--registry` does **not** require `--aws`. Resolution policy is whatever your host config already expresses: setting a default registry/index natively _replaces_ the public default (confining resolution to your feed), and re-adding public registries is done in your own native config — the wrapper imposes no policy of its own.
 
+The image's npm cooldown (`min-release-age=1`, see [Runtime package installs](security.md#threat-model)) sits in npm's global config, below your forwarded `~/.npmrc`. A forwarded file that doesn't set `min-release-age` leaves the one-day window in force; one that sets it wins. If your feed doesn't return publish times, npm may fail to resolve packages under the window: set `min-release-age=0` in that `~/.npmrc`.
+
 If you've relocated your npm config via `npm_config_userconfig` / `NPM_CONFIG_USERCONFIG`, that path is sourced instead of `~/.npmrc` (and still mounted at the container's default `/root/.npmrc`), so a relocated config doesn't silently fall through to public npm.
 
 Standard AWS CodeArtifact flow (the per-tool `login` commands write the token into the native config files the flag then mounts):
