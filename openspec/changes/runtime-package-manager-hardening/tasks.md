@@ -1,7 +1,7 @@
 ## 1. npm release-age default
 
-- [ ] 1.1 Add a Dockerfile layer after the last build-time `npm install -g` that writes `$(npm config get globalconfig)` (`/usr/etc/npmrc`) with `min-release-age=1`, root-owned, mode 0644, with a comment naming #178, the build-order reason and the precedence. Verify with `docker build` and `docker run --rm <img> npm config get min-release-age` → `1`.
-- [ ] 1.2 Add smoke assertions in `tests/smoke/assert-in-container.sh`:
+- [x] 1.1 Add a Dockerfile layer after the last build-time `npm install -g` that writes `$(npm config get globalconfig)` (`/usr/etc/npmrc`) with `min-release-age=1`, root-owned, mode 0644, with a comment naming #178, the build-order reason and the precedence. Verify with `docker build` and `docker run --rm <img> npm config get min-release-age` → `1`.
+- [x] 1.2 Add smoke assertions in `tests/smoke/assert-in-container.sh`:
   - `npm config get min-release-age` is `1`;
   - the global config file is owned by root and not writable by a non-root session user;
   - a project `.npmrc` with `min-release-age=0` overrides the default;
@@ -12,7 +12,7 @@
 
 ## 2. Locked installs stay intact
 
-- [ ] 2.1 Add a smoke assertion that `uv` outside a project reports no global `exclude-newer` (`--show-settings`), and that `uv sync --locked` succeeds offline on a no-dependency project fixture. Verify with `tests/smoke/smoke.sh`.
+- [x] 2.1 Add a smoke assertion that `uv` outside a project reports no global `exclude-newer` (`--show-settings`), and that `uv sync --locked` succeeds offline on a no-dependency project fixture. Verify with `tests/smoke/smoke.sh`.
 
 ## 3. Documentation
 
@@ -27,7 +27,7 @@
 
 ## 4. Integration
 
-- [ ] 4.1 Run the local checks from CONTRIBUTING.md and `openspec validate runtime-package-manager-hardening --strict`, and confirm both pass.
+- [x] 4.1 Run the local checks from CONTRIBUTING.md and `openspec validate runtime-package-manager-hardening --strict`, and confirm both pass.
 
 ## Workflow follow-up
 
