@@ -8,7 +8,7 @@
   - `npm ci` succeeds from a lockfile with a local `file:` dependency.
 
   Verify with `tests/smoke/smoke.sh` against the built image.
-- [ ] 1.3 Check the `--registry` precedence by hand. A mounted host `~/.npmrc` without the key leaves `npm config get min-release-age` at `1`; one with `min-release-age=0` prints `0`. Record the result in the PR description.
+- [x] 1.3 Check the `--registry` precedence by hand. A mounted host `~/.npmrc` without the key leaves `npm config get min-release-age` at `1`; one with `min-release-age=0` prints `0`. Record the result in the PR description.
 
 ## 2. Locked installs stay intact
 
@@ -16,14 +16,14 @@
 
 ## 3. Documentation
 
-- [ ] 3.1 Add a "Runtime package installs" entry to the threat model in `docs/security.md`. It covers:
+- [x] 3.1 Add a "Runtime package installs" entry to the threat model in `docs/security.md`. It covers:
   - what npm, pnpm and uv refuse by default, and why uv has no cooldown;
   - what still runs (project scripts, approved scripts, the `pnpm dlx` package's own build, uv sdist builds, and `no-build` as the uv refusal setting);
   - that these defaults are not a boundary;
   - the team routes: `--egress-allowlist` enforces, while `--registry` and child-image system config are defaults.
 
   Link it from the existing runtime code-fetch bullet. Verify that every scenario of "runtime package-install policy documented in the threat model" is covered.
-- [ ] 3.2 In `docs/auth.md` (Private package registries), note that a forwarded `~/.npmrc` overrides the image's `min-release-age` only when it sets the key. Also note that a feed without publish times may need `min-release-age=0` there. Verify the links with `lychee`.
+- [x] 3.2 In `docs/auth.md` (Private package registries), note that a forwarded `~/.npmrc` overrides the image's `min-release-age` only when it sets the key. Also note that a feed without publish times may need `min-release-age=0` there. Verify the links with `lychee`.
 
 ## 4. Integration
 
