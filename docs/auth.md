@@ -20,6 +20,7 @@ Credentials are opt-in per run — the [Credential opt-in](#credential-opt-in) t
 | `--registry` | Surface host-native private package-registry config so in-container `uv` / `pnpm` / pip installs resolve against your private feed (CodeArtifact, Artifactory, Nexus, …) instead of public npm/PyPI. Read-only mounts of `~/.npmrc` / `uv.toml` / `pip.conf` plus `UV_INDEX_*` / `npm_config_registry` / `PIP_*` env when set. `~/.netrc` is intentionally **not** mounted (too broad). Runtime-only; the build is unaffected. **Whole-file mounts** — see [Private package registries](#private-package-registries) for the full channel list and the scoping caution. |
 | `--api` | Claude Code talks to your LLM gateway (LiteLLM, enterprise proxy) instead of the in-container OAuth login. `ANTHROPIC_BASE_URL` and the `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` credential go to the per-session **auth proxy sidecar**; the agent container gets a sidecar base URL and placeholders. `ANTHROPIC_CUSTOM_HEADERS` / `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` / `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` / `CLAUDE_CODE_MAX_CONTEXT_TOKENS` are forwarded by name when set. Optional private CA via `CLAUDE_DOCKER_API_CA`. Bedrock/Vertex are not covered yet. See [Custom model endpoint](#custom-model-endpoint). |
 | `--api-direct` | Same as `--api`, but forwards the base URL and credential into the agent container too — no sidecar. Mutually exclusive with `--api`. |
+| `--secrets` | API keys for hosts you name: each `CLAUDE_DOCKER_SECRET_<NAME>='<host>[:port] <scheme> <spec>'` variable on the host binds one key to one `https` host. The key goes to the per-session **auth proxy sidecar**, which sets the real `Authorization` (Bearer or Basic) or custom header on every request to that host; the agent container gets the placeholder `claude-docker-secret:<NAME>`. Without the flag the variables are ignored. See [Secret sites](#secret-sites---secrets). |
 | `--egress-lock` | With `--api` or `--api-direct`: **lock model traffic** to the `ANTHROPIC_BASE_URL` endpoint and log the connections that go through its proxy; see [API egress lock](#api-egress-lock). |
 | `--egress-allowlist[=FILE]` | With `--egress-lock`: **refuse every host** except the model endpoint and the hosts in one allowlist file; see [Egress allowlist](#egress-allowlist). |
 
@@ -319,6 +320,85 @@ claude-docker --az ~/repo
 
 Under `--az`, `CLAUDE_DOCKER_AZ_CA` (PEM) is mounted read-only and installed into the container's system trust store by the entrypoint, before privilege drop, so `az` **and** `git` / `curl` to the server trust it. The host path itself is not forwarded; inside the container the `az` wrapper points `REQUESTS_CA_BUNDLE` at the system bundle (Mozilla roots plus your CA). A set path that isn't a file is a startup error. Ignored without `--az`. A host `REQUESTS_CA_BUNDLE` is deliberately not used: it is often set for other reasons, and this CA is trusted for **every** TLS connection in the container (git, npm, uv, curl), not only the server. Prefer a PEM with just the server's CA over a full bundle.
 
+## Secret sites (`--secrets`)
+
+`--secrets` is for an API key that belongs to none of the built-in providers: a script in the session that reads tickets from an issue tracker, say. The key goes to the session's [auth proxy sidecar](#github-auth-proxy) and stays there. You name the host it belongs to, and the sidecar adds the key to every request for that host. The agent container gets a placeholder.
+
+One environment variable per key, set on the host:
+
+```
+CLAUDE_DOCKER_SECRET_<NAME>='<host>[:port] <scheme> <spec>'
+```
+
+`NAME` is letters `A-Z`, digits and `_`. The value names variables, never the key itself, so it is safe in a shell profile or an env file:
+
+| Scheme | The sidecar sends |
+| --- | --- |
+| `bearer <VAR>` | `Authorization: Bearer $VAR` |
+| `basic <USERVAR>:<VAR>` | `Authorization: Basic base64($USERVAR:$VAR)` |
+| `header=<Header-Name> <VAR>` | `<Header-Name>: $VAR` |
+
+Without `--secrets` these variables are ignored. They are read from the host environment only, never from a workspace, so a session can't bind a key to a host of its choosing.
+
+### Example: Jira Cloud with a scoped API token
+
+```bash
+export JIRA_EMAIL=me@example.com
+export JIRA_API_TOKEN="op://<vault>/<item>/credential"
+export CLAUDE_DOCKER_SECRET_JIRA='api.atlassian.com basic JIRA_EMAIL:JIRA_API_TOKEN'
+op run --no-masking -- claude-docker --secrets ~/repo
+```
+
+`op run` swaps the reference for the token on the host before `claude-docker` starts, as in [`ANTHROPIC_AUTH_TOKEN` from 1Password](#anthropic_auth_token-from-1password). In the session, `JIRA_API_TOKEN` is `claude-docker-secret:JIRA` and `JIRA_EMAIL` is your address. A script sends the request the way Jira's documentation says, and the sidecar replaces the `Authorization` header on the way out:
+
+```bash
+curl -s -u "$JIRA_EMAIL:$JIRA_API_TOKEN" \
+  "https://api.atlassian.com/ex/jira/<cloud-id>/rest/api/3/issue/<issue-key>"
+```
+
+A scoped Atlassian API token works only on `api.atlassian.com/ex/jira/<cloud-id>`, not on `<site>.atlassian.net`. The cloud ID is in `https://<site>.atlassian.net/_edge/tenant_info`.
+
+### What happens
+
+- **One site per secret host.** The host resolves to the sidecar in the agent container (`--add-host`), and the sidecar answers for it with a certificate from the session CA, the one `--gh` and `--glab` use. It forwards to `https://<host>[:port]`. Other hostnames resolve normally and never see the key.
+- **The whole header is replaced.** On every request to the host the sidecar removes any `Authorization` header and any header of the configured name the client sent, then sets the configured header to the real value. Nothing is substituted inside a header, so no character in the key needs escaping, and Basic auth works. A request that carries no credential at all gets the header too.
+- **A key goes to its own host only.** One host takes one secret, whatever the port.
+- **In the agent container** `VAR` holds `claude-docker-secret:<NAME>`, so a script that checks the variable is set keeps working. A basic `USERVAR` is not a secret (an email address, a user name) and is forwarded as it is. The real key is passed to the sidecar as an environment variable by name; it is never on a `docker run` command line or in a file.
+- **Audit log** entries carry the host, method, path and status. Request headers are left out entirely. View it with `docker logs <sidecar-name>`; the name is printed at startup.
+- **No request policy.** Unlike `--gh` and `--glab`, the sidecar knows nothing about the API behind the host, so it forwards every method and path. Scope the key itself to what the session needs.
+
+### Startup checks
+
+The session refuses to start, before any container exists, when a `CLAUDE_DOCKER_SECRET_<NAME>` variable:
+
+- has a name with anything but `A-Z`, digits and `_`, or a value that isn't three fields;
+- uses a scheme other than `bearer`, `basic` and `header=<Header-Name>`;
+- names a variable that is unset or empty (so a failed `op read` stops here), or a basic user whose value contains `:`;
+- names an `http://` URL, any other URL, an IP address, `localhost`, or a model provider's host instead of `<host>[:port]`;
+- names a host that `--gh`, `--glab` or `--api` already proxies, or that another secret has;
+- uses port 8080 while `--api` is active;
+- names a basic user variable that holds a secret's key, or a key variable that another flag forwards into the session (`NPM_TOKEN` under `--registry`, for example).
+
+The message names the variable and the rule it breaks, not the value: if the key itself was written where a variable name belongs, it isn't printed. `--secrets` with no `CLAUDE_DOCKER_SECRET_<NAME>` variable set prints a warning and starts.
+
+Under [`--egress-allowlist`](#egress-allowlist) every secret host must be covered by an entry, like the `--glab` host.
+
+### Limitations
+
+- **The key must travel in one request header.** A key in the query string or the request body, a signed request (AWS SigV4, HMAC), and a non-HTTP protocol are out of reach. So is an OAuth client secret that is exchanged for a token; [#290](https://github.com/schubergphilis/claude-docker/issues/290) tracks that route.
+- **The client must trust the session CA.** The CA is in the container's system trust store, so `curl`, `git`, Node and `uv` work as they are. Python `requests` and `httpx` use their own bundle and fail with a certificate error until you point them at the system one:
+
+  ```bash
+  export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt   # requests
+  export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt        # httpx
+  ```
+
+  A client that pins the service's certificate can't be proxied at all.
+- **The session can use the key while it runs.** The key itself can't be read or taken out of the session, but a session that was misled can call the API through the sidecar until it ends. See the [threat model](security.md#threat-model).
+- **An endpoint that echoes request headers** on the secret host hands the key back to whoever calls it. Bind a key to the API's own host, not to a host that also serves a debugging or echo endpoint.
+- **A host is a hostname the sidecar reaches over `https` with a public certificate.** Plain `http://`, an IP address and a certificate from a private CA are not supported.
+- **The key is read once, at launch.** Start a new session after rotating it.
+
 ## API egress lock
 
 `--egress-lock` (with `--api` or `--api-direct`) locks Claude Code's **model traffic** to your `ANTHROPIC_BASE_URL` gateway and logs every connection that goes through its proxy, so you can show a customer that prompts only went to, say, an EU-hosted gateway. Everything else (git, npm, PyPI, the web) stays reachable: only model traffic is restricted, and there is no allowlist to maintain. To refuse everything else too, add [`--egress-allowlist`](#egress-allowlist). It is a separate opt-in because most gateway users don't need it: plain `--api` / `--api-direct` sessions, and sessions without either, are unchanged. `--egress-lock` without one of them refuses to start.
@@ -404,11 +484,11 @@ op run --env-file team-eu.env --no-masking -- claude-docker --api --egress-lock 
 - IP addresses in any form (`10.0.0.5`, `10.5`, `167772165`, `0x7f000001`): list hosts by name. An `ANTHROPIC_BASE_URL` that is an IPv4 address still works;
 - the model providers' hosts (`anthropic.com`, `claude.ai`, `claude.com` and their subdomains), which the lock refuses anyway.
 
-**Ports.** Every listed name is reachable on 80 and 443, with `CONNECT` only to 443. An entry with `:port` adds that port for the names it covers; it doesn't replace 80/443. The endpoint keeps its own port, `claude-docker-api-proxy` 8080, and a `--glab` host its own port. Nothing else.
+**Ports.** Every listed name is reachable on 80 and 443, with `CONNECT` only to 443. An entry with `:port` adds that port for the names it covers; it doesn't replace 80/443. The endpoint keeps its own port, `claude-docker-api-proxy` 8080, and a `--glab` host or a `--secrets` host its own port. Nothing else.
 
 **Nothing is implied.** Credential flags (`--gh`, `--gh-direct`, `--glab`, `--glab-direct`, `--tfe`, `--az`, `--aws`, `--registry`) add no hosts: list what each needs, or its traffic is refused and the end-of-session summary names the host. For example, `--tfe` needs `app.terraform.io`; `--registry` needs your feed's host; GitHub needs `github.com`, `api.github.com` and `uploads.github.com`, plus `codeload.github.com` and `objects.githubusercontent.com` for archives and release assets (`.github.com` covers the first four).
 
-**`--gh` and `--glab` with a token** run the [auth-proxy sidecar](#github-auth-proxy), which the agent can reach without squid and which forwards to its upstream regardless of the list. So under `--egress-allowlist` the session refuses to start unless `github.com`, `api.github.com` and `uploads.github.com` (for `--gh`) or the GitLab host (for `--glab`) are covered by an entry, exact or `.suffix`, and it refuses `CLAUDE_DOCKER_GH_UPSTREAM` / `CLAUDE_DOCKER_GLAB_UPSTREAM`. Without a token there is no sidecar, and their traffic goes through squid like any other.
+**`--gh` and `--glab` with a token** run the [auth-proxy sidecar](#github-auth-proxy), which the agent can reach without squid and which forwards to its upstream regardless of the list. So under `--egress-allowlist` the session refuses to start unless `github.com`, `api.github.com` and `uploads.github.com` (for `--gh`) or the GitLab host (for `--glab`) are covered by an entry, exact or `.suffix`, and it refuses `CLAUDE_DOCKER_GH_UPSTREAM` / `CLAUDE_DOCKER_GLAB_UPSTREAM`. Without a token there is no sidecar, and their traffic goes through squid like any other. The same holds for `--secrets`: every secret host must be covered by an entry.
 
 **Who can change the list.** Only the host. The file must lie outside every workspace the session mounts, read-only ones included: `run.sh` resolves its symlinks and its directory's, and those of each workspace, before comparing. The same goes for `CLAUDE_DOCKER_GH_POLICY` / `CLAUDE_DOCKER_GLAB_POLICY` snippets. The file is read once into memory, so the bytes checked, hashed and used are the same; NUL and other control bytes (except tab, CR, LF) are refused, and so is a symlink chain longer than 40 links. Keep the file, and any env file that names it, outside every workspace, and don't run an allowlist session on `$HOME`: a session that can write them can widen the list of the next session. A hard link into a workspace can't be detected by path.
 

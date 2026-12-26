@@ -7,8 +7,11 @@ heredoc, so its `{$VAR}` / `{env.VAR}` references reach Caddy unexpanded and no
 credential is ever baked into a staged file. Each heredoc is run through bash
 with those variables set and must come out byte for byte.
 
-Behavioural half: run.sh's own staging functions write the gh, glab and api
-site config into a temp dir, a real Caddy serves it, and mock upstreams record
+The --secrets sites come from one such heredoc, with only the secret's name
+filled in.
+
+Behavioural half: run.sh's own staging functions write the gh, glab, api and
+secret site config into a temp dir, a real Caddy serves it, and mock upstreams record
 what arrives. Skipped unless a `caddy` binary is on PATH (or named by CADDY_BIN) —
 use the version pinned in run.sh's PROXY_IMAGE; CI copies it out of that image
 and sets CLAUDE_DOCKER_TEST_REQUIRE_CADDY=1 so a missing binary fails. gh's sites listen on :443 in
@@ -47,7 +50,17 @@ SECRETS = {
     "GH_HOST_TOKEN": "LEAK", "GLAB_HOST_TOKEN": "LEAK",
     "GLAB_PROXY_SITE": "LEAK", "GLAB_PROXY_UPSTREAM": "LEAK",
     "API_PROXY_UPSTREAM": "LEAK", "API_PROXY_PREFIX": "LEAK",
+    "SECRET_PROXY_ACME_SITE": "LEAK", "SECRET_PROXY_ACME_UPSTREAM": "LEAK",
+    "SECRET_PROXY_ACME_HEADER": "LEAK", "SECRET_PROXY_ACME_VALUE": "LEAK",
 }
+# The --secrets site template: the one staged file that is not `cat`ed as it
+# is, because sed puts the secret's name where @NAME@ stands.
+SECRET_TEMPLATE = re.compile(
+    r"^[ \t]*sed \"s/@NAME@/\$2/g\" <<'CADDY' >\"\$1/sites/secret-\$2\.caddy\"[^\n]*\n(.*?\n)CADDY\n",
+    re.S | re.M,
+)
+# A key with everything a pattern-based substitution would trip over.
+AWKWARD_KEY = "sk$1-${x}\\2{env.HOME}&"
 
 
 class ConstantConfigTest(unittest.TestCase):
@@ -72,6 +85,23 @@ class ConstantConfigTest(unittest.TestCase):
         self.assertIn("{env.GH_PROXY_BEARER}", found["sites/gh.caddy"])
         self.assertIn("{env.GLAB_PROXY_BEARER}", found["sites/glab.caddy"])
         self.assertIn("import /etc/caddy/sites/*.caddy", found["Caddyfile"])
+
+    def test_secret_site_is_one_template_with_only_the_name_filled_in(self):
+        found = SECRET_TEMPLATE.findall(RUN_SH.read_text())
+        self.assertEqual(len(found), 1, "one quoted heredoc feeds stage_secret_proxy_site")
+        template = found[0]
+        with tempfile.TemporaryDirectory() as d:
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **SECRETS}
+            subprocess.run(["bash", "-c", 'source "$1"; stage_proxy_root "$2"; stage_secret_proxy_site "$2" ACME',
+                            "_", str(RUN_SH), d], env=env, check=True)
+            out = (Path(d) / "sites" / "secret-ACME.caddy").read_text()
+        self.assertEqual(out, template.replace("@NAME@", "ACME"))
+        self.assertNotIn("LEAK", out)
+        # The value is read per request, as a literal: never substituted into
+        # the file, and never through header_up's pattern replacement.
+        self.assertIn('"{env.SECRET_PROXY_ACME_VALUE}"', out)
+        self.assertNotIn("header_up", out)
+        self.assertIn("request>headers delete", out)
 
     def test_api_ca_transport_only_for_an_https_upstream(self):
         with tempfile.TemporaryDirectory() as d:
@@ -148,7 +178,7 @@ def _missing(reason):
 
 
 class SidecarBehaviourTest(unittest.TestCase):
-    """gh, glab and api sites, staged by run.sh itself, served by a real Caddy."""
+    """gh, glab, api and secret sites, staged by run.sh itself, served by a real Caddy."""
 
     @classmethod
     def setUpClass(cls):
@@ -202,6 +232,7 @@ class SidecarBehaviourTest(unittest.TestCase):
         caddy_dir = work / "caddy"
         self.glab_port, self.api_port, http_port = _free_port(), _free_port(), _free_port()
         self.gh_ports = {h: _free_port() for h in ("github.com", "api.github.com", "uploads.github.com")}
+        self.secret_ports = {n: _free_port() for n in ("ONE", "TWO", "THREE")}
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_DOCKER_"))}
         env.update(api_env or {"ANTHROPIC_API_KEY": "sk-real",
                                "ANTHROPIC_BASE_URL": self.api_up + "/gw/"})
@@ -216,6 +247,7 @@ class SidecarBehaviourTest(unittest.TestCase):
         script = (
             'set -euo pipefail; source "$1"; d="$2"; stage_proxy_root "$d"; '
             'stage_gh_proxy_site "$d"; stage_glab_proxy_site "$d"; stage_api_proxy_site "$d"; '
+            'for n in ONE TWO THREE; do stage_secret_proxy_site "$d" "$n"; done; '
             'printf "%s\\n%s\\n%s\\n%s\\n" "$API_PROXY_UPSTREAM" "$API_PROXY_PREFIX" '
             '"${API_PROXY_KEY:-}" "${API_PROXY_BEARER:-}"'
         )
@@ -249,6 +281,17 @@ class SidecarBehaviourTest(unittest.TestCase):
             "GH_PROXY_UPSTREAM_UPLOADS": self.glab_up,
             "GH_PROXY_BEARER": "Bearer ghp-real", "GH_PROXY_BASIC": "Basic eC1hY2Nlc3MtdG9rZW46Z2hwLXJlYWw=",
         }
+        # What start_auth_sidecar exports per secret: a bearer, a basic and a
+        # custom-header one, each on its own host.
+        for name, header, value in (("ONE", "Authorization", "Bearer one-real"),
+                                    ("TWO", "Authorization", "Basic bWVAZXhhbXBsZS5jb206dHdvLXJlYWw="),
+                                    ("THREE", "X-Api-Key", AWKWARD_KEY)):
+            self.caddy_env.update({
+                f"SECRET_PROXY_{name}_SITE": f"{name.lower()}.example.test:{self.secret_ports[name]}",
+                f"SECRET_PROXY_{name}_UPSTREAM": self.glab_up,
+                f"SECRET_PROXY_{name}_HEADER": header,
+                f"SECRET_PROXY_{name}_VALUE": value,
+            })
         if key:
             self.caddy_env["API_PROXY_KEY"] = key
         if bearer:
@@ -272,7 +315,8 @@ class SidecarBehaviourTest(unittest.TestCase):
         self.glab_ctx = ssl.create_default_context(cafile=str(root))
         # The root exists before the site's leaf is issued; a handshake in
         # between gets TLSV1_ALERT_INTERNAL_ERROR. Ready means one succeeds.
-        for name, port in (("gl.example.test", self.glab_port), ("api.github.com", self.gh_ports["api.github.com"])):
+        for name, port in (("gl.example.test", self.glab_port), ("api.github.com", self.gh_ports["api.github.com"]),
+                           *((f"{n.lower()}.example.test", p) for n, p in self.secret_ports.items())):
             self._await_handshake(proc, name, port, deadline)
         return caddy_dir
 
@@ -310,6 +354,10 @@ class SidecarBehaviourTest(unittest.TestCase):
     def gh(self, method, path, headers=None):
         """Request through the api.github.com site; returns (status, upstream echo or body)."""
         return self._site("api.github.com", self.gh_ports["api.github.com"], method, path, headers)
+
+    def secret(self, name, method, path, headers=None):
+        """Request through secret NAME's site; returns (status, upstream echo or body)."""
+        return self._site(f"{name.lower()}.example.test", self.secret_ports[name], method, path, headers)
 
     def _site(self, name, port, method, path, headers):
         # SNI and Host must name the site's host; the socket goes to loopback.
@@ -653,6 +701,60 @@ class SidecarBehaviourTest(unittest.TestCase):
         self.assertTrue(all("headers" not in e["request"] for e in entries))
         self.assertNotIn("glpat-real", log)
         self.assertNotIn("claude-docker-proxy", log)
+
+    # -- secrets --
+
+    def test_secret_bearer_replaces_what_the_client_sent_or_adds_it(self):
+        self._start()
+        for sent in ({"Authorization": "Bearer claude-docker-secret:ONE"}, {"Authorization": "Basic Y2xpZW50"}, {}):
+            with self.subTest(sent=sent):
+                st, echo = self.secret("ONE", "GET", "/v1/items?page=2", sent)
+                self.assertEqual(st, 200)
+                self.assertEqual(echo["path"], "/v1/items?page=2")
+                self.assertEqual(echo["headers"].get("authorization"), "Bearer one-real")
+
+    def test_secret_basic_and_every_method(self):
+        self._start()
+        for method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                st, echo = self.secret("TWO", method, "/rest/api/3/issue/X-1",
+                                       {"Authorization": "Basic bWVAZXhhbXBsZS5jb206Y2xhdWRlLWRvY2tlci1zZWNyZXQ6VFdP"})
+                self.assertEqual((st, echo["method"]), (200, method))
+                self.assertEqual(echo["headers"].get("authorization"), "Basic bWVAZXhhbXBsZS5jb206dHdvLXJlYWw=")
+
+    def test_secret_custom_header_is_set_byte_for_byte(self):
+        self._start()
+        st, echo = self.secret("THREE", "GET", "/", {"X-Api-Key": "guess", "Authorization": "Bearer other"})
+        self.assertEqual(st, 200)
+        # No pattern is involved, so $1, ${x}, a backslash and a Caddy
+        # placeholder in the key all arrive as they are.
+        self.assertEqual(echo["headers"].get("x-api-key"), AWKWARD_KEY)
+        self.assertNotIn("authorization", echo["headers"])
+
+    def test_secret_headers_stay_on_their_own_host(self):
+        self._start()
+        seen = {n: self.secret(n, "GET", "/")[1]["headers"] for n in ("ONE", "TWO", "THREE")}
+        self.assertEqual(seen["ONE"].get("authorization"), "Bearer one-real")
+        self.assertEqual(seen["TWO"].get("authorization"), "Basic bWVAZXhhbXBsZS5jb206dHdvLXJlYWw=")
+        self.assertNotIn("x-api-key", seen["ONE"])
+        self.assertNotIn("x-api-key", seen["TWO"])
+        self.assertNotIn("authorization", seen["THREE"])
+        # Nor do the other sites of the same sidecar get one.
+        _, echo = self.glab("GET", "/g/p/-/tree/main")
+        self.assertNotIn("authorization", echo["headers"])
+        self.assertNotIn("x-api-key", echo["headers"])
+
+    def test_secret_audit_log_has_requests_but_no_secrets(self):
+        self._start()
+        self.assertEqual(self.secret("ONE", "GET", "/v1/items", {"Authorization": "Bearer claude-docker-secret:ONE"})[0], 200)
+        self.assertEqual(self.secret("THREE", "POST", "/v1/items", {"X-Api-Key": "client-sent"})[0], 200)
+        log, entries = self.audit_log(lambda e: e["request"]["host"].startswith("three.example.test")
+                                      and e["request"]["method"] == "POST" and e["status"] == 200)
+        self.assertTrue(any(e["request"]["host"].startswith("one.example.test") and e["request"]["uri"] == "/v1/items"
+                            for e in entries))
+        self.assertTrue(all("headers" not in e["request"] for e in entries))
+        for secret in ("one-real", "dHdvLXJlYWw", AWKWARD_KEY, "client-sent", "claude-docker-secret"):
+            self.assertNotIn(secret, log)
 
     # -- api --
 
