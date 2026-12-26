@@ -3,7 +3,7 @@
 - [ ] 1.1 Add a Dockerfile layer after the last build-time `npm install -g` that writes `$(npm config get globalconfig)` (`/usr/etc/npmrc`) with `min-release-age=1`, root-owned, mode 0644, with a comment naming #178, the build-order reason and the precedence. Verify with `docker build` and `docker run --rm <img> npm config get min-release-age` → `1`.
 - [ ] 1.2 Add smoke assertions in `tests/smoke/assert-in-container.sh`:
   - `npm config get min-release-age` is `1`;
-  - the global config file is owned by root and not writable by the session user;
+  - the global config file is owned by root and not writable by a non-root session user;
   - a project `.npmrc` with `min-release-age=0` overrides the default;
   - `npm ci` succeeds from a lockfile with a local `file:` dependency.
 

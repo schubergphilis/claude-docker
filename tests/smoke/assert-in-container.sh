@@ -269,8 +269,12 @@ check_package_managers() {
   npmrc=$(npm config get globalconfig)
   assert_eq "npm-min-release-age-default" "$(cd / && npm config get min-release-age)" "1"
   assert_eq "npm-globalconfig-owner" "$(stat -c %U "$npmrc" 2>&1)" "root"
+  # A root session (a root host user, uid=0 cell) owns the file and every other
+  # image path anyway; the read-only property is for the dropped user.
   if [ ! -f "$npmrc" ]; then
     fail "npm-globalconfig-readonly: $npmrc does not exist"
+  elif [ "$(id -u)" = "0" ]; then
+    pass "npm-globalconfig-readonly: skipped, session runs as root"
   elif [ -w "$npmrc" ]; then
     fail "npm-globalconfig-readonly: $npmrc is writable by UID $(id -u)"
   else
