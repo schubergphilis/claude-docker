@@ -4,7 +4,7 @@
 
 A session often needs the ticket or the page behind the code: read an issue, add a comment, update a page. Today the only way to give it access is to put the Atlassian token in the container, where the agent can read it and take it out of the session.
 
-An earlier draft of this change (`--secrets`, PR #330) held a key for any host the user names. Review found that it changed the project's scope without a maintainers' decision, and that the sidecar could apply no request policy to an API it knows nothing about. The maintainers chose the narrower route: named integrations for Jira and Confluence, with a policy, like `--gh` and `--glab`.
+An earlier draft of this change (`--secrets`, PR #330) held a key for any host the user names. Review found that it changed the project's scope without a maintainers' decision, and that the sidecar could apply no request policy to an API it knows nothing about. The suggestion that followed was the narrower route: named integrations for Jira and Confluence, with a policy, like `--gh` and `--glab`. This change takes it.
 
 ## What Changes
 
