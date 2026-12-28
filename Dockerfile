@@ -132,9 +132,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       less \
       openssh-client \
       unzip \
+      sox \
+      libsox-fmt-pulse \
  && git lfs install --system --skip-repo \
  && git config --system branch.autoSetupMerge false \
  && rm -rf /var/lib/apt/lists/*
+# sox + libsox-fmt-pulse: Claude Code's voice dictation records with SoX
+# (`rec`). They reach no audio device unless run.sh --audio mounts WSLg's
+# PulseAudio socket.
 # branch.autoSetupMerge=false: a workspace's .git/config is read-only in a
 # session (run.sh stage_git_overlays, #1), so creating a branch from a remote
 # one would print a failed config write for tracking it can't save. System
