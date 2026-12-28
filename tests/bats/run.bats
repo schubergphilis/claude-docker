@@ -1728,6 +1728,20 @@ TABLE
   run ! grep -q "stopped" "$BATS_TEST_TMPDIR/stderr"
 }
 
+@test "create_stage: the EXIT trap hides bash's own report of the killed watchers" {
+  # bash 3.2 (macOS) reports a job killed by TERM; newer versions only report
+  # other signals, so kill with HUP to get the report on any bash.
+  STUB_STATE="running 0"
+  (
+    create_stage
+    AUTH_PROXY_SERVICES=gh WITH_EGRESS_LOCK=1
+    kill() { builtin kill -HUP "$@"; }
+    docker() { [ "$1" = wait ] && command sleep 5; return 0; }
+    watch_sidecars
+  ) 2>"$BATS_TEST_TMPDIR/stderr"
+  run ! grep -q "Hangup" "$BATS_TEST_TMPDIR/stderr"
+}
+
 @test "main: the sidecars are watched from just before the agent starts" {
   local body
   body=$(declare -f main)
