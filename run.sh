@@ -2523,9 +2523,14 @@ create_stage() {
   # egress_save_log only warns, but `|| true` keeps a failure in it from
   # skipping the removals under set -e. The --egress-allowlist DNS probes run
   # with --rm, so removing them is normally a no-op.
+  # The bash 3.2 on macOS prints a "Terminated: 15" line with the source of each
+  # killed watcher. `wait` makes that happen while stderr is silenced; kill and
+  # wait share one redirect because the line can come right after the kill.
   SIDECAR_WATCHERS=() SESSION_STARTED=0 AUTH_PROXY_SERVICES=""
   trap '
-  [ "${#SIDECAR_WATCHERS[@]}" = 0 ] || kill "${SIDECAR_WATCHERS[@]}" 2>/dev/null || true
+  if [ "${#SIDECAR_WATCHERS[@]}" != 0 ]; then
+    { kill "${SIDECAR_WATCHERS[@]}"; wait "${SIDECAR_WATCHERS[@]}"; } 2>/dev/null || true
+  fi
   report_sidecar_exit "$AUTH_PROXY_SIDECAR" "auth-proxy sidecar" || true
   [ "$WITH_EGRESS_LOCK" = "1" ] && { report_sidecar_exit "$EGRESS_SIDECAR" "--egress-lock proxy" || true; }
   case "$stage" in "$HOME/.cache/claude-docker/host."*) rm -rf "$stage" ;; esac
