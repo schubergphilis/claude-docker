@@ -141,14 +141,15 @@ Wrapper flags:
   --api-direct        Like --api, but forward ANTHROPIC_BASE_URL and the
                       credential straight into the agent container (no
                       sidecar). Mutually exclusive with --api.
-  --secrets           Opt in to API keys for hosts you name, via the
-                      auth-proxy sidecar. Each CLAUDE_DOCKER_SECRET_<NAME>
-                      (see Environment) binds one key to one https host: the
-                      sidecar sets the real header on every request to that
-                      host, and the agent gets a placeholder. Without the
-                      flag those variables are ignored. The key must travel
-                      in a request header, and the client must trust the
-                      session CA. See docs/auth.md, "Secret sites".
+  --jira              Opt in to Jira, via the auth-proxy sidecar. JIRA_URL
+                      names the site, JIRA_API_TOKEN holds the token and
+                      JIRA_EMAIL the account (see Environment). The token
+                      stays in the sidecar, which sets it on Jira's REST
+                      paths; the agent gets a placeholder. Policy: no DELETE,
+                      and none of the calls known to leave access behind.
+                      See docs/auth.md, "Jira and Confluence".
+  --confluence        The same for Confluence, with CONFLUENCE_URL,
+                      CONFLUENCE_API_TOKEN and CONFLUENCE_EMAIL.
   --egress-lock       With --api or --api-direct: lock model traffic to
                       ANTHROPIC_BASE_URL (required). The container joins an
                       --internal network and goes out only via a squid sidecar
@@ -210,8 +211,8 @@ Environment:
                            podman. This is the canonical way to force an engine
                            and works in scripts, CI, and non-interactive shells.
   CLAUDE_DOCKER_PROXY_IMAGE Override the digest-pinned Caddy image used by the
-                           --gh / --glab / --api / --secrets auth-proxy
-                           sidecar.
+                           --gh / --glab / --api / --jira / --confluence
+                           auth-proxy sidecar.
   CLAUDE_DOCKER_EGRESS_PROXY_IMAGE
                            Use this squid image for --egress-lock instead of
                            building one on first use (e.g. without network
@@ -222,18 +223,21 @@ Environment:
   CLAUDE_DOCKER_GLAB_POLICY Path to a Caddyfile snippet imported into the
                            --glab sidecar's GitLab site block, to extend the
                            default request-filtering policy.
-  CLAUDE_DOCKER_SECRET_<NAME>
-                           Under --secrets, one key for one host, as
-                           '<host>[:port] <scheme> <spec>'. NAME is A-Z, 0-9
-                           and _. Schemes, each naming host variables (never
-                           the key itself):
-                             bearer VAR             Authorization: Bearer $VAR
-                             basic USERVAR:VAR      Authorization: Basic
-                                                    base64($USERVAR:$VAR)
-                             header=Header-Name VAR Header-Name: $VAR
-                           In the session VAR is claude-docker-secret:<NAME>;
-                           USERVAR is forwarded as it is. E.g.
-                           CLAUDE_DOCKER_SECRET_ACME='api.example.com bearer ACME_KEY'
+  JIRA_URL                 Under --jira, the https base URL of the Jira site:
+                           https://<site>.atlassian.net, or a Data Center
+                           URL with an optional port and context path.
+                           Forwarded into the session as it is.
+  JIRA_API_TOKEN           Under --jira, the API token (Cloud) or personal
+                           access token (Data Center). Stays in the sidecar;
+                           in the session it is claude-docker-proxy.
+  JIRA_EMAIL               Under --jira, the account the token belongs to.
+                           Set: the sidecar sends Basic email:token (Cloud).
+                           Unset: Bearer token (Data Center). Forwarded into
+                           the session as it is.
+  CONFLUENCE_URL, CONFLUENCE_API_TOKEN, CONFLUENCE_EMAIL
+                           The same under --confluence. On Atlassian Cloud
+                           the URL ends in /wiki:
+                           https://<site>.atlassian.net/wiki
   CLAUDE_DOCKER_API_CA     Path to a PEM CA certificate for the --api endpoint;
                            installed into the container's trust store and
                            trusted by the sidecar for the upstream. Ignored
@@ -297,18 +301,16 @@ WITH_AZ=0
 WITH_REGISTRY=0
 WITH_API=0
 WITH_API_DIRECT=0
-WITH_SECRETS=0
-# --secrets state (parse_secret_sites), as parallel arrays with one entry per
-# CLAUDE_DOCKER_SECRET_<NAME>: the name, the hostname (lowercased), its port
-# ("" for 443), the scheme (bearer, basic or header), the header it sets, the
-# variable holding the key and, for basic, the one holding the user.
-SECRET_NAMES=()
-SECRET_HOSTS=()
-SECRET_PORTS=()
-SECRET_SCHEMES=()
-SECRET_HEADERS=()
-SECRET_VARS=()
-SECRET_USERVARS=()
+WITH_JIRA=0
+WITH_CONFLUENCE=0
+# --jira / --confluence state (parse_atlassian_site), as parallel arrays with
+# one entry per flag given: the product (JIRA or CONFLUENCE), the hostname
+# (lowercased), its port ("" for 443) and the path prefix of its base URL
+# ("" for none).
+ATLASSIAN_NAMES=()
+ATLASSIAN_HOSTS=()
+ATLASSIAN_PORTS=()
+ATLASSIAN_PREFIXES=()
 # Flat key/value pairs, emitted as GIT_CONFIG_* env by build_git_config.
 GIT_CFG=()
 WITH_EGRESS_LOCK=0
@@ -428,7 +430,8 @@ parse_args() {
       --registry)     WITH_REGISTRY=1 ;;
       --api)          WITH_API=1 ;;
       --api-direct)   WITH_API_DIRECT=1 ;;
-      --secrets)      WITH_SECRETS=1 ;;
+      --jira)         WITH_JIRA=1 ;;
+      --confluence)   WITH_CONFLUENCE=1 ;;
       --egress-lock)  WITH_EGRESS_LOCK=1 ;;
       --egress-allowlist) WITH_EGRESS_ALLOWLIST=1 ;;
       --egress-allowlist=*) WITH_EGRESS_ALLOWLIST=1 EGRESS_ALLOWLIST_ARG="${arg#--egress-allowlist=}" ;;
@@ -654,8 +657,9 @@ validate_allowlist() {
 # any container resource exists. The --gh / --glab sidecar sits on the
 # agent's internal network and the agent's /etc/hosts points their hosts at
 # it, so a client that ignores the proxy env reaches it without squid: its
-# hosts must be on the list. The --secrets hosts are served the same way. Same condition as start_auth_sidecar, which sets
-# the *_SIDECAR_ACTIVE flags only later. The DNS probe's passing codes are
+# hosts must be on the list. The --jira / --confluence hosts are served the
+# same way. Same condition as start_auth_sidecar, which sets the
+# *_SIDECAR_ACTIVE flags only later. The DNS probe's passing codes are
 # verified on docker only (egress_dns_probe).
 check_allowlist_session() {
   local missing="" h
@@ -673,159 +677,132 @@ check_allowlist_session() {
     h=$(printf '%s' "${GLAB_PROXY_HOST%:*}" | tr '[:upper:]' '[:lower:]')
     allowlist_covers "$h" || missing="${missing:+$missing }$h"
   fi
-  for h in ${SECRET_HOSTS[@]+"${SECRET_HOSTS[@]}"}; do
+  for h in $(atlassian_hosts); do
     allowlist_covers "$h" || missing="${missing:+$missing }$h"
   done
   if [ -n "$missing" ]; then
-    echo "claude-docker: --egress-allowlist: the --gh / --glab / --secrets auth-proxy sidecar reaches these hosts without the egress proxy, so they must be in $egress_allowlist_file: $missing" >&2
+    echo "claude-docker: --egress-allowlist: the --gh / --glab / --jira / --confluence auth-proxy sidecar reaches these hosts without the egress proxy, so they must be in $egress_allowlist_file: $missing" >&2
     exit 1
   fi
 }
 
-# Refuse CLAUDE_DOCKER_SECRET_$1 with reason $2. The message names the
-# variable and the rule, never the value: someone who wrote the key itself
-# where a variable name belongs would otherwise see it echoed.
-secret_fail() {
-  echo "claude-docker: --secrets: CLAUDE_DOCKER_SECRET_$1 $2" >&2
+# Refuse the --jira / --confluence setup of product $1 (JIRA or CONFLUENCE)
+# with reason $2. The message names the variable and the rule, never a value:
+# someone who pasted the token into the URL would otherwise see it echoed.
+atlassian_fail() {
+  local flag
+  flag=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  echo "claude-docker: --$flag: $2" >&2
   exit 1
 }
 
-# --secrets: read every exported CLAUDE_DOCKER_SECRET_<NAME> into the SECRET_*
-# arrays, or exit 1. The value is '<host>[:port] <scheme> <spec>':
-#   bearer VAR              Authorization: Bearer $VAR
-#   basic USERVAR:VAR       Authorization: Basic base64($USERVAR:$VAR)
-#   header=Header-Name VAR  Header-Name: $VAR
-# Host environment only, so a workspace can't bind a key to a host of its
-# choosing. NAME, the host and the header name end up in the sidecar's config
-# and in --add-host, so their grammars are the injection defence too. Checked
-# before runtime detection: a bad value aborts with nothing to undo. A host
-# --glab proxies is known only after token discovery (check_secret_session).
-parse_secret_sites() {
-  local var name f host port scheme header keyvar uservar p i j n
-  local ident='^[A-Za-z_][A-Za-z0-9_]*$' label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
-  local want="it must be '<host>[:port] <scheme> <spec>', with bearer VAR, basic USERVAR:VAR or header=Header-Name VAR, where VAR names the variable that holds the key"
-  SECRET_NAMES=() SECRET_HOSTS=() SECRET_PORTS=() SECRET_SCHEMES=() SECRET_HEADERS=() SECRET_VARS=() SECRET_USERVARS=()
-  while IFS= read -r var; do
-    case "$var" in CLAUDE_DOCKER_SECRET_*) ;; *) continue ;; esac
-    name="${var#CLAUDE_DOCKER_SECRET_}"
-    if ! [[ $name =~ ^[A-Z0-9_]+$ ]]; then
-      # %q: the name is from the environment, and may hold anything but =.
-      printf 'claude-docker: --secrets: %q is not a valid name; after CLAUDE_DOCKER_SECRET_ only A-Z, 0-9 and _ may follow\n' "$var" >&2
-      exit 1
-    fi
-    # Split on blanks and newlines alike; read returns 1 at the end of input.
-    f=()
-    read -r -d '' -a f <<<"${!var}" || true
-    [ "${#f[@]}" -eq 3 ] || secret_fail "$name" "does not have three fields; $want"
-    host="${f[0]}" scheme="${f[1]}" keyvar="${f[2]}" uservar="" header=Authorization
-    case "$scheme" in
-      bearer) ;;
-      basic)
-        case "$keyvar" in
-          *:*) uservar="${keyvar%%:*}" keyvar="${keyvar#*:}" ;;
-          *) secret_fail "$name" "uses basic without USERVAR:VAR; $want" ;;
-        esac
-        [[ $uservar =~ $ident ]] || secret_fail "$name" "names a user variable that is not a variable name; $want" ;;
-      header=*)
-        header="${scheme#header=}" scheme=header
-        [[ $header =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] \
-          || secret_fail "$name" "has a header name with characters other than letters, digits and -; $want" ;;
-      *) secret_fail "$name" "has an unknown scheme; $want" ;;
-    esac
-    [[ $keyvar =~ $ident ]] || secret_fail "$name" "names a key variable that is not a variable name; $want"
-    case "$host" in
-      [Hh][Tt][Tt][Pp]://*) secret_fail "$name" "names an http:// URL; the auth proxy forwards over https only, so write the host as <host>[:port]" ;;
-      *://* | */*) secret_fail "$name" "names a URL; write the host as <host>[:port], without a scheme or path" ;;
-      *\[* | *:*:*) secret_fail "$name" "names an IP address, which the auth proxy can't intercept by name; use a hostname" ;;
-    esac
-    port=""
-    case "$host" in *:*) port="${host##*:}" host="${host%:*}" ;; esac
-    # tr, not ${,,}, for bash 3.2; after the split, so the port check below
-    # sees the field as written.
-    host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
-    if [ "${#host}" -gt 253 ] || ! [[ $host =~ ^($label\.)*$label$ ]]; then
-      secret_fail "$name" "has a host that is not a hostname with an optional :port"
-    fi
-    # The allowlist's test: a last label that is a number is an IP address in
-    # some spelling (10.0.0.5, 10.5, 167772165, 0x7f000001).
-    if [[ ${host##*.} =~ ^([0-9]+|0x[0-9a-f]+)$ ]]; then
-      secret_fail "$name" "names an IP address, which the auth proxy can't intercept by name; use a hostname"
-    fi
-    if [ -n "$port" ] || [ "${f[0]%:}" != "${f[0]}" ]; then
-      if ! [[ $port =~ ^[0-9]{1,5}$ ]] || [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
-        secret_fail "$name" "has an invalid port (1-65535)"
-      fi
-      port=$((10#$port))
-      [ "$port" = 443 ] && port=""
-    fi
-    # The whole value has passed the grammar: from here a message may print
-    # the host.
-    [ "$host" != localhost ] || secret_fail "$name" "names localhost, which must keep resolving to the container itself"
-    for p in $EGRESS_MODEL_PROVIDERS; do
-      case "$host" in "${p#.}" | *"$p")
-        secret_fail "$name" "names a model provider's host ($host), which would capture Claude Code's own login; use --api for a model endpoint" ;;
-      esac
-    done
-    if [ "$WITH_GH" = "1" ]; then
-      case "$host" in github.com | api.github.com | uploads.github.com)
-        secret_fail "$name" "names $host, which --gh already proxies; drop one of the two" ;;
-      esac
-    fi
-    if [ "$WITH_API" = "1" ]; then
-      [ "$host" != claude-docker-api-proxy ] || secret_fail "$name" "names $host, which --api already proxies"
-      # Caddy can't serve TLS and plain HTTP on one port.
-      [ "$port" != 8080 ] || secret_fail "$name" "uses port 8080, which collides with the --api proxy port; use --api-direct, or another port"
-    fi
-    [ -n "${!keyvar:-}" ] || secret_fail "$name" "names a key variable that is unset or empty (it takes the variable's name, not the key)"
-    if [ "$scheme" = basic ]; then
-      [ -n "${!uservar:-}" ] || secret_fail "$name" "names a user variable that is unset or empty"
-      case "${!uservar}" in *:*) secret_fail "$name" "names a user variable whose value contains ':', which Basic auth can't carry" ;; esac
-    fi
-    SECRET_NAMES+=("$name") SECRET_HOSTS+=("$host") SECRET_PORTS+=("$port") SECRET_SCHEMES+=("$scheme")
-    SECRET_HEADERS+=("$header") SECRET_VARS+=("$keyvar") SECRET_USERVARS+=("$uservar")
-  done < <(compgen -e | LC_ALL=C sort)
-  n=${#SECRET_NAMES[@]}
-  if [ "$n" -eq 0 ]; then
-    echo "claude-docker: --secrets: no CLAUDE_DOCKER_SECRET_<NAME> variable is set, so no key is proxied" >&2
-    return 0
-  fi
-  # --add-host redirects a hostname as a whole, so one host takes one secret,
-  # whatever the port. A user variable goes into the agent container as it
-  # is, so it may not be the variable that holds any secret's key.
-  i=0
-  while [ "$i" -lt "$n" ]; do
-    j=0
-    while [ "$j" -lt "$n" ]; do
-      if [ "$j" -lt "$i" ] && [ "${SECRET_HOSTS[$j]}" = "${SECRET_HOSTS[$i]}" ]; then
-        secret_fail "${SECRET_NAMES[$i]}" "names ${SECRET_HOSTS[$i]}, which CLAUDE_DOCKER_SECRET_${SECRET_NAMES[$j]} already has; one host takes one secret"
-      fi
-      if [ -n "${SECRET_USERVARS[$i]}" ] && [ "${SECRET_USERVARS[$i]}" = "${SECRET_VARS[$j]}" ]; then
-        secret_fail "${SECRET_NAMES[$i]}" "names a user variable that holds the key of CLAUDE_DOCKER_SECRET_${SECRET_NAMES[$j]}; the user variable is forwarded into the session as it is"
-      fi
-      j=$((j + 1))
-    done
-    i=$((i + 1))
-  done
+# The distinct --jira / --confluence hostnames, one per line: on Atlassian
+# Cloud both products share one.
+atlassian_hosts() {
+  [ "${#ATLASSIAN_HOSTS[@]}" -gt 0 ] || return 0
+  printf '%s\n' "${ATLASSIAN_HOSTS[@]}" | LC_ALL=C sort -u
 }
 
-# --secrets, once the tokens are known and before any container resource
-# exists: the host --glab proxies comes out of token discovery, and by now
-# ENV_ARGS holds every variable another opt-in forwards by bare name. A key
-# variable among those would reach the agent container next to its
-# placeholder.
-check_secret_session() {
-  local i=0 n=${#SECRET_NAMES[@]} a glab
-  [ "$n" -gt 0 ] || return 0
-  glab=$(printf '%s' "${GLAB_PROXY_HOST%%:*}" | tr '[:upper:]' '[:lower:]')
-  while [ "$i" -lt "$n" ]; do
-    if [ "$WITH_GLAB" = "1" ] && [ -n "$GLAB_HOST_TOKEN" ] && [ "${SECRET_HOSTS[$i]}" = "$glab" ]; then
-      secret_fail "${SECRET_NAMES[$i]}" "names ${SECRET_HOSTS[$i]}, which --glab already proxies; drop one of the two"
-    fi
-    for a in ${ENV_ARGS[@]+"${ENV_ARGS[@]}"}; do
-      if [ "$a" = "${SECRET_VARS[$i]}" ]; then
-        secret_fail "${SECRET_NAMES[$i]}" "names a key variable that another flag forwards into the session ($a); drop that flag, or keep the key in a variable of its own"
+# Whether Jira and Confluence sit on one host and port, so one sidecar site
+# has to serve both (Caddy takes a site address once).
+atlassian_shared_site() {
+  [ "${#ATLASSIAN_NAMES[@]}" -eq 2 ] && [ "${ATLASSIAN_HOSTS[0]}" = "${ATLASSIAN_HOSTS[1]}" ] \
+    && [ "${ATLASSIAN_PORTS[0]}" = "${ATLASSIAN_PORTS[1]}" ]
+}
+
+# --jira / --confluence: read product $1's <NAME>_URL, <NAME>_API_TOKEN and
+# <NAME>_EMAIL into the ATLASSIAN_* arrays, or exit 1. The URL is
+# https://<host>[:port][/<prefix>]. Host environment only, so a workspace
+# can't point the token at a host of its choosing. The host, port and prefix
+# end up in the sidecar's config, in --add-host and in squid's, so their
+# grammars are the injection defence too: the prefix is letters, digits, _
+# and - per segment, which is also literal inside the policy's regular
+# expressions. Checked before runtime detection: a bad value aborts with
+# nothing to undo. A host --glab proxies is known only after token discovery
+# (check_atlassian_session).
+parse_atlassian_site() {
+  local name="$1" url_var="$1_URL" token_var="$1_API_TOKEN" email_var="$1_EMAIL"
+  local url host port="" prefix="" p
+  local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  url="${!url_var:-}"
+  [ -n "$url" ] || atlassian_fail "$name" "$url_var is not set; it takes the site's base URL, such as https://<site>.atlassian.net$([ "$name" = CONFLUENCE ] && echo /wiki)"
+  case "$url" in
+    [Hh][Tt][Tt][Pp][Ss]://*) url="${url#*://}" ;;
+    [Hh][Tt][Tt][Pp]://*) atlassian_fail "$name" "$url_var is an http:// URL; the auth proxy forwards over https only" ;;
+    *) atlassian_fail "$name" "$url_var is not an https:// URL" ;;
+  esac
+  case "$url" in *[@?#]*) atlassian_fail "$name" "$url_var carries a user, query or fragment; write it as https://<host>[:port][/<path>]" ;; esac
+  while [ "${url%/}" != "$url" ]; do url="${url%/}"; done
+  host="${url%%/*}"
+  case "$url" in */*) prefix="/${url#*/}" ;; esac
+  [[ $prefix =~ ^(/[A-Za-z0-9_-]+)*$ ]] \
+    || atlassian_fail "$name" "$url_var has a path with characters other than letters, digits, _ and - between the slashes"
+  case "$host" in *\[* | *:*:*) atlassian_fail "$name" "$url_var names an IP address, which the auth proxy can't intercept by name; use a hostname" ;; esac
+  case "$host" in *:*) port="${host##*:}" host="${host%:*}" ;; esac
+  # tr, not ${,,}, for bash 3.2.
+  host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+  if [ "${#host}" -gt 253 ] || ! [[ $host =~ ^($label\.)*$label$ ]]; then
+    atlassian_fail "$name" "$url_var has a host that is not a hostname with an optional :port"
+  fi
+  # The allowlist's test: a last label that is a number is an IP address in
+  # some spelling (10.0.0.5, 10.5, 167772165, 0x7f000001).
+  if [[ ${host##*.} =~ ^([0-9]+|0x[0-9a-f]+)$ ]]; then
+    atlassian_fail "$name" "$url_var names an IP address, which the auth proxy can't intercept by name; use a hostname"
+  fi
+  case "${url%%/*}" in
+    *:*)
+      if ! [[ $port =~ ^[0-9]{1,5}$ ]] || [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
+        atlassian_fail "$name" "$url_var has an invalid port (1-65535)"
       fi
-    done
+      port=$((10#$port))
+      # Caddy serves plain HTTP on 80, and refuses an https upstream there.
+      [ "$port" != 80 ] || atlassian_fail "$name" "$url_var uses port 80, which is the plain HTTP port; the auth proxy forwards over https only"
+      [ "$port" = 443 ] && port="" ;;
+  esac
+  # The whole URL has passed the grammar: from here a message may print the
+  # host.
+  [ "$host" != localhost ] || atlassian_fail "$name" "$url_var names localhost, which must keep resolving to the container itself"
+  for p in $EGRESS_MODEL_PROVIDERS; do
+    case "$host" in "${p#.}" | *"$p")
+      atlassian_fail "$name" "$url_var names a model provider's host ($host), which would capture Claude Code's own login" ;;
+    esac
+  done
+  if [ "$WITH_GH" = "1" ]; then
+    case "$host" in github.com | api.github.com | uploads.github.com)
+      atlassian_fail "$name" "$url_var names $host, which --gh already proxies" ;;
+    esac
+  fi
+  if [ "$WITH_API" = "1" ]; then
+    [ "$host" != claude-docker-api-proxy ] || atlassian_fail "$name" "$url_var names $host, which --api already proxies"
+    # Caddy can't serve TLS and plain HTTP on one port.
+    [ "$port" != 8080 ] || atlassian_fail "$name" "$url_var uses port 8080, which collides with the --api proxy port; use --api-direct, or another port"
+  fi
+  [ -n "${!token_var:-}" ] || atlassian_fail "$name" "$token_var is not set; it takes the API token (Cloud) or personal access token (Data Center)"
+  case "${!email_var:-}" in *:*) atlassian_fail "$name" "$email_var contains ':', which Basic auth can't carry" ;; esac
+  ATLASSIAN_NAMES+=("$name") ATLASSIAN_HOSTS+=("$host") ATLASSIAN_PORTS+=("$port") ATLASSIAN_PREFIXES+=("$prefix")
+}
+
+# --jira / --confluence, both products.
+parse_atlassian_sites() {
+  ATLASSIAN_NAMES=() ATLASSIAN_HOSTS=() ATLASSIAN_PORTS=() ATLASSIAN_PREFIXES=()
+  [ "$WITH_JIRA" != "1" ] || parse_atlassian_site JIRA
+  [ "$WITH_CONFLUENCE" != "1" ] || parse_atlassian_site CONFLUENCE
+  # One site then serves both, and tells them apart by path.
+  if atlassian_shared_site && [ "${ATLASSIAN_PREFIXES[0]}" = "${ATLASSIAN_PREFIXES[1]}" ]; then
+    atlassian_fail CONFLUENCE "CONFLUENCE_URL and JIRA_URL are the same site and path, so the auth proxy can't tell the two apart; on Atlassian Cloud CONFLUENCE_URL ends in /wiki"
+  fi
+  return 0
+}
+
+# --jira / --confluence, once the tokens are known and before any container
+# resource exists: the host --glab proxies comes out of token discovery.
+check_atlassian_session() {
+  local i=0 glab
+  [ "$WITH_GLAB" = "1" ] && [ -n "$GLAB_HOST_TOKEN" ] || return 0
+  glab=$(printf '%s' "${GLAB_PROXY_HOST%%:*}" | tr '[:upper:]' '[:lower:]')
+  while [ "$i" -lt "${#ATLASSIAN_NAMES[@]}" ]; do
+    [ "${ATLASSIAN_HOSTS[$i]}" != "$glab" ] \
+      || atlassian_fail "${ATLASSIAN_NAMES[$i]}" "${ATLASSIAN_NAMES[$i]}_URL names ${ATLASSIAN_HOSTS[$i]}, which --glab already proxies"
     i=$((i + 1))
   done
   return 0
@@ -980,9 +957,7 @@ validate_opts() {
   if [ "$WITH_EGRESS_ALLOWLIST" = "1" ]; then
     validate_allowlist
   fi
-  if [ "$WITH_SECRETS" = "1" ]; then
-    parse_secret_sites
-  fi
+  parse_atlassian_sites
 }
 
 select_runtime() {
@@ -1485,7 +1460,7 @@ egress_allowed_names() {
 # has no env substitution for ACL values. Its variable inputs are
 # egress_api_host and egress_api_port, which have passed the hostname and port
 # validators in validate_opts, the --glab host and port (discover_tokens'
-# validator), the --secrets hosts and ports (parse_secret_sites), and under
+# validator), the --jira / --confluence hosts and ports (parse_atlassian_site), and under
 # --egress-allowlist the file's entries (check_allowlist_entry), so no
 # whitespace, quote, or newline can reach this file.
 # Rule order is the security property:
@@ -1514,7 +1489,7 @@ egress_allowed_names() {
 # deny. Claude Code never does that, and it would still show up in the log;
 # add the providers' published ranges if that's not enough.
 gen_egress_squid_conf() {
-  local name n i=0 k=0 s=0
+  local name n i=0 k=0 s=0 tag
   cat <<'EOF'
 http_port 3128
 visible_hostname claude-docker-egress
@@ -1551,11 +1526,12 @@ EOF
     printf 'acl egress_auth_proxy_glab dstdomain -n %s\n' "${GLAB_PROXY_HOST%:*}"
     printf 'acl egress_auth_proxy_glab_port port %s\n' "${GLAB_PROXY_HOST##*:}"
   fi
-  # A --secrets host on a port of its own, like the --glab one.
-  while [ "$s" -lt "${#SECRET_HOSTS[@]}" ]; do
-    if [ -n "${SECRET_PORTS[$s]}" ]; then
-      printf 'acl egress_auth_proxy_secret_%d dstdomain -n %s\n' "$s" "${SECRET_HOSTS[$s]}"
-      printf 'acl egress_auth_proxy_secret_%d_port port %s\n' "$s" "${SECRET_PORTS[$s]}"
+  # A --jira / --confluence host on a port of its own, like the --glab one.
+  while [ "$s" -lt "${#ATLASSIAN_NAMES[@]}" ]; do
+    if [ -n "${ATLASSIAN_PORTS[$s]}" ]; then
+      tag=$(printf '%s' "${ATLASSIAN_NAMES[$s]}" | tr '[:upper:]' '[:lower:]')
+      printf 'acl egress_auth_proxy_%s dstdomain -n %s\n' "$tag" "${ATLASSIAN_HOSTS[$s]}"
+      printf 'acl egress_auth_proxy_%s_port port %s\n' "$tag" "${ATLASSIAN_PORTS[$s]}"
     fi
     s=$((s + 1))
   done
@@ -1618,16 +1594,17 @@ EOF
 
 # The allows for the auth-proxy sidecar's own ports (gen_egress_squid_conf).
 egress_sidecar_port_rules() {
-  local s=0
+  local s=0 tag
   if [ "$API_SIDECAR_ACTIVE" = "1" ]; then
     printf 'http_access allow egress_auth_proxy_api egress_auth_proxy_api_port\n'
   fi
   if egress_glab_port_rule; then
     printf 'http_access allow egress_auth_proxy_glab egress_auth_proxy_glab_port\n'
   fi
-  while [ "$s" -lt "${#SECRET_HOSTS[@]}" ]; do
-    if [ -n "${SECRET_PORTS[$s]}" ]; then
-      printf 'http_access allow egress_auth_proxy_secret_%d egress_auth_proxy_secret_%d_port\n' "$s" "$s"
+  while [ "$s" -lt "${#ATLASSIAN_NAMES[@]}" ]; do
+    if [ -n "${ATLASSIAN_PORTS[$s]}" ]; then
+      tag=$(printf '%s' "${ATLASSIAN_NAMES[$s]}" | tr '[:upper:]' '[:lower:]')
+      printf 'http_access allow egress_auth_proxy_%s egress_auth_proxy_%s_port\n' "$tag" "$tag"
     fi
     s=$((s + 1))
   done
@@ -2629,7 +2606,8 @@ build_flags_env() {
   [ "$WITH_REGISTRY" = "1" ] && DOCKER_FLAGS+=("registry")
   [ "$WITH_API" = "1" ]      && DOCKER_FLAGS+=("api")
   [ "$WITH_API_DIRECT" = "1" ] && DOCKER_FLAGS+=("api-direct")
-  [ "$WITH_SECRETS" = "1" ]  && DOCKER_FLAGS+=("secrets")
+  [ "$WITH_JIRA" = "1" ]     && DOCKER_FLAGS+=("jira")
+  [ "$WITH_CONFLUENCE" = "1" ] && DOCKER_FLAGS+=("confluence")
   [ "$WITH_EGRESS_LOCK" = "1" ] && DOCKER_FLAGS+=("egress-lock")
   [ "$EPHEMERAL" = "1" ]     && DOCKER_FLAGS+=("ephemeral")
   while [ "$k" -lt "${#WORKSPACES[@]}" ]; do
@@ -3082,21 +3060,61 @@ http://claude-docker-api-proxy:8080 {
 CADDY
 }
 
-# --secrets: one site per CLAUDE_DOCKER_SECRET_<NAME>, for the host the user
-# bound the key to. $2 is the name, which has passed ^[A-Z0-9_]+$
-# (parse_secret_sites) and is the one thing written into the text: the
-# heredoc is a constant, and sed puts the name where @NAME@ stands. The site
-# address, the upstream and the header name reach Caddy at config load, the
-# header value per request, all as environment variables named after the
-# secret. Any Authorization header and any header of the configured name the
-# client sent are dropped, then the configured header is set to the real
-# value, on every request: the whole header is replaced, with no pattern, so
-# no byte in the key needs escaping. Request headers are dropped from the
-# access log. No policy: the sidecar knows nothing about the API behind the
-# host, so the key's own scope is the limit.
-stage_secret_proxy_site() {
-  sed "s/@NAME@/$2/g" <<'CADDY' >"$1/sites/secret-$2.caddy" || exit 1
-{$SECRET_PROXY_@NAME@_SITE} {
+# --jira / --confluence: what both products' sites start with, imported at
+# the top of their `route`, before any credential is set. TRACE is refused:
+# an upstream that answers it echoes the request, credential included.
+# DELETE is refused as a whole: Jira deletes an issue for good, and no path
+# list has to keep up. The headers that turn a POST into another method are
+# dropped, and a _method query parameter is refused, in case a Data Center
+# version honours either. Tomcat drops a ;parameter from a path segment
+# before routing, which the path matches below would not see, so a write
+# that carries one is refused. The client's own credential is dropped:
+# Authorization, and Cookie, so a session opened elsewhere can't ride along.
+stage_atlassian_proxy_common() {
+  cat <<'CADDY' >"$1/atlassian-common.caddy" || exit 1
+@atlassian_proxy_trace method TRACE
+respond @atlassian_proxy_trace "claude-docker auth-proxy policy: TRACE is refused, since a server that answers it sends the credential back." 405
+@atlassian_proxy_delete method DELETE
+respond @atlassian_proxy_delete "claude-docker auth-proxy policy: DELETE is blocked under --jira and --confluence. Delete it yourself, outside the session." 403
+@atlassian_proxy_override query _method=*
+respond @atlassian_proxy_override "claude-docker auth-proxy policy: a _method query parameter is refused under --jira and --confluence, since it could turn the request into a blocked one." 403
+@atlassian_proxy_params {
+	method POST PUT PATCH
+	path_regexp ;
+}
+respond @atlassian_proxy_params "claude-docker auth-proxy policy: a write with ';' in the path is refused under --jira and --confluence, since it could hide a blocked call." 403
+request_header -Authorization
+request_header -Cookie
+request_header -X-HTTP-Method-Override
+request_header -X-HTTP-Method
+request_header -X-Method-Override
+CADDY
+}
+
+# --jira: the one Jira site JIRA_URL names ({$JIRA_PROXY_SITE}, host[:port]),
+# with {$JIRA_PROXY_PREFIX} its context path ("" on Atlassian Cloud).
+# Everything sits in `route`, so it runs in the written order. The token is
+# set on the REST API and on attachment downloads, and nowhere else: on
+# Atlassian Cloud the same token opens Confluence under /wiki, which --jira
+# alone must not reach. The value is read per request and replaces the whole
+# header, with no pattern, so no byte in the token needs escaping. The
+# default policy refuses the writes known to leave access or a data feed
+# behind once the session ends: personal access tokens (Data Center),
+# webhooks, application links and OAuth consumers, users and groups, project
+# roles and their members, permission and issue security schemes, global
+# settings, a filter's shares and owner, and service desk customers. The
+# match is on the decoded, cleaned path, without regard to case. Best effort:
+# the list covers known routes only, and the token's own permissions are the
+# real limit. Set-Cookie is dropped from every answer, so a session cookie
+# (a credential that works outside the proxy) never reaches the agent.
+# jira-shared.caddy is empty, or imports the Confluence routes when both
+# products are one site (stage_confluence_proxy_site). Request headers are
+# dropped from the access log.
+stage_jira_proxy_site() {
+  stage_atlassian_proxy_common "$1"
+  : >"$1/jira-shared.caddy" || exit 1
+  cat <<'CADDY' >"$1/sites/jira.caddy" || exit 1
+{$JIRA_PROXY_SITE} {
 	tls internal
 	log {
 		output stdout
@@ -3107,11 +3125,66 @@ stage_secret_proxy_site() {
 	}
 
 	route {
-		request_header -Authorization
-		request_header -{$SECRET_PROXY_@NAME@_HEADER}
-		request_header {$SECRET_PROXY_@NAME@_HEADER} "{env.SECRET_PROXY_@NAME@_VALUE}"
+		import /etc/caddy/atlassian-common.caddy
 
-		reverse_proxy {$SECRET_PROXY_@NAME@_UPSTREAM}
+		@jira_proxy path {$JIRA_PROXY_PREFIX}/rest/* {$JIRA_PROXY_PREFIX}/secure/attachment/*
+		request_header @jira_proxy Authorization "{env.JIRA_PROXY_AUTH}"
+		@jira_proxy_grant {
+			method POST PUT PATCH
+			path_regexp (?i)^{$JIRA_PROXY_PREFIX}/rest/(pat|webhooks|applinks|applinks-oauth|oauth|oauth2|scim|usermanagement|auth|api/[^/]+/(webhook|user|group|groups|role|permissionscheme|issuesecurityschemes|configuration|settings|application-properties|project/[^/]+/(role|permissionscheme|issuesecuritylevelscheme)|filter/[^/]+/(permission|owner))|servicedeskapi/(customer|organization/[^/]+/user|servicedesk/[^/]+/(customer|organization)))(/|$)
+		}
+		respond @jira_proxy_grant "claude-docker jira-proxy policy: creating access tokens, webhooks, application links, users or groups, and changing group members, project roles, permission or issue security schemes, global settings, a filter's shares or service desk customers are blocked, since they grant access or a data feed that outlives the session." 403
+		import /etc/caddy/jira-shared.caddy
+
+		reverse_proxy {$JIRA_PROXY_UPSTREAM} {
+			header_down -Set-Cookie
+		}
+	}
+}
+CADDY
+}
+
+# --confluence: the same for the site CONFLUENCE_URL names. The routes are a
+# file of their own, because on Atlassian Cloud Confluence is a path (/wiki)
+# of the Jira site: with $2 = 1 the Jira site imports them and no second site
+# is staged. The token is set on the REST API (v1 under /rest, v2 under
+# /api/v2) and on downloads. The default policy refuses the writes known to
+# leave access behind: personal access tokens, webhooks, application links,
+# users and groups, the admin API, space permissions and role assignments,
+# content restrictions, and the admin key.
+stage_confluence_proxy_site() {
+  stage_atlassian_proxy_common "$1"
+  cat <<'CADDY' >"$1/confluence-routes.caddy" || exit 1
+@confluence_proxy path {$CONFLUENCE_PROXY_PREFIX}/rest/* {$CONFLUENCE_PROXY_PREFIX}/api/v2/* {$CONFLUENCE_PROXY_PREFIX}/download/*
+request_header @confluence_proxy Authorization "{env.CONFLUENCE_PROXY_AUTH}"
+@confluence_proxy_grant {
+	method POST PUT PATCH
+	path_regexp (?i)^{$CONFLUENCE_PROXY_PREFIX}/(rest/(pat|webhooks|applinks|applinks-oauth|oauth|oauth2|scim|usermanagement|auth|api/(user|group|admin|webhooks|space/[^/]+/permissions?|content/[^/]+/restriction))|api/v2/(admin-key|space-roles|spaces/[^/]+/(permissions|role-assignments)))(/|$)
+}
+respond @confluence_proxy_grant "claude-docker confluence-proxy policy: creating access tokens, webhooks, application links, users or groups, the admin API, and changing space permissions, role assignments or content restrictions are blocked, since they grant access or a data feed that outlives the session." 403
+CADDY
+  if [ "$2" = "1" ]; then
+    printf 'import /etc/caddy/confluence-routes.caddy\n' >"$1/jira-shared.caddy" || exit 1
+    return 0
+  fi
+  cat <<'CADDY' >"$1/sites/confluence.caddy" || exit 1
+{$CONFLUENCE_PROXY_SITE} {
+	tls internal
+	log {
+		output stdout
+		format filter {
+			wrap json
+			request>headers delete
+		}
+	}
+
+	route {
+		import /etc/caddy/atlassian-common.caddy
+		import /etc/caddy/confluence-routes.caddy
+
+		reverse_proxy {$CONFLUENCE_PROXY_UPSTREAM} {
+			header_down -Set-Cookie
+		}
 	}
 }
 CADDY
@@ -3129,11 +3202,11 @@ set_sidecar_labels() {
 start_auth_sidecar() {
   local proxy_dir caddy_dir cfg_loaded ca_ready proxy_exited proxy_logs i entry agent_network
   local tls_active=0 services="" direct_hint="" sidecar_env sidecar_hosts
-  local s=0 secret_name secret_site secret_value secret_var secret_user
+  local s=0 atl_name atl_site atl_token atl_email atl_auth atl_shared=0
   # One sidecar per session serves every proxied opt-in that has a credential.
   # --gh / --glab without a host token keep their no-token fallback and add no
-  # site; --api always has one (validate_opts), and so does every --secrets
-  # entry (parse_secret_sites). --*-direct never reach here.
+  # site; --api always has one (validate_opts), and so do --jira and
+  # --confluence (parse_atlassian_site). --*-direct never reach here.
   if [ "$WITH_GH" = "1" ] && [ -n "$GH_HOST_TOKEN" ]; then
     GH_SIDECAR_ACTIVE=1 tls_active=1
     services="gh" direct_hint="--gh-direct"
@@ -3146,10 +3219,11 @@ start_auth_sidecar() {
     API_SIDECAR_ACTIVE=1
     services="${services:+$services, }api" direct_hint="${direct_hint:+$direct_hint / }--api-direct"
   fi
-  if [ "${#SECRET_NAMES[@]}" -gt 0 ]; then
+  while [ "$s" -lt "${#ATLASSIAN_NAMES[@]}" ]; do
     tls_active=1
-    services="${services:+$services, }secrets"
-  fi
+    services="${services:+$services, }$(printf '%s' "${ATLASSIAN_NAMES[$s]}" | tr '[:upper:]' '[:lower:]')"
+    s=$((s + 1))
+  done
   [ -n "$services" ] || return 0
   # Only the flags with a -direct form have a way around the proxy.
   [ -z "$direct_hint" ] || direct_hint=", or bypass the proxy with $direct_hint"
@@ -3195,26 +3269,31 @@ start_auth_sidecar() {
     [ -n "${ANTHROPIC_API_KEY:-}" ] && sidecar_env+=(-e API_PROXY_KEY)
     [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ] && sidecar_env+=(-e API_PROXY_BEARER)
   fi
-  while [ "$s" -lt "${#SECRET_NAMES[@]}" ]; do
-    secret_name="${SECRET_NAMES[$s]}"
-    secret_site="${SECRET_HOSTS[$s]}${SECRET_PORTS[$s]:+:${SECRET_PORTS[$s]}}"
-    # The complete header value, computed host-side like the gh and glab ones.
-    secret_var="${SECRET_VARS[$s]}" secret_user="${SECRET_USERVARS[$s]}"
-    case "${SECRET_SCHEMES[$s]}" in
-      bearer) secret_value="Bearer ${!secret_var}" ;;
-      basic) secret_value="Basic $(printf '%s' "${!secret_user}:${!secret_var}" | base64 | tr -d '\n')" || exit 1 ;;
-      *) secret_value="${!secret_var}" ;;
-    esac
-    export "SECRET_PROXY_${secret_name}_SITE=$secret_site" \
-      "SECRET_PROXY_${secret_name}_UPSTREAM=https://$secret_site" \
-      "SECRET_PROXY_${secret_name}_HEADER=${SECRET_HEADERS[$s]}" \
-      "SECRET_PROXY_${secret_name}_VALUE=$secret_value"
-    stage_secret_proxy_site "$caddy_dir" "$secret_name"
-    sidecar_env+=(-e "SECRET_PROXY_${secret_name}_SITE" -e "SECRET_PROXY_${secret_name}_UPSTREAM"
-      -e "SECRET_PROXY_${secret_name}_HEADER" -e "SECRET_PROXY_${secret_name}_VALUE")
+  atlassian_shared_site && atl_shared=1
+  s=0
+  while [ "$s" -lt "${#ATLASSIAN_NAMES[@]}" ]; do
+    atl_name="${ATLASSIAN_NAMES[$s]}"
+    atl_site="${ATLASSIAN_HOSTS[$s]}${ATLASSIAN_PORTS[$s]:+:${ATLASSIAN_PORTS[$s]}}"
+    # The complete header value, computed host-side like the gh and glab
+    # ones: Basic with an account (Cloud), Bearer without (Data Center).
+    atl_token="${atl_name}_API_TOKEN" atl_email="${atl_name}_EMAIL"
+    if [ -n "${!atl_email:-}" ]; then
+      atl_auth="Basic $(printf '%s' "${!atl_email}:${!atl_token}" | base64 | tr -d '\n')" || exit 1
+    else
+      atl_auth="Bearer ${!atl_token}"
+    fi
+    export "${atl_name}_PROXY_SITE=$atl_site" "${atl_name}_PROXY_UPSTREAM=https://$atl_site" \
+      "${atl_name}_PROXY_PREFIX=${ATLASSIAN_PREFIXES[$s]}" "${atl_name}_PROXY_AUTH=$atl_auth"
+    if [ "$atl_name" = JIRA ]; then
+      stage_jira_proxy_site "$caddy_dir"
+    else
+      stage_confluence_proxy_site "$caddy_dir" "$atl_shared"
+    fi
+    sidecar_env+=(-e "${atl_name}_PROXY_SITE" -e "${atl_name}_PROXY_UPSTREAM"
+      -e "${atl_name}_PROXY_PREFIX" -e "${atl_name}_PROXY_AUTH")
     s=$((s + 1))
   done
-  secret_value=""
+  atl_auth=""
 
   if ! "$RUNTIME" network create "$AUTH_PROXY_NETWORK" >/dev/null; then
     echo "claude-docker: failed to create network '$AUTH_PROXY_NETWORK' for the auth-proxy sidecar — aborting (no credential was forwarded)" >&2
@@ -3343,14 +3422,17 @@ start_auth_sidecar() {
     [ -n "${ANTHROPIC_API_KEY:-}" ] && ENV_ARGS+=("-e" "ANTHROPIC_API_KEY=claude-docker-proxy")
     [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ] && ENV_ARGS+=("-e" "ANTHROPIC_AUTH_TOKEN=claude-docker-proxy")
   fi
-  # --secrets: the key's variable holds a placeholder that names the secret,
-  # so a script that checks it is set keeps working. A basic user is not a
-  # secret and goes in by name (parse_secret_sites made sure it is no key).
+  # --jira / --confluence: the URL and the account go in as they are, so a
+  # script written the way Atlassian's docs show keeps working; the token's
+  # variable holds a placeholder.
+  for entry in $(atlassian_hosts); do
+    MOUNT_ARGS+=("--add-host" "$entry:$proxy_ip")
+  done
   s=0
-  while [ "$s" -lt "${#SECRET_NAMES[@]}" ]; do
-    MOUNT_ARGS+=("--add-host" "${SECRET_HOSTS[$s]}:$proxy_ip")
-    ENV_ARGS+=("-e" "${SECRET_VARS[$s]}=claude-docker-secret:${SECRET_NAMES[$s]}")
-    [ -z "${SECRET_USERVARS[$s]}" ] || ENV_ARGS+=("-e" "${SECRET_USERVARS[$s]}")
+  while [ "$s" -lt "${#ATLASSIAN_NAMES[@]}" ]; do
+    atl_name="${ATLASSIAN_NAMES[$s]}" atl_email="${ATLASSIAN_NAMES[$s]}_EMAIL"
+    ENV_ARGS+=("-e" "${atl_name}_URL" "-e" "${atl_name}_API_TOKEN=claude-docker-proxy")
+    [ -z "${!atl_email:-}" ] || ENV_ARGS+=("-e" "$atl_email")
     s=$((s + 1))
   done
   # The session CA, for the TLS-intercepted sites only. UV_SYSTEM_CERTS makes uv
@@ -3378,7 +3460,7 @@ start_auth_sidecar() {
 sidecar_name() {
   local name h
   name=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-  for h in ${SECRET_HOSTS[@]+"${SECRET_HOSTS[@]}"}; do
+  for h in $(atlassian_hosts); do
     [ "$name" = "$h" ] && return 0
   done
   case "$name" in
@@ -3488,7 +3570,7 @@ start_egress_sidecar() {
     if [ "$API_SIDECAR_ACTIVE" = "1" ]; then
       EGRESS_SIDECAR_ARGS+=("--add-host" "claude-docker-api-proxy:$proxy_ip")
     fi
-    for entry in ${SECRET_HOSTS[@]+"${SECRET_HOSTS[@]}"}; do
+    for entry in $(atlassian_hosts); do
       EGRESS_SIDECAR_ARGS+=("--add-host" "$entry:$proxy_ip")
     done
     # squid resolves every name the agent connects to, so it needs the
@@ -4592,7 +4674,7 @@ main() {
   build_cred_mounts
   build_env_args
   discover_tokens
-  check_secret_session
+  check_atlassian_session
   check_allowlist_session
   build_git_config
   forward_git_identity

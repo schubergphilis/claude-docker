@@ -8,7 +8,7 @@
 
 **claude-docker runs [Claude Code](https://code.claude.com/docs) in a container on your machine.** Claude Code works on the repositories you pass in, with your model backend (the Anthropic API, or a gateway such as LiteLLM) and your Git forge. Your Claude Code setup (statusline, skills, agents, slash commands) comes along read-only, and the image ships `gh`, `glab`, `aws`, `az` with the `azure-devops` extension, `openspec`, `uv`, `pnpm`, `tfenv`, `git-lfs` and `task`; `tfenv` and `uv` fetch your project's Terraform and Python on demand. The container narrows what the agent can reach: it sees only the directories you pass in, gets host credentials (`gh`, `glab`, `aws`, `tfe`, `az`) only with a [flag](docs/auth.md#credential-opt-in), and is removed when the session ends. That makes it a safer place to let the agent work unattended than `claude --yolo` on your host, though not a full sandbox: see the [threat model](docs/security.md#threat-model) and [Vision and scope](docs/vision-and-scope.md).
 
-<img src="./assets/architecture.svg" alt="claude-docker architecture: you give a task to Claude Code, which runs in the claude-docker container on your machine with your mounted workspace and opt-in config. It talks to one model backend (a gateway such as LiteLLM via --api, or the Anthropic API directly) and to your Git forge (Azure DevOps via --az, GitLab via --glab, GitHub via --gh). The container sees only the directories you pass in, gets host credentials only with an opt-in flag, and is removed when the session ends." width="800">
+<img src="./assets/architecture.svg" alt="claude-docker architecture: you give a task to Claude Code, which runs in the claude-docker container on your machine with your mounted workspace and opt-in config. It talks to one model backend (a gateway such as LiteLLM via --api, or the Anthropic API directly) to your Git forge (Azure DevOps via --az, GitLab via --glab, GitHub via --gh), and to your tickets and docs (Jira via --jira, Confluence via --confluence). The container sees only the directories you pass in, gets host credentials only with an opt-in flag, and is removed when the session ends." width="800">
 
 ## Quickstart
 
@@ -57,7 +57,7 @@ Pin the full `v`-prefixed tag — there is no `latest` and no `:0.1`. Only `linu
 - [Vision and scope](docs/vision-and-scope.md) — what claude-docker is for, its principles, defaults and options
 - [Installation](docs/installation.md) — Homebrew, BuildKit on Colima, prebuilt image from GHCR
 - [Usage](docs/usage.md) — container runtime, session flags, resuming sessions, host config parity, worktrees, split panes, extending the image
-- [Auth model](docs/auth.md) — credential opt-in flags, AWS SSO, GitHub auth proxy, Terraform Cloud, private registries, custom model endpoint, API egress lock, egress allowlist, secret sites, Azure DevOps Server CA
+- [Auth model](docs/auth.md) — credential opt-in flags, AWS SSO, GitHub auth proxy, Terraform Cloud, private registries, custom model endpoint, Jira and Confluence, API egress lock, egress allowlist, Azure DevOps Server CA
 - [Security](docs/security.md) — threat model, auto mode policy, image vulnerability scanning
 - [Maintenance](docs/maintenance.md) — updating pinned tool versions, CI smoke tests, Homebrew tap
 - [Windows](docs/windows.md) — PowerShell, WSL2 and Git Bash hosts

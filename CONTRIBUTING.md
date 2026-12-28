@@ -75,7 +75,7 @@ bats tests/bats
 
 # Build the image and run a smoke cell against it
 docker build -t claude-code:local .
-IMAGE=claude-code:local bash tests/smoke/smoke.sh --uid="$(id -u)" --optins=aws,glab,tfe,api,az
+IMAGE=claude-code:local bash tests/smoke/smoke.sh --uid="$(id -u)" --optins=aws,glab,tfe,api,az,jira
 ```
 
 See [`docs/`](docs/) for the reference material: the [threat

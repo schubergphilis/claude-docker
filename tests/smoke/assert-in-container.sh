@@ -9,7 +9,7 @@
 #   EXPECT_UID        expected numeric UID (matches HOST_UID forwarded by smoke.sh)
 #   EXPECT_GID        expected primary GID (HOST_GID); checked when EXPECT_UID != 0
 #   EXPECT_EPHEMERAL  1 = --ephemeral run: no volumes, so no AWS tmpfs mask to assert
-#   EXPECT_OPTINS     comma-separated list of granted opt-ins (aws glab tfe api az), or empty
+#   EXPECT_OPTINS     comma-separated list of granted opt-ins (aws glab tfe api az jira), or empty
 #   WORKSPACE         path to the bind-mounted workspace inside the container
 #   EXPECT_RO         1 = workspace is :ro (skip write probe, only test entrypoint startup)
 #   EXPECT_SETTINGS   1 = a settings fixture was mounted at the seed path; assert the
@@ -630,6 +630,37 @@ check_api() {
 
 # The full tmpfs mask set under /root, by equality: a mask run.sh adds or drops
 # without a matching update here (and a spec delta in external-cli-tools) fails
+# --jira keeps the token in the auth-proxy sidecar. The agent sees the URL, the
+# account and a placeholder, and reaches the Jira host through the sidecar
+# with the session CA. The sidecar answers TRACE itself with 405, so that
+# request proves the name resolves to it and its certificate is trusted,
+# without a Jira behind it.
+check_jira() {
+  local code
+  case ",${EXPECT_OPTINS:-}," in
+    *,jira,*)
+      if [ "${JIRA_API_TOKEN:-}" = "claude-docker-proxy" ] && [ -n "${JIRA_URL:-}" ]; then
+        pass "optin-jira-proxy: JIRA_API_TOKEN is the auth-proxy placeholder and JIRA_URL is forwarded"
+      else
+        fail "optin-jira-proxy: JIRA_API_TOKEN is not the placeholder, or JIRA_URL is unset"
+      fi
+      code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' -X TRACE "${JIRA_URL:-}/rest/api/3/myself" 2>/dev/null) || true
+      if [ "$code" = "405" ]; then
+        pass "optin-jira-site: the auth-proxy sidecar answers for the Jira host over the session CA"
+      else
+        fail "optin-jira-site: TRACE on the Jira host got HTTP ${code:-none}, not the sidecar's 405"
+      fi
+      ;;
+    *)
+      if [ -n "${JIRA_API_TOKEN:-}" ] || [ -n "${JIRA_URL:-}" ] || [ -n "${JIRA_EMAIL:-}" ]; then
+        fail "leak-jira: a JIRA_* variable is set but opt-in 'jira' was not granted"
+      else
+        pass "leak-jira: no JIRA_* variable (opt-in off)"
+      fi
+      ;;
+  esac
+}
+
 # the cell. Presence checks alone can't catch a dropped glab/tfe mask on a fresh
 # volume — the path is empty either way.
 check_mask_set() {
@@ -983,6 +1014,7 @@ main() {
   check_credentials
   check_aws_state_masking
   check_api
+  check_jira
   check_mask_set
   check_plugin
   check_settings

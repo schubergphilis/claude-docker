@@ -9,7 +9,7 @@
 # Parameters (flags or env vars):
 #   --uid=N         HOST_UID to pass into the container (default: $(id -u))
 #   --gid=N         HOST_GID to pass into the container (default: $(id -g))
-#   --optins=CSV    comma-separated credential opt-ins: aws,glab,tfe,api,az (default: "")
+#   --optins=CSV    comma-separated credential opt-ins: aws,glab,tfe,api,az,jira (default: "")
 #   --volstate=S    cold|warm — cold=fresh volume, warm=run twice reusing a volume
 #   --ro=0|1        1 = pass --ro (workspace mounted :ro; robustness cell)
 #   --ephemeral=0|1 1 = pass --ephemeral (no named volumes)
@@ -285,6 +285,13 @@ setup_fake_az() {
   OPTIN_ENV+=("AZURE_DEVOPS_EXT_PAT=SMOKE-SENTINEL-AZ")
 }
 
+# --jira mounts no host file either: the token stays in the auth-proxy
+# sidecar, so the sentinel must not show up in the container at all.
+setup_fake_jira() {
+  RUN_FLAGS+=("--jira")
+  OPTIN_ENV+=("JIRA_URL=https://jira.smoke.invalid" "JIRA_EMAIL=smoke@example.invalid" "JIRA_API_TOKEN=SMOKE-SENTINEL-JIRA")
+}
+
 # Turn --ro/--ephemeral and each opt-in into run.sh flags, env and fixtures.
 parse_optins() {
   local optin optins=()
@@ -304,6 +311,7 @@ parse_optins() {
       tfe)  setup_fake_tfe  ;;
       api)  setup_fake_api  ;;
       az)   setup_fake_az   ;;
+      jira) setup_fake_jira ;;
       *)    die "unknown opt-in: '$optin'" ;;
     esac
   done

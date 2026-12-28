@@ -8,7 +8,7 @@ Make the model traffic of an `--api --egress-lock` session provable. The agent c
 
 ### Requirement: Composes with the --gh auth-proxy sidecar
 
-When `--egress-lock` is passed and the auth-proxy sidecar is active (for `--gh`, `--glab`, `--api` or `--secrets`), the sidecar SHALL additionally be attached to the session's internal network, and the agent container SHALL NOT be attached to the sidecar's own network. The agent container's `--add-host` entries for the names the sidecar serves (`github.com`, `api.github.com` and `uploads.github.com` under `--gh`, the proxied GitLab host under `--glab`, `claude-docker-api-proxy` under `--api`, each secret host under `--secrets`) SHALL point at the sidecar's address on that network. The egress proxy SHALL resolve the same names to that address, and SHALL allow the sidecar's own ports for those names only: 8080 for `claude-docker-api-proxy`, the proxied GitLab host's port when it has one, and each secret host's port when it has one. Proxied traffic thus reaches the sidecar and still carries the injected credential. `CLAUDE_DOCKER_ADD_HOSTS` entries SHALL be given to the egress proxy too, except those for names the sidecar serves.
+When `--egress-lock` is passed and the auth-proxy sidecar is active (for `--gh`, `--glab`, `--api`, `--jira` or `--confluence`), the sidecar SHALL additionally be attached to the session's internal network, and the agent container SHALL NOT be attached to the sidecar's own network. The agent container's `--add-host` entries for the names the sidecar serves (`github.com`, `api.github.com` and `uploads.github.com` under `--gh`, the proxied GitLab host under `--glab`, `claude-docker-api-proxy` under `--api`, the Jira host under `--jira`, the Confluence host under `--confluence`) SHALL point at the sidecar's address on that network. The egress proxy SHALL resolve the same names to that address, and SHALL allow the sidecar's own ports for those names only: 8080 for `claude-docker-api-proxy`, the proxied GitLab host's port when it has one, and the Jira and the Confluence host's port when it has one. Proxied traffic thus reaches the sidecar and still carries the injected credential. `CLAUDE_DOCKER_ADD_HOSTS` entries SHALL be given to the egress proxy too, except those for names the sidecar serves.
 
 #### Scenario: GitHub API through both sidecars
 
@@ -24,12 +24,12 @@ When `--egress-lock` is passed and the auth-proxy sidecar is active (for `--gh`,
 - **THEN** the egress proxy forwards it to the auth-proxy sidecar on the internal network and logs it
 - **AND** the sidecar forwards it to the host's `ANTHROPIC_BASE_URL` with the real credential
 
-#### Scenario: A secret host through both sidecars
+#### Scenario: A Jira host through both sidecars
 
-- **GIVEN** `--api --secrets --egress-lock` with `CLAUDE_DOCKER_SECRET_ACME='api.example.com:8443 bearer ACME_KEY'`
-- **WHEN** a client in the agent container requests `https://api.example.com:8443/` through the egress proxy
+- **GIVEN** `--api --jira --egress-lock` with `JIRA_URL=https://jira.example.com:8443` and `JIRA_API_TOKEN` set
+- **WHEN** a client in the agent container requests `https://jira.example.com:8443/rest/api/2/myself` through the egress proxy
 - **THEN** the egress proxy connects to the auth-proxy sidecar on the internal network and logs the request
-- **AND** the sidecar forwards it upstream with the secret's header
+- **AND** the sidecar forwards it upstream with the Jira token
 
 ### Requirement: Fail-closed lifecycle
 
@@ -352,7 +352,7 @@ Under `--egress-allowlist`, no credential flag SHALL add a host to the effective
 
 ### Requirement: --gh and --glab need their sidecar's hosts in the file
 
-Under `--egress-allowlist`, when the auth-proxy sidecar runs for `--gh` or `--glab` (a token was found) or for `--secrets` (a secret is configured), `run.sh` SHALL exit 1 before creating any container resource, naming the missing hosts, if any of `github.com`, `api.github.com` and `uploads.github.com`, the proxied GitLab host, or a secret host, is not covered by an entry. An exact entry or a covering `.suffix`, with or without a port, SHALL count.
+Under `--egress-allowlist`, when the auth-proxy sidecar runs for `--gh` or `--glab` (a token was found) or for `--jira` or `--confluence`, `run.sh` SHALL exit 1 before creating any container resource, naming the missing hosts, if any of `github.com`, `api.github.com` and `uploads.github.com`, the proxied GitLab host, the Jira host or the Confluence host, is not covered by an entry. An exact entry or a covering `.suffix`, with or without a port, SHALL count.
 
 #### Scenario: GitLab host missing
 
@@ -384,11 +384,11 @@ Under `--egress-allowlist`, when the auth-proxy sidecar runs for `--gh` or `--gl
 - **WHEN** a `--api --glab --egress-lock --egress-allowlist=$HOME/team.allow` session requests `https://gitlab.corp.example:8443/`
 - **THEN** it is allowed, and `https://gitlab.corp.example:9443/` is refused
 
-#### Scenario: Secret host missing
+#### Scenario: Jira host missing
 
-- **GIVEN** `ACME_KEY=k`, `CLAUDE_DOCKER_SECRET_ACME='api.example.com bearer ACME_KEY'` and an empty `$HOME/team.allow`
-- **WHEN** the user runs `ANTHROPIC_BASE_URL=https://gw.example.eu ANTHROPIC_AUTH_TOKEN=t claude-docker --api --secrets --egress-lock --egress-allowlist=$HOME/team.allow ~/repo`
-- **THEN** `run.sh` exits 1 naming `api.example.com`, and no container starts
+- **GIVEN** `JIRA_URL=https://acme.atlassian.net`, `JIRA_API_TOKEN=t` and an empty `$HOME/team.allow`
+- **WHEN** the user runs `ANTHROPIC_BASE_URL=https://gw.example.eu ANTHROPIC_AUTH_TOKEN=t claude-docker --api --jira --egress-lock --egress-allowlist=$HOME/team.allow ~/repo`
+- **THEN** `run.sh` exits 1 naming `acme.atlassian.net`, and no container starts
 
 ### Requirement: Sidecar upstream overrides are refused
 
@@ -447,7 +447,7 @@ Under `--egress-allowlist`, the proxy SHALL send no DNS query, forward or revers
 
 ### Requirement: Allowlist ports
 
-Under `--egress-allowlist`, every name on the effective allowlist SHALL be reachable on 80 and 443, with `CONNECT` only to 443, plus: the endpoint host on the endpoint's port, `claude-docker-api-proxy` on 8080, the `--glab` host on its own port, each secret host on its own port, and, for an entry written with `:port`, that port for the names the entry covers. No other port SHALL be reachable.
+Under `--egress-allowlist`, every name on the effective allowlist SHALL be reachable on 80 and 443, with `CONNECT` only to 443, plus: the endpoint host on the endpoint's port, `claude-docker-api-proxy` on 8080, the `--glab` host on its own port, the Jira and the Confluence host on their own port, and, for an entry written with `:port`, that port for the names the entry covers. No other port SHALL be reachable.
 
 #### Scenario: Listed host on its own port
 
@@ -461,10 +461,10 @@ Under `--egress-allowlist`, every name on the effective allowlist SHALL be reach
 - **WHEN** the session requests `https://git.corp.example:8443/` and `https://git.corp.example:9443/`
 - **THEN** the first is allowed and the second is refused
 
-#### Scenario: Secret host on its own port
+#### Scenario: Confluence host on its own port
 
-- **GIVEN** `CLAUDE_DOCKER_SECRET_ACME='api.corp.example:8443 bearer ACME_KEY'` and `$HOME/team.allow` listing `.corp.example`
-- **WHEN** a `--api --secrets --egress-lock --egress-allowlist=$HOME/team.allow` session requests `https://api.corp.example:8443/` and `https://api.corp.example:9443/`
+- **GIVEN** `CONFLUENCE_URL=https://wiki.corp.example:8443`, `CONFLUENCE_API_TOKEN=t` and `$HOME/team.allow` listing `.corp.example`
+- **WHEN** a `--api --confluence --egress-lock --egress-allowlist=$HOME/team.allow` session requests `https://wiki.corp.example:8443/` and `https://wiki.corp.example:9443/`
 - **THEN** the first is allowed and the second is refused
 
 ### Requirement: Allowlist file selection

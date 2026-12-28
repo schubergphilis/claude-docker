@@ -468,6 +468,29 @@ write_mounts() {
   [[ "$output" == *"FAIL: optin-api-proxy"* ]]
 }
 
+# --- check_jira --------------------------------------------------------------
+
+@test "check_jira: placeholder, URL and the sidecar's 405 pass" {
+  curl() { printf 405; }
+  EXPECT_OPTINS=az,jira JIRA_URL=https://jira.example.com JIRA_API_TOKEN=claude-docker-proxy run check_jira
+  [[ "$output" == *"PASS: optin-jira-proxy"* ]]
+  [[ "$output" == *"PASS: optin-jira-site"* ]]
+}
+
+@test "check_jira: the real token or an unreachable sidecar fails" {
+  curl() { printf 000; return 6; }
+  EXPECT_OPTINS=jira JIRA_URL=https://jira.example.com JIRA_API_TOKEN=SMOKE-SENTINEL-JIRA run check_jira
+  [[ "$output" == *"FAIL: optin-jira-proxy"* ]]
+  [[ "$output" == *"FAIL: optin-jira-site: TRACE on the Jira host got HTTP 000"* ]]
+}
+
+@test "check_jira: a JIRA variable without the opt-in is a leak" {
+  EXPECT_OPTINS=glab run check_jira
+  [[ "$output" == *"PASS: leak-jira"* ]]
+  EXPECT_OPTINS=glab JIRA_EMAIL=me@example.com run check_jira
+  [[ "$output" == *"FAIL: leak-jira"* ]]
+}
+
 # --- check_settings ----------------------------------------------------------
 
 @test "check_egress_api_key: the short --api placeholder is matched whole" {
@@ -651,6 +674,7 @@ stub_checks() {
   check_credentials() { pass c6; }
   check_aws_state_masking() { pass c7; }
   check_api() { pass c8; }
+  check_jira() { pass c8b; }
   check_mask_set() { pass c9; }
 }
 
@@ -659,7 +683,7 @@ stub_checks() {
   check_settings() { fail settings; }
   run main
   [ "$status" -eq 1 ]
-  [[ "$output" == *"Results: 13 passed, 1 failed"* ]]
+  [[ "$output" == *"Results: 14 passed, 1 failed"* ]]
   [[ "$output" == *"RESULT: FAIL" ]]
   [[ "$output" != *"RESULT: PASS"* ]]
 }

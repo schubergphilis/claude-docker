@@ -4669,158 +4669,180 @@ allowlist_main() {
   [[ "$(print_help)" == *"--egress-lock       With --api or --api-direct"* ]]
 }
 
-# --- --secrets ---
+# --- --jira / --confluence ---
 
-# Two parsed secrets, as parse_secret_sites leaves them: a basic one on 443
-# and a custom-header one on its own port.
-secrets_setup() {
-  WITH_SECRETS=1
-  SECRET_NAMES=(JIRA ACME) SECRET_HOSTS=(api.example.com acme.example.com) SECRET_PORTS=("" 8443)
-  SECRET_SCHEMES=(basic header) SECRET_HEADERS=(Authorization X-Api-Key)
-  SECRET_VARS=(JIRA_API_TOKEN ACME_KEY) SECRET_USERVARS=(JIRA_EMAIL "")
-  export JIRA_API_TOKEN=jira_secret JIRA_EMAIL=me@example.com ACME_KEY='acme$1_secret'
+# Both products as parse_atlassian_sites leaves them: Jira on 443 with an
+# account (Cloud), Confluence on a host and port of its own with a bearer
+# token and a context path (Data Center).
+atlassian_setup() {
+  WITH_JIRA=1 WITH_CONFLUENCE=1
+  ATLASSIAN_NAMES=(JIRA CONFLUENCE) ATLASSIAN_HOSTS=(acme.atlassian.net wiki.example.com)
+  ATLASSIAN_PORTS=("" 8443) ATLASSIAN_PREFIXES=("" /confluence)
+  export JIRA_URL=https://acme.atlassian.net JIRA_API_TOKEN=jira_secret JIRA_EMAIL=me@example.com
+  export CONFLUENCE_URL=https://wiki.example.com:8443/confluence CONFLUENCE_API_TOKEN='wiki$1_secret'
+  unset CONFLUENCE_EMAIL
   stage="$BATS_TEST_TMPDIR/stage"; mkdir -p "$stage"
   AUTH_PROXY_NETWORK=claude-auth-x AUTH_PROXY_SIDECAR=claude-auth-proxy-x
 }
 
-@test "parse_args: --secrets" {
-  parse_args --secrets a
-  [ "$WITH_SECRETS" = 1 ]
+@test "parse_args: --jira and --confluence" {
+  parse_args --jira a
+  [ "$WITH_JIRA" = 1 ] && [ "$WITH_CONFLUENCE" = 0 ]
+  parse_args --confluence a
+  [ "$WITH_CONFLUENCE" = 1 ]
 }
 
-@test "validate_opts: CLAUDE_DOCKER_SECRET_* is read only under --secrets" {
-  export CLAUDE_DOCKER_SECRET_ACME="not valid"
+@test "print_help: --jira, --confluence and their variables are listed" {
+  run print_help
+  [[ "$output" == *$'\n  --jira              Opt in to Jira, via the auth-proxy sidecar.'* ]]
+  [[ "$output" == *$'\n  --confluence        The same for Confluence'* ]]
+  [[ "$output" == *$'\n  JIRA_URL '* ]] && [[ "$output" == *$'\n  JIRA_API_TOKEN '* ]] && [[ "$output" == *$'\n  JIRA_EMAIL '* ]]
+  [[ "$output" == *$'\n  CONFLUENCE_URL, CONFLUENCE_API_TOKEN, CONFLUENCE_EMAIL\n'* ]]
+}
+
+@test "validate_opts: the Jira and Confluence variables are read only under their flag" {
+  export JIRA_URL="not valid" CONFLUENCE_URL="not valid"
   validate_opts
-  [ "${#SECRET_NAMES[@]}" -eq 0 ]
-  WITH_SECRETS=1
+  [ "${#ATLASSIAN_NAMES[@]}" -eq 0 ]
+  WITH_JIRA=1
   run validate_opts
   [ "$status" -eq 1 ]
-  [[ "$output" == "claude-docker: --secrets: CLAUDE_DOCKER_SECRET_ACME does not have three fields"* ]]
+  [[ "$output" == "claude-docker: --jira: JIRA_URL is not an https:// URL" ]]
 }
 
-@test "parse_secret_sites: the three schemes, sorted by name, host lowercased, 443 dropped" {
-  export K1=a K2=b K3=c U=me@example.com
-  export CLAUDE_DOCKER_SECRET_B_2="Two.Example.com:8443 basic U:K2"
-  export CLAUDE_DOCKER_SECRET_A="one.example.com:443 bearer K1"
-  export CLAUDE_DOCKER_SECRET_C=$'three.example.com\theader=X-Api-Key  K3'
-  parse_secret_sites
-  [ "${SECRET_NAMES[*]}" = "A B_2 C" ]
-  [ "${SECRET_HOSTS[*]}" = "one.example.com two.example.com three.example.com" ]
-  [ "${SECRET_PORTS[0]}" = "" ] && [ "${SECRET_PORTS[1]}" = 8443 ] && [ "${SECRET_PORTS[2]}" = "" ]
-  [ "${SECRET_SCHEMES[*]}" = "bearer basic header" ]
-  [ "${SECRET_HEADERS[*]}" = "Authorization Authorization X-Api-Key" ]
-  [ "${SECRET_VARS[*]}" = "K1 K2 K3" ]
-  [ "${SECRET_USERVARS[1]}" = U ] && [ -z "${SECRET_USERVARS[0]}" ] && [ -z "${SECRET_USERVARS[2]}" ]
+@test "parse_atlassian_sites: host lowercased, 443 dropped, port and path kept" {
+  WITH_JIRA=1 WITH_CONFLUENCE=1
+  export JIRA_URL=https://Acme.Atlassian.net:443/ JIRA_API_TOKEN=a
+  export CONFLUENCE_URL=https://Wiki.example.com:08443/apps/confluence// CONFLUENCE_API_TOKEN=b
+  parse_atlassian_sites
+  [ "${ATLASSIAN_NAMES[*]}" = "JIRA CONFLUENCE" ]
+  [ "${ATLASSIAN_HOSTS[*]}" = "acme.atlassian.net wiki.example.com" ]
+  [ "${ATLASSIAN_PORTS[0]}" = "" ] && [ "${ATLASSIAN_PORTS[1]}" = 8443 ]
+  [ "${ATLASSIAN_PREFIXES[0]}" = "" ] && [ "${ATLASSIAN_PREFIXES[1]}" = /apps/confluence ]
+  ! atlassian_shared_site
+  CONFLUENCE_URL=https://acme.atlassian.net/wiki
+  parse_atlassian_sites
+  atlassian_shared_site
+  [ "$(atlassian_hosts)" = acme.atlassian.net ]
 }
 
-@test "parse_secret_sites: no variable warns and leaves nothing to proxy" {
-  run parse_secret_sites
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"no CLAUDE_DOCKER_SECRET_<NAME> variable is set"* ]]
-}
-
-@test "parse_secret_sites: a refusal names the variable and never its content" {
-  export CLAUDE_DOCKER_SECRET_ACME="api.example.com bearer sk-live-1234"
-  run parse_secret_sites
+@test "parse_atlassian_sites: a refusal names the variable and never the token" {
+  WITH_JIRA=1
+  export JIRA_API_TOKEN=tok-live-1234 JIRA_URL=https://me:tok-live-1234@jira.example.com
+  run parse_atlassian_sites
   [ "$status" -eq 1 ]
-  [[ "$output" == "claude-docker: --secrets: CLAUDE_DOCKER_SECRET_ACME names a key variable that is not a variable name"* ]]
-  [[ "$output" != *sk-live-1234* ]]
-  export K=k CLAUDE_DOCKER_SECRET_ACME="http://api.example.com bearer K"
-  run parse_secret_sites
+  [[ "$output" == "claude-docker: --jira: JIRA_URL carries a user, query or fragment"* ]]
+  [[ "$output" != *tok-live-1234* ]]
+  JIRA_URL=http://jira.example.com
+  run parse_atlassian_sites
   [ "$status" -eq 1 ] && [[ "$output" == *"http:// URL"* ]]
-  CLAUDE_DOCKER_SECRET_ACME="10.0.0.5 bearer K"
-  run parse_secret_sites
+  JIRA_URL=https://10.0.0.5
+  run parse_atlassian_sites
   [ "$status" -eq 1 ] && [[ "$output" == *"IP address"* ]]
-  CLAUDE_DOCKER_SECRET_ACME="api.example.com bearer NOT_SET"
-  run parse_secret_sites
-  [ "$status" -eq 1 ] && [[ "$output" == *"unset or empty"* ]]
+  JIRA_URL=https://jira.example.com:80
+  run parse_atlassian_sites
+  [ "$status" -eq 1 ] && [[ "$output" == *"port 80, which is the plain HTTP port"* ]]
+  JIRA_URL=https://jira.example.com
+  unset JIRA_API_TOKEN
+  run parse_atlassian_sites
+  [ "$status" -eq 1 ] && [[ "$output" == *"JIRA_API_TOKEN is not set"* ]]
 }
 
-@test "parse_secret_sites: one host takes one secret, and --gh / --api keep theirs" {
-  export K=k CLAUDE_DOCKER_SECRET_A="api.example.com bearer K" CLAUDE_DOCKER_SECRET_B="api.example.com:8443 bearer K"
-  run parse_secret_sites
+@test "parse_atlassian_sites: one site and path can't be both products, and --gh / --api keep theirs" {
+  WITH_JIRA=1 WITH_CONFLUENCE=1
+  export JIRA_URL=https://acme.atlassian.net JIRA_API_TOKEN=a CONFLUENCE_URL=https://acme.atlassian.net/ CONFLUENCE_API_TOKEN=b
+  run parse_atlassian_sites
   [ "$status" -eq 1 ]
-  [[ "$output" == *"CLAUDE_DOCKER_SECRET_B names api.example.com, which CLAUDE_DOCKER_SECRET_A already has"* ]]
-  unset CLAUDE_DOCKER_SECRET_B
-  CLAUDE_DOCKER_SECRET_A="api.github.com bearer K"
-  parse_secret_sites
+  [[ "$output" == "claude-docker: --confluence: CONFLUENCE_URL and JIRA_URL are the same site and path"* ]]
+  WITH_CONFLUENCE=0 JIRA_URL=https://api.github.com
+  parse_atlassian_sites
   WITH_GH=1
-  run parse_secret_sites
+  run parse_atlassian_sites
   [ "$status" -eq 1 ] && [[ "$output" == *"--gh already proxies"* ]]
-  WITH_GH=0 CLAUDE_DOCKER_SECRET_A="api.example.com:8080 bearer K"
-  parse_secret_sites
+  WITH_GH=0 JIRA_URL=https://jira.example.com:8080
+  parse_atlassian_sites
   WITH_API=1
-  run parse_secret_sites
+  run parse_atlassian_sites
   [ "$status" -eq 1 ] && [[ "$output" == *"collides with the --api proxy port"* ]]
 }
 
-@test "check_secret_session: the --glab host and a key another flag forwards are refused" {
-  secrets_setup
-  check_secret_session
-  WITH_GLAB=1 GLAB_HOST_TOKEN=t GLAB_PROXY_HOST=API.example.com:8443
-  run check_secret_session
+@test "check_atlassian_session: the --glab host is refused" {
+  atlassian_setup
+  check_atlassian_session
+  WITH_GLAB=1 GLAB_HOST_TOKEN=t GLAB_PROXY_HOST=Wiki.example.com:9443
+  run check_atlassian_session
   [ "$status" -eq 1 ]
-  [[ "$output" == *"CLAUDE_DOCKER_SECRET_JIRA names api.example.com, which --glab already proxies"* ]]
+  [[ "$output" == "claude-docker: --confluence: CONFLUENCE_URL names wiki.example.com, which --glab already proxies" ]]
   # No token, no GitLab site: nothing collides.
   GLAB_HOST_TOKEN=""
-  check_secret_session
-  ENV_ARGS+=(-e ACME_KEY)
-  run check_secret_session
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"CLAUDE_DOCKER_SECRET_ACME names a key variable that another flag forwards into the session (ACME_KEY)"* ]]
-  [[ "$output" != *acme* ]]
+  check_atlassian_session
 }
 
-@test "build_flags_env: secrets follows the api tags" {
-  WITH_API=1 WITH_SECRETS=1 WITH_EGRESS_LOCK=1
+@test "build_flags_env: jira and confluence follow the api tags" {
+  WITH_API=1 WITH_JIRA=1 WITH_CONFLUENCE=1 WITH_EGRESS_LOCK=1
   build_flags_env
-  [ "${ENV_ARGS[*]: -1}" = "CLAUDE_DOCKER_FLAGS=api,secrets,egress-lock" ]
+  [ "${ENV_ARGS[*]: -1}" = "CLAUDE_DOCKER_FLAGS=api,jira,confluence,egress-lock" ]
 }
 
-@test "start_auth_sidecar: --secrets stages a site per secret and wires the agent with placeholders" {
-  secrets_setup
+@test "start_auth_sidecar: --jira and --confluence stage their sites and wire the agent with placeholders" {
+  atlassian_setup
   run start_auth_sidecar
   [ "$status" -eq 0 ]
-  [[ "$output" == *"auth-proxy sidecar 'claude-auth-proxy-x' is active for secrets"* ]]
+  [[ "$output" == *"auth-proxy sidecar 'claude-auth-proxy-x' is active for jira, confluence"* ]]
   start_auth_sidecar 2>/dev/null
-  [ "$SECRET_PROXY_JIRA_SITE" = api.example.com ] && [ "$SECRET_PROXY_JIRA_UPSTREAM" = https://api.example.com ]
-  [ "$SECRET_PROXY_JIRA_HEADER" = Authorization ]
-  [ "$SECRET_PROXY_JIRA_VALUE" = "Basic $(printf 'me@example.com:jira_secret' | base64)" ]
-  [ "$SECRET_PROXY_ACME_SITE" = acme.example.com:8443 ] && [ "$SECRET_PROXY_ACME_UPSTREAM" = https://acme.example.com:8443 ]
-  [ "$SECRET_PROXY_ACME_HEADER" = X-Api-Key ] && [ "$SECRET_PROXY_ACME_VALUE" = 'acme$1_secret' ]
-  grep -q '^{$SECRET_PROXY_JIRA_SITE} {$' "$stage/auth-proxy/caddy/sites/secret-JIRA.caddy"
-  grep -q 'request_header {$SECRET_PROXY_ACME_HEADER} "{env.SECRET_PROXY_ACME_VALUE}"' "$stage/auth-proxy/caddy/sites/secret-ACME.caddy"
-  [ ! -e "$stage/auth-proxy/caddy/sites/gh.caddy" ] && [ ! -e "$stage/auth-proxy/caddy/sites/api.caddy" ]
+  [ "$JIRA_PROXY_SITE" = acme.atlassian.net ] && [ "$JIRA_PROXY_UPSTREAM" = https://acme.atlassian.net ]
+  [ "$JIRA_PROXY_PREFIX" = "" ]
+  [ "$JIRA_PROXY_AUTH" = "Basic $(printf 'me@example.com:jira_secret' | base64)" ]
+  [ "$CONFLUENCE_PROXY_SITE" = wiki.example.com:8443 ] && [ "$CONFLUENCE_PROXY_UPSTREAM" = https://wiki.example.com:8443 ]
+  [ "$CONFLUENCE_PROXY_PREFIX" = /confluence ] && [ "$CONFLUENCE_PROXY_AUTH" = 'Bearer wiki$1_secret' ]
+  local caddy="$stage/auth-proxy/caddy"
+  grep -q '^{$JIRA_PROXY_SITE} {$' "$caddy/sites/jira.caddy"
+  grep -q '^{$CONFLUENCE_PROXY_SITE} {$' "$caddy/sites/confluence.caddy"
+  grep -q 'request_header @confluence_proxy Authorization "{env.CONFLUENCE_PROXY_AUTH}"' "$caddy/confluence-routes.caddy"
+  [ ! -s "$caddy/jira-shared.caddy" ]
+  [ ! -e "$caddy/sites/gh.caddy" ] && [ ! -e "$caddy/sites/api.caddy" ]
   local mounts envs
   mounts=$(lines_of "${MOUNT_ARGS[@]}") envs=$(lines_of "${ENV_ARGS[@]}")
-  [[ "$mounts" == *$'--add-host\napi.example.com:10.0.0.2'* ]]
-  [[ "$mounts" == *$'--add-host\nacme.example.com:10.0.0.2'* ]]
+  [[ "$mounts" == *$'--add-host\nacme.atlassian.net:10.0.0.2'* ]]
+  [[ "$mounts" == *$'--add-host\nwiki.example.com:10.0.0.2'* ]]
   [[ "$mounts" == *"auth-proxy/root.crt:/usr/local/share/ca-certificates/claude-docker-auth-proxy.crt:ro"* ]]
-  [[ "$envs" == *$'-e\nJIRA_API_TOKEN=claude-docker-secret:JIRA\n-e\nJIRA_EMAIL\n'* ]]
-  [[ "$envs" == *$'-e\nACME_KEY=claude-docker-secret:ACME'* ]]
+  [[ "$envs" == *$'-e\nJIRA_URL\n-e\nJIRA_API_TOKEN=claude-docker-proxy\n-e\nJIRA_EMAIL\n'* ]]
+  [[ "$envs" == *$'-e\nCONFLUENCE_URL\n-e\nCONFLUENCE_API_TOKEN=claude-docker-proxy\n'* ]]
+  [[ "$envs" != *CONFLUENCE_EMAIL* ]]
   [[ "$envs" == *"UV_SYSTEM_CERTS=1"* ]]
-  grep -q -- "-e SECRET_PROXY_JIRA_SITE -e SECRET_PROXY_JIRA_UPSTREAM -e SECRET_PROXY_JIRA_HEADER -e SECRET_PROXY_JIRA_VALUE " "$CALLS"
-  # The keys, and the basic value built from one, are on no command line, in
-  # no staged file and in nothing the agent container is given.
+  grep -q -- "-e JIRA_PROXY_SITE -e JIRA_PROXY_UPSTREAM -e JIRA_PROXY_PREFIX -e JIRA_PROXY_AUTH " "$CALLS"
+  # The tokens, and the basic value built from one, are on no command line,
+  # in no staged file and in nothing the agent container is given.
   local leak
-  for leak in jira_secret 'acme$1_secret' "$(printf 'me@example.com:jira_secret' | base64)"; do
+  for leak in jira_secret 'wiki$1_secret' "$(printf 'me@example.com:jira_secret' | base64)"; do
     run ! grep -qF -- "$leak" "$CALLS"
     run ! grep -rqF -- "$leak" "$stage"
     [[ "$envs" != *"$leak"* ]] && [[ "$mounts" != *"$leak"* ]]
   done
 }
 
-@test "start_auth_sidecar: one sidecar serves gh and the secrets" {
-  secrets_setup
+@test "start_auth_sidecar: Jira and Confluence on one host share a site and an --add-host" {
+  atlassian_setup
+  ATLASSIAN_HOSTS=(acme.atlassian.net acme.atlassian.net) ATLASSIAN_PORTS=("" "") ATLASSIAN_PREFIXES=("" /wiki)
+  start_auth_sidecar 2>/dev/null
+  local caddy="$stage/auth-proxy/caddy"
+  [ ! -e "$caddy/sites/confluence.caddy" ]
+  [ "$(cat "$caddy/jira-shared.caddy")" = "import /etc/caddy/confluence-routes.caddy" ]
+  [ "$CONFLUENCE_PROXY_PREFIX" = /wiki ]
+  [ "$(lines_of "${MOUNT_ARGS[@]}" | grep -c '^acme.atlassian.net:10.0.0.2$')" -eq 1 ]
+}
+
+@test "start_auth_sidecar: one sidecar serves gh and jira" {
+  atlassian_setup
   WITH_GH=1 GH_HOST_TOKEN=gho_secret
   run start_auth_sidecar
   [ "$status" -eq 0 ]
-  [[ "$output" == *"is active for gh, secrets"* ]]
+  [[ "$output" == *"is active for gh, jira, confluence"* ]]
   [ "$(grep -c "^docker run -d" "$CALLS")" -eq 1 ]
 }
 
-@test "start_auth_sidecar: a start failure with only secrets names no -direct flag" {
-  secrets_setup
+@test "start_auth_sidecar: a start failure with only jira names no -direct flag" {
+  atlassian_setup
   STUB_FAIL="run"
   run start_auth_sidecar
   [ "$status" -eq 1 ]
@@ -4828,62 +4850,64 @@ secrets_setup() {
   [[ "$output" != *"bypass the proxy"* ]]
 }
 
-@test "build_host_args: a secret host is skipped, whatever its port" {
-  secrets_setup
-  ADD_HOSTS=(ACME.example.com:10.1.2.3 other.example.com:10.1.2.4)
+@test "build_host_args: a Jira or Confluence host is skipped, whatever its port" {
+  atlassian_setup
+  ADD_HOSTS=(WIKI.example.com:10.1.2.3 other.example.com:10.1.2.4)
   run build_host_args
-  [[ "$output" == *"entry 'ACME.example.com:10.1.2.3' skipped"* ]]
+  [[ "$output" == *"entry 'WIKI.example.com:10.1.2.3' skipped"* ]]
   build_host_args 2>/dev/null
   [ "$(lines_of "${MOUNT_ARGS[@]}")" = $'--add-host\nother.example.com:10.1.2.4' ]
 }
 
-@test "gen_egress_squid_conf: a secret host's own port is opened for that host only" {
-  secrets_setup
+@test "gen_egress_squid_conf: a Confluence host's own port is opened for that host only" {
+  atlassian_setup
   egress_api_host=gw.eu egress_api_port=443
   run gen_egress_squid_conf
-  [[ "$output" == *$'\nacl egress_auth_proxy_secret_1 dstdomain -n acme.example.com\nacl egress_auth_proxy_secret_1_port port 8443\n'* ]]
-  [[ "$output" == *$'http_access allow egress_model_endpoint egress_model_port\nhttp_access allow egress_auth_proxy_secret_1 egress_auth_proxy_secret_1_port\nhttp_access deny !egress_ports\n'* ]]
-  # The secret on 443 needs no rule.
-  [[ "$output" != *egress_auth_proxy_secret_0* ]]
-  [[ "$output" != *api.example.com* ]]
+  [[ "$output" == *$'\nacl egress_auth_proxy_confluence dstdomain -n wiki.example.com\nacl egress_auth_proxy_confluence_port port 8443\n'* ]]
+  [[ "$output" == *$'http_access allow egress_model_endpoint egress_model_port\nhttp_access allow egress_auth_proxy_confluence egress_auth_proxy_confluence_port\nhttp_access deny !egress_ports\n'* ]]
+  # Jira on 443 needs no rule.
+  [[ "$output" != *egress_auth_proxy_jira* ]]
+  [[ "$output" != *acme.atlassian.net* ]]
+  [ "$output" = "$(cat "${BATS_TEST_DIRNAME}/../egress-proxy/golden/lock-atlassian.conf")" ]
+  save_for_harness lock-atlassian "$output"
 }
 
-@test "gen_egress_squid_conf: under the allowlist a secret port sits with the sidecar allows, and adds no name" {
-  allowlist_setup $'.example.com\n'
+@test "gen_egress_squid_conf: under the allowlist the Confluence port sits with the sidecar allows, and adds no name" {
+  allowlist_setup $'.example.com\n.atlassian.net\n'
   validate_opts
-  secrets_setup
+  atlassian_setup
   run gen_egress_squid_conf
   local rules
   rules=$(rules_of "$output")
-  [ "$(rule_at "$rules" "allow egress_auth_proxy_secret_1 egress_auth_proxy_secret_1_port")" -gt "$(rule_at "$rules" "deny egress_model_providers")" ]
-  [ "$(rule_at "$rules" "allow egress_auth_proxy_secret_1 egress_auth_proxy_secret_1_port")" -lt "$(rule_at "$rules" "deny !egress_ports")" ]
-  run ! grep -q '^acl egress_allowed_names dstdomain -n acme.example.com$' <<<"$output"
+  [ "$(rule_at "$rules" "allow egress_auth_proxy_confluence egress_auth_proxy_confluence_port")" -gt "$(rule_at "$rules" "deny egress_model_providers")" ]
+  [ "$(rule_at "$rules" "allow egress_auth_proxy_confluence egress_auth_proxy_confluence_port")" -lt "$(rule_at "$rules" "deny !egress_ports")" ]
+  run ! grep -q '^acl egress_allowed_names dstdomain -n wiki.example.com$' <<<"$output"
 }
 
-@test "start_egress_sidecar: squid resolves the secret hosts to the auth sidecar" {
+@test "start_egress_sidecar: squid resolves the Jira and Confluence hosts to the auth sidecar" {
   egress_setup
-  secrets_setup
+  atlassian_setup
   proxy_ip=10.0.0.9
   start_egress_sidecar 2>/dev/null
   local run_line
   run_line=$(grep "^docker run -d --name claude-egress-proxy-x" "$CALLS")
-  [[ "$run_line" == *"--add-host api.example.com:10.0.0.9 "* ]]
-  [[ "$run_line" == *"--add-host acme.example.com:10.0.0.9 "* ]]
+  [[ "$run_line" == *"--add-host acme.atlassian.net:10.0.0.9 "* ]]
+  [[ "$run_line" == *"--add-host wiki.example.com:10.0.0.9 "* ]]
 }
 
-@test "check_allowlist_session: every secret host needs an entry, port or not" {
-  allowlist_setup $'api.example.com\n'
+@test "check_allowlist_session: the Jira and Confluence hosts need an entry, port or not" {
+  allowlist_setup $'acme.atlassian.net\n'
   validate_opts
-  secrets_setup
+  atlassian_setup
   run check_allowlist_session
   [ "$status" -eq 1 ]
-  [[ "$output" == *"--gh / --glab / --secrets auth-proxy sidecar"* ]]
-  [[ "$output" == *"team.allow: acme.example.com" ]]
+  [[ "$output" == *"--gh / --glab / --jira / --confluence auth-proxy sidecar"* ]]
+  [[ "$output" == *"team.allow: wiki.example.com" ]]
   local list
-  for list in .example.com $'api.example.com\nACME.example.com:9000'; do
+  for list in $'.example.com\n.atlassian.net' $'acme.atlassian.net\nWIKI.example.com:9000'; do
     allowlist_setup "$list"
     validate_opts
-    secrets_setup
+    atlassian_setup
     check_allowlist_session
   done
 }
