@@ -17,6 +17,185 @@ REGISTRY_DIR=/root/.claude/sessions.d
 REGISTRY_SCRIPT=/usr/local/bin/session-registry.sh
 REGISTRY_LIVE_AGE=10
 REGISTRY_CLOCK_SKEW=5
+# Prefix for the mount paths verify_mounts checks; empty in the container.
+MOUNT_ROOT=
+MOUNTINFO=/proc/self/mountinfo
+
+# Refuse to start when a mount run.sh asked for didn't land where it should.
+# run.sh lists the destinations in CLAUDE_DOCKER_MOUNTS (colon-separated).
+# Much of /root is on volumes a session can write, and the runtime follows a
+# symlink at a mount's destination: a link an earlier session planted there
+# moves the mount elsewhere in the container, e.g. a plugin data tmpfs over
+# /run/claude-docker, hiding the settings seed so that session's settings.json
+# hooks survive. So each destination must have no symlink in its path and be a
+# mountpoint. The session is refused either way: the misplaced mount is
+# already in place. A planted link under /root, on the volumes, is removed (its
+# parent taken over first, as in seed_settings; the chown walk of the next
+# start hands it back), so starting again works. A link anywhere else is in a
+# host bind mount, such as a workspace's .git: it is reported and left alone,
+# since changing it would change the user's host files. Host binds under /root
+# (~/.aws/config, ~/.npmrc and the like) are all read-only, so a link inside
+# one only fails to be removed.
+verify_mounts() {
+  local list="${CLAUDE_DOCKER_MOUNTS:-}" d p q c rest esc bad=0 dests=()
+  unset CLAUDE_DOCKER_MOUNTS
+  [ -n "$list" ] || return 0
+  IFS=: read -ra dests <<<"$list"
+  for d in "${dests[@]}"; do
+    case $d in /*) ;; *) continue ;; esac
+    q=$MOUNT_ROOT
+    rest=${d#/}
+    while [ -n "$rest" ]; do
+      c=${rest%%/*}
+      [ "$c" = "$rest" ] && rest="" || rest=${rest#*/}
+      [ -n "$c" ] || continue
+      q="$q/$c"
+      [ -L "$q" ] || continue
+      printf 'entrypoint: ERROR %s is a symlink, so the mount for %s landed elsewhere; an earlier session may have planted it.\n' "$q" "$d" >&2
+      case ${q#"$MOUNT_ROOT"} in
+        /root/*) ;;
+        *)
+          printf 'entrypoint: not removing it: it is on the host, not on a volume; check it there before starting again.\n' >&2
+          bad=1
+          continue 2 ;;
+      esac
+      if chown root "${q%/*}" && rm -f "$q"; then
+        printf 'entrypoint: removed it; start claude-docker again.\n' >&2
+      else
+        printf 'entrypoint: could not remove it (read-only, or not on a volume); remove it where it lives before starting again.\n' >&2
+      fi
+      bad=1
+      continue 2
+    done
+    # mountinfo escapes space, tab, newline and backslash in octal.
+    p="$MOUNT_ROOT$d"
+    esc=${p//\\/\\134}; esc=${esc// /\\040}
+    esc=${esc//$'\t'/\\011}; esc=${esc//$'\n'/\\012}
+    [ -r "$MOUNTINFO" ] || continue
+    # ENVIRON, not -v: awk would undo the octal escapes in a -v value.
+    if ! P=$esc awk '$5 == ENVIRON["P"] { f = 1 } END { exit !f }' "$MOUNTINFO"; then
+      printf 'entrypoint: ERROR %s is not a mountpoint; the mount run.sh asked for is missing.\n' "$d" >&2
+      bad=1
+    fi
+  done
+  [ "$bad" = 0 ]
+}
+
+# Forwarded plugins (run.sh's stage_plugins). The host's staged copy is
+# mounted read-only at PLUGINS_SRC, and CLAUDE_DOCKER_PLUGINS lists each
+# approved plugin as <name>=<SHA-256 of its manifest>, colon-separated. The
+# stage dir is on the host, where another session's workspace may reach it,
+# so claude never loads from it: each listed plugin is copied to PLUGINS_TMP,
+# on the container's own filesystem and owned by root, and moved to
+# PLUGINS_DIR, the folder claude loads, only if the copy is a real folder
+# whose manifest hashes to what was approved. Nothing else in PLUGINS_SRC is
+# copied. A plugin that doesn't match is left out with an error and the
+# session starts without it. sha256_cmd, sha256_stdin and plugin_manifest are
+# copies of run.sh's; a bats test keeps them identical.
+PLUGINS_SRC=/run/claude-docker/plugins.src
+PLUGINS_DIR=/run/claude-docker/plugins
+PLUGINS_TMP=/run/claude-docker/plugins.tmp
+
+# The SHA-256 command: sha256sum (Linux, Git Bash) or shasum (macOS).
+sha256_cmd() {
+  if command -v sha256sum >/dev/null 2>&1; then echo sha256sum
+  elif command -v shasum >/dev/null 2>&1; then echo "shasum -a 256"
+  else return 1
+  fi
+}
+
+# SHA-256 of stdin as bare hex.
+sha256_stdin() {
+  local cmd out
+  cmd=$(sha256_cmd) || return 1
+  # shellcheck disable=SC2086  # "shasum -a 256" is meant to split
+  out=$($cmd) || return 1
+  printf '%s\n' "${out%% *}"
+}
+
+plugin_manifest() {
+  (
+    set -o pipefail
+    cd -- "$1" || exit 1
+    cmd=$(sha256_cmd) || exit 1
+    tab=$(printf '\t')
+    bad=$(LC_ALL=C find . -mindepth 1 \( -name '*[! -~]*' -o -name '*\\*' -o \( ! -type f ! -type d ! -type l \) \) -print -quit) || exit 1
+    [ -z "$bad" ] || exit 1
+    {
+      LC_ALL=C find . -mindepth 1 -type d -print | sed 's|^\./||' | awk '{ print "d\t-\t-\t" $0 }' || exit 1
+      LC_ALL=C find . -type l -print | while IFS= read -r p; do
+        # ./-prefixed, so a name starting with - is not read as an option.
+        t=$(readlink "$p") || exit 1
+        printf 'l\t-\t%s\t%s\n' "$(printf '%s' "$t" | sha256_stdin)" "${p#./}"
+      done || exit 1
+      # shellcheck disable=SC2086  # "shasum -a 256" is meant to split
+      LC_ALL=C awk '
+        FILENAME == ARGV[1] { x[$0] = 1; next }
+        { h = $1; p = substr($0, length(h) + 2)
+          # sha256sum -b and Git Bash mark binary mode with "*".
+          if (substr(p, 1, 1) == " " || substr(p, 1, 1) == "*") p = substr(p, 2)
+          print "f\t" ((p in x) ? "x" : "-") "\t" h "\t" substr(p, 3) }
+      ' <(LC_ALL=C find . -type f -perm -100 -print) <(LC_ALL=C find . -type f -exec $cmd {} +) || exit 1
+    } | LC_ALL=C sort -t "$tab" -k4
+  )
+}
+
+install_plugins() {
+  local list="${CLAUDE_DOCKER_PLUGINS:-}" e n want got man t entries=()
+  unset CLAUDE_DOCKER_PLUGINS
+  [ -n "$list" ] || return 0
+  plugin_scrap "$PLUGINS_TMP"
+  plugin_scrap "$PLUGINS_DIR"
+  # A folder that couldn't be cleared may hold something claude would load.
+  if [ -e "$PLUGINS_DIR" ] || [ -L "$PLUGINS_DIR" ] || [ -e "$PLUGINS_TMP" ] || [ -L "$PLUGINS_TMP" ]; then
+    printf 'entrypoint: ERROR could not clear %s or %s.\n' "$PLUGINS_DIR" "$PLUGINS_TMP" >&2
+    return 1
+  fi
+  { mkdir -p -- "$PLUGINS_DIR" "$PLUGINS_TMP" && chmod 755 "$PLUGINS_DIR" && chmod 700 "$PLUGINS_TMP"; } || return
+  IFS=: read -ra entries <<<"$list"
+  for e in "${entries[@]}"; do
+    n=${e%%=*}
+    want=${e#*=}
+    case $n in
+      "" | . | .. | *[!A-Za-z0-9._-]*)
+        printf 'entrypoint: ERROR ignoring a plugin entry with an invalid name.\n' >&2
+        continue ;;
+    esac
+    # Copied and checked in PLUGINS_TMP, which claude never loads, and moved
+    # into PLUGINS_DIR only once it matches: a copy that fails is never in
+    # PLUGINS_DIR, even if it can't be deleted (container root has no
+    # CAP_DAC_OVERRIDE, so a 0555 folder from the stage resists rm). The
+    # checks are on the copy, which nothing outside the container can change,
+    # not on PLUGINS_SRC, which another session may swap for a link between a
+    # check and the cp. The manifest records only the owner execute bit, so
+    # chmod first drops group and other write and execute (go-wx): a+X then
+    # makes a file executable only if its owner bit, which was hashed, is set.
+    t="$PLUGINS_TMP/$n"
+    if cp -RP -- "$PLUGINS_SRC/$n" "$t" \
+       && [ ! -L "$t" ] && [ -d "$t" ] \
+       && man=$(plugin_manifest "$t") \
+       && got=$(printf '%s\n' "$man" | sha256_stdin) \
+       && [ "$got" = "$want" ] \
+       && chmod -R u+w,go-wx,a+rX -- "$t" \
+       && mv -T -- "$t" "$PLUGINS_DIR/$n"; then
+      continue
+    fi
+    printf 'entrypoint: ERROR not loading plugin %s: its staged files changed after you approved them, or could not be copied; start claude-docker again to review it.\n' "$n" >&2
+  done
+  plugin_scrap "$PLUGINS_TMP"
+  return 0
+}
+
+# Remove $1, including folders its owner can't write (cp keeps a 0555 mode
+# from the stage, and root without CAP_DAC_OVERRIDE can't empty those). A
+# link at $1 is removed, never followed.
+plugin_scrap() {
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    chmod -R u+rwX -- "$1" 2>/dev/null
+  fi
+  rm -r -f -- "$1" 2>/dev/null
+  return 0
+}
 
 # Seed /root/.claude/settings.json from the host settings.docker.json that
 # run.sh forwards at the seed path. A copy, not a bind mount at the real path:
@@ -288,6 +467,8 @@ main() {
   # Explicit || return on every step: set -e is ignored when main runs in
   # an ||/if context or under bats `run`, and a failed step must not
   # fall through to the exec.
+  verify_mounts || return
+  install_plugins || return
   seed_settings || return
   install_cas || return
   trust_workspaces || return

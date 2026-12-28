@@ -80,7 +80,7 @@ TXT
 
 @test "setup_workspace stages the assert script under HOME" {
   setup_cell
-  [[ "$TMPROOT" == "$HOME/.cache/claude-docker/egress-smoke."* ]]
+  [[ "$TMPROOT" == "$HOME/.cache/claude-docker-tests/egress-smoke."* ]]
   [ -x "$WS/assert-in-container.sh" ]
   [[ " ${api_env[*]} " == *" XDG_STATE_HOME=$TMPROOT/state "* ]]
 }

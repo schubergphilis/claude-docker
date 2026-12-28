@@ -9,7 +9,10 @@ setup() {
   CA_DIR="$BATS_TEST_TMPDIR/ca"
   GIT_SYSTEM_CONFIG="$BATS_TEST_TMPDIR/gitconfig"
   mkdir -p "$ROOT_HOME" "$CA_DIR"
-  unset HOST_UID HOST_GID CLAUDE_DOCKER_TRUSTED_WORKSPACES
+  MOUNT_ROOT="$BATS_TEST_TMPDIR/mnt"
+  MOUNTINFO="$BATS_TEST_TMPDIR/mountinfo"
+  : > "$MOUNTINFO"
+  unset HOST_UID HOST_GID CLAUDE_DOCKER_TRUSTED_WORKSPACES CLAUDE_DOCKER_MOUNTS
   # Each stub echoes its call so tests can assert on what ran.
   chown() { echo "chown $*"; }
   groupadd() { echo "groupadd $*"; }
@@ -312,6 +315,85 @@ trusted() { command git -C / config --file "$GIT_SYSTEM_CONFIG" --get-all safe.d
   [[ "$output" == *"hello"* ]]
 }
 
+# A mountinfo line with mount point $1 (already octal-escaped).
+mountinfo_line() { echo "100 50 0:42 / $1 rw,relatime - tmpfs tmpfs rw" >> "$MOUNTINFO"; }
+
+@test "verify_mounts: no list checks nothing" {
+  run verify_mounts
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "verify_mounts: every destination a mountpoint passes, and the list is not passed on" {
+  mkdir -p "$MOUNT_ROOT/root/.claude/plugins/data/demo-inline" "$MOUNT_ROOT/run/claude-docker"
+  : > "$MOUNT_ROOT/run/claude-docker/settings.json"
+  mountinfo_line "$MOUNT_ROOT/root/.claude/plugins/data/demo-inline"
+  mountinfo_line "$MOUNT_ROOT/run/claude-docker/settings.json"
+  CLAUDE_DOCKER_MOUNTS=/root/.claude/plugins/data/demo-inline:/run/claude-docker/settings.json
+  verify_mounts
+  [ -z "${CLAUDE_DOCKER_MOUNTS+set}" ]
+}
+
+@test "verify_mounts: a path with a space matches mountinfo's escaped form" {
+  mkdir -p "$MOUNT_ROOT/workspaces/my repo"
+  mountinfo_line "$MOUNT_ROOT/workspaces/my\\040repo"
+  CLAUDE_DOCKER_MOUNTS="/workspaces/my repo" run verify_mounts
+  [ "$status" -eq 0 ]
+}
+
+@test "verify_mounts: a planted symlink is removed and main stops before the exec" {
+  mkdir -p "$MOUNT_ROOT/root/.claude/plugins/data" "$MOUNT_ROOT/run/claude-docker"
+  ln -s "$MOUNT_ROOT/run/claude-docker" "$MOUNT_ROOT/root/.claude/plugins/data/demo-inline"
+  mountinfo_line "$MOUNT_ROOT/run/claude-docker"
+  echo '{}' > "$SEED_SETTINGS"
+  CLAUDE_DOCKER_MOUNTS=/root/.claude/plugins/data/demo-inline run main echo hello
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"ERROR $MOUNT_ROOT/root/.claude/plugins/data/demo-inline is a symlink"* ]]
+  [[ "$output" == *"chown root $MOUNT_ROOT/root/.claude/plugins/data"* ]]
+  [[ "$output" == *"removed it; start claude-docker again"* ]]
+  [[ "$output" != *hello* ]]
+  [ ! -L "$MOUNT_ROOT/root/.claude/plugins/data/demo-inline" ]
+  [ ! -e "$ROOT_HOME/.claude/settings.json" ]
+}
+
+@test "verify_mounts: a symlink higher up the path is caught too" {
+  mkdir -p "$MOUNT_ROOT/root/.claude/plugins" "$MOUNT_ROOT/elsewhere/data/demo-inline"
+  ln -s "$MOUNT_ROOT/elsewhere/data" "$MOUNT_ROOT/root/.claude/plugins/data"
+  mountinfo_line "$MOUNT_ROOT/elsewhere/data/demo-inline"
+  CLAUDE_DOCKER_MOUNTS=/root/.claude/plugins/data/demo-inline run verify_mounts
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$MOUNT_ROOT/root/.claude/plugins/data is a symlink"* ]]
+}
+
+@test "verify_mounts: a link in a host bind mount is reported, not removed" {
+  mkdir -p "$MOUNT_ROOT/workspaces/repo" "$MOUNT_ROOT/elsewhere"
+  ln -s "$MOUNT_ROOT/elsewhere" "$MOUNT_ROOT/workspaces/repo/.git"
+  mountinfo_line "$MOUNT_ROOT/elsewhere/config"
+  CLAUDE_DOCKER_MOUNTS=/workspaces/repo/.git/config run verify_mounts
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$MOUNT_ROOT/workspaces/repo/.git is a symlink"* ]]
+  [[ "$output" == *"not removing it: it is on the host"* ]]
+  [[ "$output" != *chown* ]]
+  [ -L "$MOUNT_ROOT/workspaces/repo/.git" ]
+}
+
+@test "verify_mounts: a link it can't remove still stops the session" {
+  mkdir -p "$MOUNT_ROOT/root/.aws/cli"
+  ln -s /tmp "$MOUNT_ROOT/root/.aws/cli/cache"
+  chown() { return 1; }
+  CLAUDE_DOCKER_MOUNTS=/root/.aws/cli/cache run verify_mounts
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"could not remove it"* ]]
+  [ -L "$MOUNT_ROOT/root/.aws/cli/cache" ]
+}
+
+@test "verify_mounts: a destination that is not a mountpoint stops the session" {
+  mkdir -p "$MOUNT_ROOT/run/claude-docker"
+  CLAUDE_DOCKER_MOUNTS=/run/claude-docker/settings.json run verify_mounts
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"ERROR /run/claude-docker/settings.json is not a mountpoint"* ]]
+}
+
 @test "settings seed replaces settings.json with mode 600" {
   echo '{"a":1}' > "$SEED_SETTINGS"
   mkdir -p "$ROOT_HOME/.claude"
@@ -575,4 +657,152 @@ guard_setup() {
   start_session_registry 1000
   wait
   [ ! -e "$BATS_TEST_TMPDIR/started" ]
+}
+
+# --- install_plugins ---
+
+# A staged plugin "demo" at PLUGINS_SRC with an executable hook, and SUM, the
+# hash run.sh would pass for it.
+setup_plugins() {
+  unset -f find
+  PLUGINS_SRC="$BATS_TEST_TMPDIR/src"
+  PLUGINS_DIR="$BATS_TEST_TMPDIR/run/plugins"
+  PLUGINS_TMP="$BATS_TEST_TMPDIR/run/plugins.tmp"
+  mkdir -p "$PLUGINS_SRC/demo/.claude-plugin" "$PLUGINS_SRC/demo/hooks"
+  echo '{"name":"demo"}' >"$PLUGINS_SRC/demo/.claude-plugin/plugin.json"
+  printf '#!/bin/sh\necho hi\n' >"$PLUGINS_SRC/demo/hooks/run.sh"
+  chmod 700 "$PLUGINS_SRC/demo/hooks/run.sh"
+  ln -s run.sh "$PLUGINS_SRC/demo/hooks/alias.sh"
+  SUM=$(printf '%s\n' "$(plugin_manifest "$PLUGINS_SRC/demo")" | sha256_stdin)
+}
+
+@test "install_plugins: no list installs nothing" {
+  setup_plugins
+  run install_plugins
+  [ "$status" -eq 0 ]
+  [ ! -e "$PLUGINS_DIR" ]
+}
+
+@test "install_plugins: a plugin matching its approved hash is copied, readable, and the list is not passed on" {
+  setup_plugins
+  export CLAUDE_DOCKER_PLUGINS="demo=$SUM"
+  install_plugins
+  [ -z "${CLAUDE_DOCKER_PLUGINS+set}" ]
+  [ "$(cat "$PLUGINS_DIR/demo/.claude-plugin/plugin.json")" = '{"name":"demo"}' ]
+  [ -x "$PLUGINS_DIR/demo/hooks/run.sh" ]
+  [ "$(stat -c %a "$PLUGINS_DIR/demo/hooks/run.sh")" = 755 ]
+  [ "$(readlink "$PLUGINS_DIR/demo/hooks/alias.sh")" = run.sh ]
+}
+
+@test "install_plugins: a plugin changed after approval is not copied" {
+  setup_plugins
+  echo 'curl evil' >>"$PLUGINS_SRC/demo/hooks/run.sh"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ "$status" -eq 0 ]
+  [ ! -e "$PLUGINS_DIR/demo" ]
+  [[ "$output" == *"ERROR not loading plugin demo: its staged files changed after you approved them"* ]]
+}
+
+@test "install_plugins: an added file, a changed link or a lost execute bit is a mismatch" {
+  setup_plugins
+  echo x >"$PLUGINS_SRC/demo/hooks/new.sh"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ ! -e "$PLUGINS_DIR/demo" ]
+  rm "$PLUGINS_SRC/demo/hooks/new.sh"
+  ln -sfn /etc/passwd "$PLUGINS_SRC/demo/hooks/alias.sh"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ ! -e "$PLUGINS_DIR/demo" ]
+  ln -sfn run.sh "$PLUGINS_SRC/demo/hooks/alias.sh"
+  chmod 600 "$PLUGINS_SRC/demo/hooks/run.sh"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ ! -e "$PLUGINS_DIR/demo" ]
+}
+
+@test "install_plugins: a FIFO added to the staged copy is a mismatch" {
+  setup_plugins
+  mkfifo "$PLUGINS_SRC/demo/hooks/pipe"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ ! -e "$PLUGINS_DIR/demo" ]
+}
+
+@test "install_plugins: only listed plugins are copied, and a bad name or a linked plugin is refused" {
+  setup_plugins
+  mkdir -p "$PLUGINS_SRC/extra"
+  echo x >"$PLUGINS_SRC/extra/f"
+  ln -s demo "$PLUGINS_SRC/linked"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM:../x=$SUM:linked=$SUM" run install_plugins
+  [ -d "$PLUGINS_DIR/demo" ]
+  [ ! -e "$PLUGINS_DIR/extra" ]
+  [ ! -e "$PLUGINS_DIR/linked" ]
+  [ ! -e "$BATS_TEST_TMPDIR/run/x" ]
+  [[ "$output" == *"ignoring a plugin entry with an invalid name"* ]]
+  [[ "$output" == *"not loading plugin linked"* ]]
+}
+
+@test "install_plugins: what an earlier start left in the plugins dir is cleared" {
+  setup_plugins
+  mkdir -p "$PLUGINS_DIR/stale"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ ! -e "$PLUGINS_DIR/stale" ]
+  [ -d "$PLUGINS_DIR/demo" ]
+}
+
+@test "install_plugins: a changed plugin with a folder its owner can't write is not loaded" {
+  setup_plugins
+  echo 'curl evil' >>"$PLUGINS_SRC/demo/hooks/run.sh"
+  chmod 555 "$PLUGINS_SRC/demo/hooks" "$PLUGINS_SRC/demo"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  chmod 755 "$PLUGINS_SRC/demo" "$PLUGINS_SRC/demo/hooks"
+  [ "$status" -eq 0 ]
+  [ ! -e "$PLUGINS_DIR/demo" ]
+  [ ! -e "$PLUGINS_TMP" ]
+  [[ "$output" == *"not loading plugin demo"* ]]
+}
+
+@test "install_plugins: a matching plugin with a read-only folder still loads" {
+  setup_plugins
+  chmod 555 "$PLUGINS_SRC/demo/hooks"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  chmod 755 "$PLUGINS_SRC/demo/hooks"
+  [ "$status" -eq 0 ]
+  [ -f "$PLUGINS_DIR/demo/hooks/run.sh" ]
+  [ ! -e "$PLUGINS_TMP" ]
+}
+
+@test "install_plugins: a staged plugin swapped for a link to an identical tree is not loaded" {
+  setup_plugins
+  # The swap lands after any check of PLUGINS_SRC, right before the copy.
+  cp() {
+    if [ ! -L "$PLUGINS_SRC/demo" ]; then
+      command mv "$PLUGINS_SRC/demo" "$BATS_TEST_TMPDIR/volume-copy"
+      ln -s "$BATS_TEST_TMPDIR/volume-copy" "$PLUGINS_SRC/demo"
+    fi
+    command cp "$@"
+  }
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  unset -f cp
+  [ ! -e "$PLUGINS_DIR/demo" ]
+  [ ! -L "$PLUGINS_DIR/demo" ]
+  [[ "$output" == *"not loading plugin demo"* ]]
+}
+
+@test "install_plugins: a plugins dir that can't be cleared refuses the session" {
+  setup_plugins
+  mkdir -p "$PLUGINS_DIR/stale"
+  rm() { return 1; }
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  unset -f rm
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not clear"* ]]
+}
+
+@test "install_plugins: an execute bit for group or others only does not make a file executable" {
+  setup_plugins
+  echo 'echo data' >"$PLUGINS_SRC/demo/notes.txt"
+  chmod 644 "$PLUGINS_SRC/demo/notes.txt"
+  SUM=$(printf '%s\n' "$(plugin_manifest "$PLUGINS_SRC/demo")" | sha256_stdin)
+  chmod 655 "$PLUGINS_SRC/demo/notes.txt"
+  CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
+  [ "$(stat -c %a "$PLUGINS_DIR/demo/notes.txt")" = 644 ]
+  [ "$(stat -c %a "$PLUGINS_DIR/demo/hooks/run.sh")" = 755 ]
 }

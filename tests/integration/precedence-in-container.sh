@@ -130,6 +130,7 @@ run_cases() {
   check anthropic-google-cloud settings.json '"CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD":"1","CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH":"1","ANTHROPIC_GOOGLE_CLOUD_PROJECT":"p","ANTHROPIC_GOOGLE_CLOUD_LOCATION":"global","ANTHROPIC_GOOGLE_CLOUD_BASE_URL":"http://127.0.0.1:9002"'
   check mantle settings.json '"CLAUDE_CODE_USE_MANTLE":"1","CLAUDE_CODE_SKIP_MANTLE_AUTH":"1","AWS_REGION":"us-east-1","ANTHROPIC_BEDROCK_MANTLE_BASE_URL":"http://127.0.0.1:9002"'
   check gateway settings.json '"CLAUDE_CODE_USE_GATEWAY":"1","ANTHROPIC_AUTH_TOKEN":"x",'"$over"
+  check gateway-auth settings.json '"CLAUDE_CODE_USE_GATEWAY_AUTH":"1","ANTHROPIC_AUTH_TOKEN":"x",'"$over"
 }
 
 main() {
