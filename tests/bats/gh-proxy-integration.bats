@@ -331,6 +331,17 @@ exit_through_cleanup() {
 
 # --- small helpers -----------------------------------------------------------
 
+@test "record_rc_rejected passes only for a non-zero status other than 124" {
+  record_rc_rejected 1 lbl "rejection" > "$SCRATCH/out"
+  grep -qx 'PASS: lbl exits non-zero (1)' "$SCRATCH/out"
+  record_rc_rejected 0 lbl "rejection" > "$SCRATCH/out"
+  grep -qx 'FAIL: lbl exited 0 (expected rejection)' "$SCRATCH/out"
+  record_rc_rejected 124 lbl "rejection" > "$SCRATCH/out"
+  grep -q '^FAIL: lbl timed out or never ran (124)' "$SCRATCH/out"
+  [ "$TOTAL_PASS" -eq 1 ]
+  [ "$TOTAL_FAIL" -eq 2 ]
+}
+
 @test "record_rc_zero records a pass for 0 and a fail otherwise" {
   record_rc_zero 0 lbl > /dev/null
   record_rc_zero 2 lbl log.txt > "$SCRATCH/out"
