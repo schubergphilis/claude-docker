@@ -3119,9 +3119,10 @@ CADDY
 # about the API behind the host, so the key's own scope is the limit. Two
 # rules keep the session from leaving with a credential, whatever the API:
 # TRACE is refused before the header is set, since a server that answers it
-# sends the request back, key included; and Set-Cookie is dropped from every
-# answer, since a server may answer an authenticated call with a session
-# cookie that works without the proxy.
+# sends the request back, key included; and Set-Cookie is dropped from the
+# headers of the final response, since a server may answer an authenticated
+# call with a session cookie that works without the proxy. The method is
+# matched in any case, and with TRACK, which some servers treat as TRACE.
 stage_secret_proxy_site() {
   sed "s/@NAME@/$2/g" <<'CADDY' >"$1/sites/secret-$2.caddy" || exit 1
 {$SECRET_PROXY_@NAME@_SITE} {
@@ -3135,7 +3136,7 @@ stage_secret_proxy_site() {
 	}
 
 	route {
-		@secret_proxy_trace method TRACE
+		@secret_proxy_trace vars_regexp {http.request.method} (?i)^(trace|track)$
 		respond @secret_proxy_trace "claude-docker auth-proxy policy: TRACE is refused, since a server that answers it sends the credential back." 405
 
 		request_header -Authorization

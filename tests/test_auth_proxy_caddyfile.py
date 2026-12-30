@@ -179,6 +179,8 @@ class _Recorder(http.server.BaseHTTPRequestHandler):
     # TRACE is answered like any other method, headers echoed: what a server
     # with TRACE enabled does.
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_TRACE = _handle
+    # A server that takes the method in any case, or TRACK for TRACE.
+    do_trace = do_Trace = do_TRACK = do_track = _handle
 
     def log_message(self, *_):
         pass
@@ -767,10 +769,12 @@ class SidecarBehaviourTest(unittest.TestCase):
         self._start()
         # The mock upstream answers TRACE with the headers it got, so a
         # forwarded TRACE would come back 200 with the real value in the body.
+        # The same holds in any case, and for TRACK.
         for name, real in (("ONE", "one-real"), ("TWO", "dHdvLXJlYWw"), ("THREE", AWKWARD_KEY)):
-            for path in ("/", "/v1/items"):
-                with self.subTest(name=name, path=path):
-                    st, body = self.secret(name, "TRACE", path, {"Authorization": "Bearer claude-docker-secret:ONE"})
+            for method, path in (("TRACE", "/"), ("TRACE", "/v1/items"), ("trace", "/"), ("Trace", "/"),
+                                 ("TRACK", "/"), ("track", "/v1/items")):
+                with self.subTest(name=name, method=method, path=path):
+                    st, body = self.secret(name, method, path, {"Authorization": "Bearer claude-docker-secret:ONE"})
                     self.assertEqual(st, 405)
                     self.assertIn("TRACE is refused", body)
                     self.assertNotIn(real, str(body))
