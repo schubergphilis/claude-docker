@@ -68,7 +68,7 @@ Under `--secrets`, `run.sh` SHALL exit 1 before creating any container resource,
 - the host is a URL (an `http://` URL SHALL be named as such), an IP address in any spelling, `localhost`, a model provider's host, or not a hostname with an optional port;
 - the hostname, whatever its port, is that of another secret, or is `github.com`, `api.github.com` or `uploads.github.com` under `--gh`, the proxied GitLab host under `--glab`, or `claude-docker-api-proxy` under `--api`;
 - the port is 80, or 8080 under `--api`;
-- a `USERVAR` is also the `VAR` of any secret, or a `VAR` is a variable another opt-in forwards into the agent container by name.
+- a `USERVAR` is also the `VAR` of any secret, or is `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, or a `VAR` is a variable another opt-in forwards into the agent container by name.
 
 The message SHALL NOT contain the variable's value or the value of any variable it names, except that a host SHALL be printed once the whole value has passed the grammar.
 
@@ -78,6 +78,18 @@ The message SHALL NOT contain the variable's value or the value of any variable 
 - **WHEN** the user runs `claude-docker --secrets ~/repo`
 - **THEN** `run.sh` exits 1 naming `CLAUDE_DOCKER_SECRET_ACME`
 - **AND** the output does not contain `sk-live-1234`
+
+#### Scenario: A name that is no shell identifier
+
+- **GIVEN** the environment holds `CLAUDE_DOCKER_SECRET_MY-KEY='api.example.com bearer K'`
+- **WHEN** the user runs `claude-docker --secrets ~/repo`
+- **THEN** `run.sh` exits 1 saying the name is not valid, and no container starts
+
+#### Scenario: A token variable as the Basic user
+
+- **GIVEN** `GH_TOKEN=t`, `K=k` and `CLAUDE_DOCKER_SECRET_ACME='api.example.com basic GH_TOKEN:K'`
+- **WHEN** the user runs `claude-docker --gh --secrets ~/repo`
+- **THEN** `run.sh` exits 1 naming `CLAUDE_DOCKER_SECRET_ACME` and `GH_TOKEN`, and no container starts
 
 #### Scenario: Empty key
 
@@ -204,7 +216,7 @@ A secret site SHALL answer every `TRACE` request with 405 itself, before the con
 
 ### Requirement: Secret site requests are logged without headers
 
-The sidecar SHALL write one access-log entry per request to a secret site, with the host, method, path and status, and SHALL leave request headers out of the entry.
+The sidecar SHALL write one access-log entry per request to a secret site, with the host, method, path and status, and SHALL leave request headers out of the entry. The sidecar SHALL leave request headers out of every other log entry about a request too, such as the warning about an answer that breaks off.
 
 #### Scenario: Audit entry
 
@@ -212,3 +224,9 @@ The sidecar SHALL write one access-log entry per request to a secret site, with 
 - **WHEN** a client sends `GET https://api.example.com/v1/items`
 - **THEN** the sidecar's log has an entry with `api.example.com`, `GET` and `/v1/items`
 - **AND** the log does not contain `k1`
+
+#### Scenario: An answer that breaks off
+
+- **GIVEN** `ACME_KEY=k3`, `CLAUDE_DOCKER_SECRET_ACME='api.example.com header=X-Api-Key ACME_KEY'` and an `api.example.com` that closes the connection midway through an answer
+- **WHEN** a client sends `GET https://api.example.com/v1/items`
+- **THEN** the sidecar's log does not contain `k3`

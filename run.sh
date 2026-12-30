@@ -691,6 +691,17 @@ secret_fail() {
   exit 1
 }
 
+# The name of every CLAUDE_DOCKER_SECRET_* variable in the environment, sorted.
+# From env, not compgen -e: bash keeps a name that is no shell identifier
+# (CLAUDE_DOCKER_SECRET_MY-KEY) out of its variables, so compgen would skip
+# it and the session would start without that secret, with no message.
+secret_var_names() {
+  local kv
+  while IFS= read -r -d '' kv; do
+    case "$kv" in CLAUDE_DOCKER_SECRET_*) printf '%s\n' "${kv%%=*}" ;; esac
+  done < <(env -0) | LC_ALL=C sort
+}
+
 # --secrets: read every exported CLAUDE_DOCKER_SECRET_<NAME> into the SECRET_*
 # arrays, or exit 1. The value is '<host>[:port] <scheme> <spec>':
 #   bearer VAR              Authorization: Bearer $VAR
@@ -707,7 +718,6 @@ parse_secret_sites() {
   local want="it must be '<host>[:port] <scheme> <spec>', with bearer VAR, basic USERVAR:VAR or header=Header-Name VAR, where VAR names the variable that holds the key"
   SECRET_NAMES=() SECRET_HOSTS=() SECRET_PORTS=() SECRET_SCHEMES=() SECRET_HEADERS=() SECRET_VARS=() SECRET_USERVARS=()
   while IFS= read -r var; do
-    case "$var" in CLAUDE_DOCKER_SECRET_*) ;; *) continue ;; esac
     name="${var#CLAUDE_DOCKER_SECRET_}"
     if ! [[ $name =~ ^[A-Z0-9_]+$ ]]; then
       # %q: the name is from the environment, and may hold anything but =.
@@ -726,7 +736,13 @@ parse_secret_sites() {
           *:*) uservar="${keyvar%%:*}" keyvar="${keyvar#*:}" ;;
           *) secret_fail "$name" "uses basic without USERVAR:VAR; $want" ;;
         esac
-        [[ $uservar =~ $ident ]] || secret_fail "$name" "names a user variable that is not a variable name; $want" ;;
+        [[ $uservar =~ $ident ]] || secret_fail "$name" "names a user variable that is not a variable name; $want"
+        # Forwarded by bare name after the --gh / --glab / --api placeholders
+        # are set, so one of their token variables here would put the real
+        # token in the agent container.
+        case "$uservar" in GH_TOKEN | GITHUB_TOKEN | GITLAB_TOKEN | ANTHROPIC_API_KEY | ANTHROPIC_AUTH_TOKEN)
+          secret_fail "$name" "names $uservar as the user variable, which holds a credential; the user variable is forwarded into the session as it is" ;;
+        esac ;;
       header=*)
         header="${scheme#header=}" scheme=header
         [[ $header =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] \
@@ -787,7 +803,7 @@ parse_secret_sites() {
     fi
     SECRET_NAMES+=("$name") SECRET_HOSTS+=("$host") SECRET_PORTS+=("$port") SECRET_SCHEMES+=("$scheme")
     SECRET_HEADERS+=("$header") SECRET_VARS+=("$keyvar") SECRET_USERVARS+=("$uservar")
-  done < <(compgen -e | LC_ALL=C sort)
+  done < <(secret_var_names)
   n=${#SECRET_NAMES[@]}
   if [ "$n" -eq 0 ]; then
     echo "claude-docker: --secrets: no CLAUDE_DOCKER_SECRET_<NAME> variable is set, so no key is proxied" >&2

@@ -238,6 +238,23 @@ class SecretsRefused(SecretSitesCase):
         r = self.launch("--secrets", K=TOKEN, CLAUDE_DOCKER_SECRET_="api.example.com bearer K")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("is not a valid name", r.stderr)
+        # No shell identifier, so bash holds no such variable: still refused,
+        # next to a valid secret too.
+        for extra in ({}, {"CLAUDE_DOCKER_SECRET_OK": "ok.example.com bearer K"}):
+            with self.subTest(extra=extra):
+                r = self.launch("--secrets", K=TOKEN, **extra, **{"CLAUDE_DOCKER_SECRET_MY-KEY": "api.example.com bearer K"})
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("CLAUDE_DOCKER_SECRET_MY-KEY is not a valid name", r.stderr)
+                self.assertEqual(list(self.log.iterdir()), [])
+
+    def test_a_token_variable_is_refused_as_the_basic_user(self):
+        for var in ("GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+            with self.subTest(var=var):
+                r = self.launch("--secrets", K="k", **{var: TOKEN}, CLAUDE_DOCKER_SECRET_X=f"api.example.com basic {var}:K")
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(f"names {var} as the user variable", r.stderr)
+                self.assertNotIn(TOKEN, r.stderr + r.stdout)
+                self.assertEqual(list(self.log.iterdir()), [])
 
     def test_unset_or_empty_variable(self):
         for spec, words in (
