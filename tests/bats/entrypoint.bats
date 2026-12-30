@@ -806,3 +806,45 @@ setup_plugins() {
   [ "$(stat -c %a "$PLUGINS_DIR/demo/notes.txt")" = 644 ]
   [ "$(stat -c %a "$PLUGINS_DIR/demo/hooks/run.sh")" = 755 ]
 }
+
+build_info() {
+  BUILD_INFO="$BATS_TEST_TMPDIR/build"
+  printf 'version %s\nrevision %s\nbuilt 2026-12-28\n' "$1" "$2" > "$BUILD_INFO"
+}
+
+@test "print_version: version, short commit and build date" {
+  build_info v2.1.0 d40882e0123456789
+  run print_version
+  [ "$status" -eq 0 ]
+  [ "$output" = "claude-docker: image v2.1.0 (d40882e, built 2026-12-28)" ]
+}
+
+@test "print_version: an unknown commit is left out" {
+  build_info dev ""
+  run print_version
+  [ "$output" = "claude-docker: image dev (built 2026-12-28)" ]
+}
+
+@test "print_version: an image without the file says unknown" {
+  BUILD_INFO="$BATS_TEST_TMPDIR/absent"
+  run print_version
+  [ "$status" -eq 0 ]
+  [ "$output" = "claude-docker: image unknown" ]
+}
+
+@test "print_version: writes to stderr only" {
+  build_info v2.1.0 ""
+  [ -z "$(print_version 2>/dev/null)" ]
+}
+
+@test "print_banner: plain ASCII within 80 columns, long values clipped" {
+  run print_banner "v2.1.0-16-g9464de9-dirty-and-some-more (d40882e)" 2026-12-28
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"image   v2.1.0-16-g9464de9-dirty"* ]]
+  [[ "$output" == *"built   2026-12-28"* ]]
+  local line
+  while IFS= read -r line; do
+    [ "${#line}" -le 80 ]
+    [[ "$line" != *[!\ -~]* ]]
+  done <<< "$output"
+}

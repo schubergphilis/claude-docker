@@ -114,6 +114,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=min
 
+      - name: Smoke test — the image says which build it is
+        # No build arguments here, so the version is the `dev` default.
+        run: |
+          set -euo pipefail
+          out=$(docker run --rm claude-docker:ci true 2>&1)
+          echo "$out"
+          [[ "$out" == "claude-docker: image dev (built "* ]]
+
       - name: Smoke test — every pinned CLI reports its pinned version
         # A successful install says nothing about whether the executable runs:
         # claude-code 2.1.x can install cleanly and leave `claude` a stub that

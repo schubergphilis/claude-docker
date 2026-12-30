@@ -3984,7 +3984,7 @@ YML
 @test "run_container: hands everything to the runtime" {
   MOUNT_ARGS=(-v a:b) ENV_ARGS=(-e TERM) CWD=/workspaces/repo CMD=(claude)
   run_container
-  grep -q "^docker run --rm -it --init .* -v a:b -e TERM -w /workspaces/repo claude-code:local claude$" "$CALLS"
+  grep -q "^docker run --rm -it --init .* -v a:b -e TERM -e CLAUDE_DOCKER_NO_BANNER=1 -w /workspaces/repo claude-code:local claude$" "$CALLS"
 }
 
 @test "run_container: a non-root host user gets the four setup caps" {
@@ -4055,7 +4055,7 @@ YML
 @test "main: end to end with stubs" {
   run_script --ephemeral --aws "$WS" -- --resume
   [ "$status" -eq 0 ]
-  grep -q "^docker run --rm -it .*-v $WS:/workspaces/repo .*CLAUDE_DOCKER_FLAGS=aws,ephemeral -w /workspaces/repo claude-code:local claude --resume$" "$CALLS"
+  grep -q "^docker run --rm -it .*-v $WS:/workspaces/repo .*CLAUDE_DOCKER_FLAGS=aws,ephemeral -e CLAUDE_DOCKER_NO_BANNER=1 -w /workspaces/repo claude-code:local claude --resume$" "$CALLS"
 }
 
 @test "main: -- --resume <session-id> reaches claude unchanged" {
@@ -4945,4 +4945,9 @@ secrets_setup() {
   diff <(sed -e '/^#/d' -e '/^$/d' "$dir/expected-configs.txt" | sort) \
        <(grep -o '^ *save_for_harness [a-z0-9-][a-z0-9-]*' "$BATS_TEST_FILENAME" \
          | awk '{print $2 ".conf"}' | sort -u)
+}
+
+@test "run_container: without a host terminal the banner is turned off" {
+  run_container
+  grep -q -- "-e CLAUDE_DOCKER_NO_BANNER=1 " "$CALLS"
 }

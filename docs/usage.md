@@ -103,6 +103,31 @@ The registry also guards resuming. A session started with `-- --continue` refuse
 
 `--no-session-registry` turns off the registry and, with it, the guard. `--ephemeral` sessions have neither.
 
+## Image version
+
+Every start prints which image is running, on stderr. On a terminal it comes with a banner:
+
+```
+  .--o-------o-------o-------o--.
+  |            \ | /            |
+  |          '-.\|/.-'          |       claude-docker
+  |        ----- * -----        |       Hardened container for Claude Code
+  |          .-'/|\'-.          |
+  |            / | \            |       image   v2.1.0 (d40882e)
+  |          [=][=][=]          |       built   2026-12-28
+  ...
+```
+
+Without one, it is a single line:
+
+```
+claude-docker: image v2.1.0 (d40882e, built 2026-12-28)
+```
+
+Set `CLAUDE_DOCKER_NO_BANNER=1` to always get the line. `claude-docker` also leaves the banner out when its stdout or stderr is redirected. The line still goes to the container's terminal, so `claude-docker ~/repo -- -p … > file` has it in the file.
+
+A published image reports its release tag. A local build reports `dev` unless it is given a version, as in the [Quickstart](../README.md#quickstart) command; `--build-arg CLAUDE_DOCKER_REVISION="$(git rev-parse HEAD)"` adds the commit. An image built before the version was recorded prints nothing, and one without `/etc/claude-docker-build` prints `unknown`. A child image reports the version of the image it extends.
+
 ## Host config parity
 
 On every run, these items are copied at start and the copies are mounted read-only into the container at the equivalent `/root/.claude/` path:

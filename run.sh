@@ -199,6 +199,8 @@ Environment:
   CLAUDE_DOCKER_IMAGE      Override the image tag (default: claude-code:local).
                            Used by child images that extend this one and want to
                            reuse this wrapper.
+  CLAUDE_DOCKER_NO_BANNER  1 → print the image version at startup as one line,
+                           without the ASCII banner.
   CLAUDE_DOCKER_CONFIG_DIR Override the host Claude config dir (same as
                            --claude-dir=PATH).
   CLAUDE_DOCKER_HOST_PATHS 1 → same as --host-paths.
@@ -4583,6 +4585,11 @@ run_container() {
   fi
   dests=$(mount_dests)
   [ -z "$dests" ] || opts+=(-e "CLAUDE_DOCKER_MOUNTS=$dests")
+  # The container's stderr is the -t terminal even when the host redirects, so
+  # only this side can tell the entrypoint to leave its banner out.
+  if [ -n "${CLAUDE_DOCKER_NO_BANNER:-}" ] || [ ! -t 1 ] || [ ! -t 2 ]; then
+    ENV_ARGS+=(-e CLAUDE_DOCKER_NO_BANNER=1)
+  fi
   "$RUNTIME" run --rm -it --init \
     --security-opt no-new-privileges \
     "${opts[@]}" \
