@@ -266,7 +266,7 @@ check_package_managers() {
   # npm's global config (lowest precedence) holds back releases younger than a
   # day. Root-owned so the session can override it but not quietly edit it.
   local npmrc tmp
-  npmrc=$(npm config get globalconfig)
+  npmrc=$(npm config get globalconfig) || npmrc=""
   assert_eq "npm-min-release-age-default" "$(cd / && npm config get min-release-age)" "1"
   assert_eq "npm-globalconfig-owner" "$(stat -c %U "$npmrc" 2>&1)" "root"
   # A root session (a root host user, uid=0 cell) owns the file and every other
@@ -283,22 +283,32 @@ check_package_managers() {
 
   # Everything below works offline in a scratch dir, so it holds under --ro,
   # --ephemeral and egress-locked cells alike.
-  tmp=$(mktemp -d)
+  if ! tmp=$(mktemp -d); then
+    fail "package-managers: could not create a scratch dir"
+    return 0
+  fi
+  if ! { mkdir -p "$tmp/npm/dep" "$tmp/uv" \
+    && printf '{"name":"dep","version":"1.0.0"}\n' >"$tmp/npm/dep/package.json" \
+    && printf '{"name":"proj","version":"1.0.0","dependencies":{"dep":"file:dep"}}\n' \
+      >"$tmp/npm/package.json" \
+    && printf 'min-release-age=0\n' >"$tmp/npm/.npmrc" \
+    && printf '[project]\nname = "smoke"\nversion = "0"\nrequires-python = ">=3.8"\ndependencies = []\n' \
+      >"$tmp/uv/pyproject.toml"; }; then
+    fail "package-managers: could not write the fixtures under $tmp"
+    rm -rf "$tmp"
+    return 0
+  fi
 
   # A project .npmrc outranks the global default.
-  mkdir -p "$tmp/npm/dep"
-  printf '{"name":"dep","version":"1.0.0"}\n' >"$tmp/npm/dep/package.json"
-  printf '{"name":"proj","version":"1.0.0","dependencies":{"dep":"file:dep"}}\n' \
-    >"$tmp/npm/package.json"
-  printf 'min-release-age=0\n' >"$tmp/npm/.npmrc"
   assert_eq "npm-project-npmrc-overrides" "$(cd "$tmp/npm" && npm config get min-release-age)" "0"
-  rm "$tmp/npm/.npmrc"
+  rm -f "$tmp/npm/.npmrc"
 
-  # Installs from an existing lockfile are untouched by the default.
+  # An offline lockfile install still works with the default set. The file:
+  # dependency has no publish time, so this does not test release-age filtering.
   if (cd "$tmp/npm" \
       && npm install --package-lock-only --offline --no-audit --no-fund >/dev/null 2>&1 \
       && npm ci --offline --no-audit --no-fund >/dev/null 2>&1); then
-    pass "npm-ci-lockfile: npm ci installs from package-lock.json under the default"
+    pass "npm-ci-lockfile: npm ci installs an offline lockfile"
   else
     fail "npm-ci-lockfile: npm ci failed under the image's npm defaults"
   fi
@@ -315,9 +325,6 @@ check_package_managers() {
     fail "uv-no-global-exclude-newer: uv reports a global cutoff: ${uv_settings:-<no exclude_newer in --show-settings>}"
   fi
 
-  mkdir -p "$tmp/uv"
-  printf '[project]\nname = "smoke"\nversion = "0"\nrequires-python = ">=3.8"\ndependencies = []\n' \
-    >"$tmp/uv/pyproject.toml"
   if (cd "$tmp/uv" && unset UV_EXCLUDE_NEWER \
       && export XDG_CONFIG_HOME="$tmp/xdg" UV_OFFLINE=1 \
         UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$tmp/uv-cache" \

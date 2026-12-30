@@ -1,6 +1,6 @@
 ## Why
 
-Issue #178: in auto mode, an agent in claude-docker installed packages from the public npm registry to build a throwaway test harness. The issue assumed nothing in the image hardens such runtime installs. An analysis of the pinned package managers (npm 12.2.3, pnpm 12.29.0, uv 0.13.16) shows that is only partly true:
+Issue #178: in auto mode, an agent in claude-docker installed packages from the public npm registry to build a throwaway test harness. The issue assumed nothing in the image hardens such runtime installs. An analysis of the package managers pinned at the time (npm 12.2.3, pnpm 12.29.0, uv 0.13.16; some facts were measured on an earlier build, see design.md) shows that is only partly true:
 
 - npm 12 and pnpm 12 already block dependency install scripts by default. npm skips any dependency not approved in `allowScripts`. pnpm fails with `ERR_PNPM_IGNORED_BUILDS` (`strictDepBuilds`).
 - pnpm 12 already holds back releases younger than one day by default (`minimumReleaseAge: 1440`, non-strict).

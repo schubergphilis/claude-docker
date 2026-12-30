@@ -658,6 +658,122 @@ git_hooks_ro_stubs() {
   [[ "$output" != *FAIL* ]]
 }
 
+# --- check_package_managers --------------------------------------------------
+
+# npm, uv, stat and id are stubbed; the defaults are the passing case.
+package_manager_stubs() {
+  NPMRC="${BATS_TEST_TMPDIR}/npmrc"
+  : >"$NPMRC"
+  NPM_AGE=1 NPM_CI_RC=0 OWNER=root FAKE_UID=0 UV_CUTOFF=None UV_SYNC_RC=0 UV_REWRITES=0
+  npm() {
+    case "$*" in
+      "config get globalconfig") echo "$NPMRC" ;;
+      "config get min-release-age")
+        if [ -f .npmrc ]; then sed -n 's/^min-release-age=//p' .npmrc; else echo "$NPM_AGE"; fi ;;
+      ci*) return "$NPM_CI_RC" ;;
+    esac
+  }
+  uv() {
+    case "$1" in
+      pip) printf 'exclude_newer: ExcludeNewer {\n    global: %s,\n' "$UV_CUTOFF" ;;
+      lock) echo locked >uv.lock ;;
+      sync)
+        [ "$UV_REWRITES" = 0 ] || echo rewritten >uv.lock
+        return "$UV_SYNC_RC" ;;
+    esac
+  }
+  stat() { echo "$OWNER"; }
+  id() { echo "$FAKE_UID"; }
+}
+
+@test "check_package_managers: the image defaults pass" {
+  package_manager_stubs
+  run check_package_managers
+  [[ "$output" != *"FAIL:"* ]]
+  [[ "$output" == *"PASS: npm-min-release-age-default"* ]]
+  [[ "$output" == *"skipped, session runs as root"* ]]
+  [[ "$output" == *"PASS: npm-ci-lockfile"* ]]
+  [[ "$output" == *"PASS: uv-no-global-exclude-newer"* ]]
+  [[ "$output" == *"PASS: uv-sync-locked"* ]]
+}
+
+@test "check_package_managers: a wrong npm default and owner fail" {
+  package_manager_stubs
+  NPM_AGE=null OWNER=coder
+  run check_package_managers
+  [[ "$output" == *"FAIL: npm-min-release-age-default"* ]]
+  [[ "$output" == *"FAIL: npm-globalconfig-owner"* ]]
+}
+
+@test "check_package_managers: a missing global npmrc fails" {
+  package_manager_stubs
+  rm "$NPMRC"
+  run check_package_managers
+  [[ "$output" == *"FAIL: npm-globalconfig-readonly: $NPMRC does not exist"* ]]
+}
+
+@test "check_package_managers: a global npmrc the user can write fails" {
+  package_manager_stubs
+  FAKE_UID=1000
+  run check_package_managers
+  [[ "$output" == *"FAIL: npm-globalconfig-readonly: $NPMRC is writable"* ]]
+}
+
+@test "check_package_managers: a read-only global npmrc passes" {
+  [ "$(command id -u)" != 0 ] || skip "root can write any file"
+  package_manager_stubs
+  FAKE_UID=1000
+  chmod 0444 "$NPMRC"
+  run check_package_managers
+  [[ "$output" == *"PASS: npm-globalconfig-readonly: $NPMRC is not writable"* ]]
+}
+
+@test "check_package_managers: a failing npm ci fails" {
+  package_manager_stubs
+  NPM_CI_RC=1
+  run check_package_managers
+  [[ "$output" == *"FAIL: npm-ci-lockfile"* ]]
+}
+
+@test "check_package_managers: a global uv cutoff fails" {
+  package_manager_stubs
+  UV_CUTOFF=2026-01-01
+  run check_package_managers
+  [[ "$output" == *"FAIL: uv-no-global-exclude-newer"* ]]
+}
+
+@test "check_package_managers: a failing uv sync fails" {
+  package_manager_stubs
+  UV_SYNC_RC=1
+  run check_package_managers
+  [[ "$output" == *"FAIL: uv-sync-locked"* ]]
+}
+
+@test "check_package_managers: a rewritten uv.lock fails" {
+  package_manager_stubs
+  UV_REWRITES=1
+  run check_package_managers
+  [[ "$output" == *"FAIL: uv-sync-locked"* ]]
+}
+
+@test "check_package_managers: a failed mktemp is a FAIL, not an abort" {
+  package_manager_stubs
+  mktemp() { return 1; }
+  run check_package_managers
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"FAIL: package-managers: could not create a scratch dir"* ]]
+}
+
+@test "check_package_managers: unwritable fixtures fail and are cleaned up" {
+  package_manager_stubs
+  SCRATCH="${BATS_TEST_TMPDIR}/scratch"
+  mktemp() { : >"$SCRATCH"; echo "$SCRATCH"; }
+  run check_package_managers
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"FAIL: package-managers: could not write the fixtures"* ]]
+  [ ! -e "$SCRATCH" ]
+}
+
 # --- main --------------------------------------------------------------------
 
 # Stub every check but check_settings with a passing one.

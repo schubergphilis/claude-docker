@@ -344,6 +344,8 @@ CLAUDE_DOCKER_IMAGE="$IMAGE" exec claude-docker "$@"
 
 The child Dockerfile uses `FROM claude-code:local` (locally-built tag) — assumes the base has been built once on the host. Every wrapper flag (`--aws`, `--gh`, `--ephemeral`, `--ro`, `--iterm`, …) keeps working because the child script just exec's into this one with a different image tag.
 
+The base image's npm release-age window (see the [threat model](security.md#threat-model)) also applies to a child build: `RUN npm install -g <pkg>@<version>` fails for a version published less than a day ago. Pass `--min-release-age=0` to install such a pin. To keep the window, append to `/usr/etc/npmrc` instead of overwriting it.
+
 ### Example: Go
 
 Go is not in the base image: a project's language runtimes are fetched per project or go in a child image. This child image installs a pinned Go toolchain the way the base image once did, from the official `go.dev` tarball with its sha256 checked at build time:
