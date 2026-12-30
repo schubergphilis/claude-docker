@@ -281,8 +281,8 @@ check_package_managers() {
     pass "npm-globalconfig-readonly: $npmrc is not writable by UID $(id -u)"
   fi
 
-  # Everything below works offline in a scratch dir, so it holds under --ro,
-  # --ephemeral and egress-locked cells alike.
+  # Everything below works offline in a scratch dir, so it holds under --ro
+  # and --ephemeral alike.
   if ! tmp=$(mktemp -d); then
     fail "package-managers: could not create a scratch dir"
     return 0
@@ -325,10 +325,12 @@ check_package_managers() {
     fail "uv-no-global-exclude-newer: uv reports a global cutoff: ${uv_settings:-<no exclude_newer in --show-settings>}"
   fi
 
-  if (cd "$tmp/uv" && unset UV_EXCLUDE_NEWER \
+  # The lock is written with no config or env cutoff, as a project elsewhere
+  # would; the sync runs under the image's, so an image-wide cooldown fails it.
+  if (cd "$tmp/uv" \
       && export XDG_CONFIG_HOME="$tmp/xdg" UV_OFFLINE=1 \
         UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$tmp/uv-cache" \
-      && uv lock -q >/dev/null 2>&1 \
+      && (unset UV_EXCLUDE_NEWER; uv lock --no-config -q >/dev/null 2>&1) \
       && cp uv.lock uv.lock.orig \
       && uv sync --locked -q >/dev/null 2>&1 \
       && cmp -s uv.lock uv.lock.orig); then

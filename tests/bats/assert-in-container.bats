@@ -660,6 +660,14 @@ git_hooks_ro_stubs() {
 
 # --- check_package_managers --------------------------------------------------
 
+# `run` turns errexit off, so an abort under main's `set -e` only shows in a
+# fresh shell. $1 is setup that runs after the stubs.
+run_package_managers_errexit() {
+  run bash -c 'set -euo pipefail; source "$1"; '"$(declare -f package_manager_stubs)"'
+    package_manager_stubs; '"$1"'; check_package_managers; echo done' _ \
+    "${BATS_TEST_DIRNAME}/../smoke/assert-in-container.sh"
+}
+
 # npm, uv, stat and id are stubbed; the defaults are the passing case.
 package_manager_stubs() {
   NPMRC="${BATS_TEST_TMPDIR}/npmrc"
@@ -743,10 +751,9 @@ package_manager_stubs() {
 }
 
 @test "check_package_managers: a failing globalconfig lookup is a FAIL, not an abort" {
-  package_manager_stubs
-  NPM_GLOBALCONFIG_RC=1
-  run check_package_managers
+  run_package_managers_errexit 'NPM_GLOBALCONFIG_RC=1'
   [ "$status" -eq 0 ]
+  [[ "$output" == *done ]]
   [[ "$output" == *"FAIL: npm-globalconfig-readonly:"*"does not exist"* ]]
 }
 
@@ -786,10 +793,9 @@ package_manager_stubs() {
 }
 
 @test "check_package_managers: a failed mktemp is a FAIL, not an abort" {
-  package_manager_stubs
-  mktemp() { return 1; }
-  run check_package_managers
+  run_package_managers_errexit 'mktemp() { return 1; }'
   [ "$status" -eq 0 ]
+  [[ "$output" == *done ]]
   [[ "$output" == *"FAIL: package-managers: could not create a scratch dir"* ]]
 }
 
