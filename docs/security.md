@@ -31,14 +31,19 @@ The container narrows blast radius vs. running `claude --yolo` on the host, but 
 - **Runtime package installs:** what the package managers refuse at runtime is set by their defaults. The session can change every one of them: it controls its own environment, its home directory and the workspace's config files. They make an unreviewed install harder to do by accident; they are not a boundary.
   - **Refused by default:**
     - npm 12 and pnpm 12 skip, or fail on, dependency install scripts the project hasn't approved.
-    - npm skips versions published less than a day ago. The image sets this as `min-release-age=1` in npm's global config (`/usr/etc/npmrc`, root-owned). Installs from a lockfile (`npm ci`) are unaffected, and a user or project `.npmrc`, an `npm_config_*` variable or `--min-release-age=0` overrides it, for example to pick up a fix published today. `npm audit fix` can't install a fix published within that day and exits non-zero; use `min-release-age-exclude` or a one-off override.
     - pnpm skips releases younger than a day by its own default (`minimumReleaseAge`). It is lenient: when nothing older matches, pnpm takes the newer release, unless the project sets `minimumReleaseAge` itself.
-    - uv has no cooldown. The image sets none on purpose: a global `exclude-newer` makes `uv sync --locked` fail in every project whose `uv.lock` wasn't made with the same window, and makes plain `uv sync` rewrite it. A project can set `[tool.uv] exclude-newer` itself.
+    - npm and uv have no release-age window by default.
   - **Still runs:**
     - the project's own lifecycle scripts (`npm install`, `npm run`);
     - dependency scripts the project approved (npm `allowScripts`, pnpm `allowBuilds`), which a `--yolo` session can approve itself;
     - the build script of the package `pnpm dlx` executes;
     - uv building a package from source (an sdist) through its PEP 517 build backend, which is arbitrary code. `no-build = true` or `--only-binary :all:` refuses sdists.
+  - **npm release-age window (`--npm-cooldown`):** sets `min-release-age=1` in npm's global config (`/usr/etc/npmrc`), so `npm install` and `npx` skip versions published less than a day ago.
+    - A fresh exact pin fails with `ETARGET` and a range with no older match fails with `ENOVERSIONS`, both worded as if the version doesn't exist. `--min-release-age=0` overrides it once, and a user or project `.npmrc` or an `npm_config_*` variable overrides it too.
+    - `npm ci` is unaffected when the lockfile has `resolved` URLs, as it does unless `omit-lockfile-registry-resolved` is set.
+    - `npm audit fix` can't install a fix published within that day and exits non-zero; use `min-release-age-exclude` or a one-off override.
+    - A feed that doesn't return publish times gets no window.
+  - **No uv window:** a global `exclude-newer` makes `uv sync --locked` fail in every project whose `uv.lock` wasn't made with the same window, and makes plain `uv sync` rewrite it. A project can set `[tool.uv] exclude-newer` itself.
   - **For a stricter team policy:**
     - `--egress-allowlist` is the layer that enforces which registries are reachable.
     - `--registry` (your host config) and a [child image](usage.md#extending-the-image) that writes system-level config (`/usr/etc/npmrc`, `/etc/uv/uv.toml`) roll out defaults. A uv `exclude-newer` set there carries the lockfile caveat above.

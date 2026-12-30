@@ -126,6 +126,10 @@ Wrapper flags:
                       ~/.netrc is NOT mounted (too broad); npmrc and pip.conf
                       are whole-file mounts, so scope them to the registry.
                       See docs/auth.md, "Private package registries".
+  --npm-cooldown      Make npm skip releases published less than a day ago
+                      (min-release-age=1 in npm's global config, so your
+                      own .npmrc, env or flag still wins). Off by default.
+                      See docs/security.md, "Threat model".
   --api               Opt in to a custom model endpoint (LiteLLM, gateway)
                       via the auth-proxy sidecar: ANTHROPIC_BASE_URL and the
                       ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY credential stay
@@ -298,6 +302,7 @@ WITH_GLAB_DIRECT=0
 WITH_TFE=0
 WITH_AZ=0
 WITH_REGISTRY=0
+WITH_NPM_COOLDOWN=0
 WITH_API=0
 WITH_API_DIRECT=0
 WITH_SECRETS=0
@@ -429,6 +434,7 @@ parse_args() {
       --tfe)          WITH_TFE=1 ;;
       --az)           WITH_AZ=1 ;;
       --registry)     WITH_REGISTRY=1 ;;
+      --npm-cooldown) WITH_NPM_COOLDOWN=1 ;;
       --api)          WITH_API=1 ;;
       --api-direct)   WITH_API_DIRECT=1 ;;
       --secrets)      WITH_SECRETS=1 ;;
@@ -2669,6 +2675,7 @@ build_flags_env() {
   [ "$WITH_TFE" = "1" ]      && DOCKER_FLAGS+=("tfe")
   [ "$WITH_AZ" = "1" ]       && DOCKER_FLAGS+=("az")
   [ "$WITH_REGISTRY" = "1" ] && DOCKER_FLAGS+=("registry")
+  [ "$WITH_NPM_COOLDOWN" = "1" ] && DOCKER_FLAGS+=("npm-cooldown")
   [ "$WITH_API" = "1" ]      && DOCKER_FLAGS+=("api")
   [ "$WITH_API_DIRECT" = "1" ] && DOCKER_FLAGS+=("api-direct")
   [ "$WITH_SECRETS" = "1" ]  && DOCKER_FLAGS+=("secrets")
@@ -2687,6 +2694,8 @@ build_flags_env() {
     old_ifs=$IFS; IFS=','; DOCKER_FLAGS_CSV="${DOCKER_FLAGS[*]}"; IFS=$old_ifs
     ENV_ARGS+=("-e" "CLAUDE_DOCKER_FLAGS=$DOCKER_FLAGS_CSV")
   fi
+  # The entrypoint writes npm's global config from this (set_npm_cooldown).
+  if [ "$WITH_NPM_COOLDOWN" = "1" ]; then ENV_ARGS+=("-e" "CLAUDE_DOCKER_NPM_COOLDOWN=1"); fi
 }
 
 # Refuse to start when a host folder that other sessions rely on, $1 and on,

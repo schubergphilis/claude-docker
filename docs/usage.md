@@ -37,12 +37,13 @@ Credential flags (`--aws`, `--gh`, …) are covered in [Credential opt-in](auth.
 
 ### Session flags
 
-| Flag           | Effect                                                                                                                                               |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--ephemeral`  | Skip the persistent named volumes. No in-container auth state, shell history, or conversation history persists across runs.                          |
-| `--ro`         | Mount every workspace read-only. Prevents the agent from modifying your code.                                                                        |
-| `--ro=PATH`    | Add PATH as a workspace mounted read-only; the others stay writable. Repeatable. Not isolation for untrusted repos.                                  |
-| `--host-paths` | Tell claude which host directory each workspace is mounted from, so it gives host paths when it points you to a file. See [Host paths](#host-paths). |
+| Flag             | Effect                                                                                                                                               |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--ephemeral`    | Skip the persistent named volumes. No in-container auth state, shell history, or conversation history persists across runs.                          |
+| `--ro`           | Mount every workspace read-only. Prevents the agent from modifying your code.                                                                        |
+| `--ro=PATH`      | Add PATH as a workspace mounted read-only; the others stay writable. Repeatable. Not isolation for untrusted repos.                                  |
+| `--host-paths`   | Tell claude which host directory each workspace is mounted from, so it gives host paths when it points you to a file. See [Host paths](#host-paths). |
+| `--npm-cooldown` | Make npm skip releases published less than a day ago. Off by default. See [Threat model](security.md#threat-model).                                  |
 
 `--ro` does **not** block credential flags or restrict network egress (only `--egress-lock` and `--egress-allowlist` do, see [API egress lock](auth.md#api-egress-lock) and [Egress allowlist](auth.md#egress-allowlist)) — for an isolated review session, combine `--ephemeral` and `--ro` and pass no credential flags:
 
@@ -343,8 +344,6 @@ CLAUDE_DOCKER_IMAGE="$IMAGE" exec claude-docker "$@"
 ```
 
 The child Dockerfile uses `FROM claude-code:local` (locally-built tag) — assumes the base has been built once on the host. Every wrapper flag (`--aws`, `--gh`, `--ephemeral`, `--ro`, `--iterm`, …) keeps working because the child script just exec's into this one with a different image tag.
-
-The base image's npm release-age window (see the [threat model](security.md#threat-model)) also applies to a child build: `RUN npm install -g <pkg>@<version>` fails for a version published less than a day ago. Pass `--min-release-age=0` to install such a pin. To keep the window, append to `/usr/etc/npmrc` instead of overwriting it.
 
 ### Example: Go
 

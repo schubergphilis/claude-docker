@@ -1676,9 +1676,16 @@ TABLE
   [ "${ENV_ARGS[*]: -1}" = "CLAUDE_DOCKER_FLAGS=ro" ]
 }
 
+@test "build_flags_env: --npm-cooldown tags the session and tells the entrypoint" {
+  parse_args --npm-cooldown
+  build_flags_env
+  [[ "${ENV_ARGS[*]}" == *"CLAUDE_DOCKER_FLAGS=npm-cooldown -e CLAUDE_DOCKER_NPM_COOLDOWN=1"* ]]
+}
+
 @test "build_flags_env: no opt-ins, no tag" {
   build_flags_env
   [[ "${ENV_ARGS[*]}" != *CLAUDE_DOCKER_FLAGS* ]]
+  [[ "${ENV_ARGS[*]}" != *NPM_COOLDOWN* ]]
 }
 
 # --- create_stage ---

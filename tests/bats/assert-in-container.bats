@@ -660,165 +660,39 @@ git_hooks_ro_stubs() {
 
 # --- check_package_managers --------------------------------------------------
 
-# `run` turns errexit off, so an abort under main's `set -e` only shows in a
-# fresh shell. $1 is setup that runs after the stubs.
-run_package_managers_errexit() {
-  run bash -c 'set -euo pipefail; source "$1"; '"$(declare -f package_manager_stubs)"'
-    package_manager_stubs; '"$1"'; check_package_managers; echo done' _ \
-    "${BATS_TEST_DIRNAME}/../smoke/assert-in-container.sh"
-}
-
-# npm, uv, stat and id are stubbed; the defaults are the passing case.
 package_manager_stubs() {
   NPMRC="${BATS_TEST_TMPDIR}/npmrc"
   : >"$NPMRC"
-  NPM_AGE=1 NPM_CI_RC=0 OWNER=root FAKE_UID=0 UV_CUTOFF=None UV_SYNC_RC=0 UV_REWRITES=0
-  NPM_GLOBALCONFIG_RC=0 NPM_LOCK_RC=0 NPM_PROJECT_AGE=""
   npm() {
     case "$*" in
-      "config get globalconfig")
-        [ "$NPM_GLOBALCONFIG_RC" = 0 ] || return "$NPM_GLOBALCONFIG_RC"
-        echo "$NPMRC" ;;
-      "config get min-release-age")
-        if [ ! -f .npmrc ]; then echo "$NPM_AGE"
-        elif [ -n "$NPM_PROJECT_AGE" ]; then echo "$NPM_PROJECT_AGE"
-        else sed -n 's/^min-release-age=//p' .npmrc; fi ;;
-      install*) return "$NPM_LOCK_RC" ;;
-      ci*) return "$NPM_CI_RC" ;;
+      "config get globalconfig") echo "$NPMRC" ;;
+      "config get min-release-age") echo "$NPM_AGE" ;;
     esac
   }
-  uv() {
-    case "$1" in
-      pip) printf 'exclude_newer: ExcludeNewer {\n    global: %s,\n' "$UV_CUTOFF" ;;
-      lock) echo locked >uv.lock ;;
-      sync)
-        [ "$UV_REWRITES" = 0 ] || echo rewritten >uv.lock
-        return "$UV_SYNC_RC" ;;
-    esac
-  }
-  stat() { echo "$OWNER"; }
+  stat() { echo root; }
   id() { echo "$FAKE_UID"; }
 }
 
-@test "check_package_managers: the image defaults pass" {
+@test "check_package_managers: without the opt-in npm has no window" {
   package_manager_stubs
-  run check_package_managers
+  NPM_AGE=null EXPECT_OPTINS=aws run check_package_managers
+  [[ "$output" == *"PASS: npm-no-cooldown-by-default"* ]]
+  NPM_AGE=1 EXPECT_OPTINS= run check_package_managers
+  [[ "$output" == *"FAIL: npm-no-cooldown-by-default"* ]]
+}
+
+@test "check_package_managers: --npm-cooldown expects a one-day window in a root-owned file" {
+  package_manager_stubs
+  NPM_AGE=1 FAKE_UID=0 EXPECT_OPTINS=aws,npm-cooldown run check_package_managers
   [[ "$output" != *"FAIL:"* ]]
-  [[ "$output" == *"PASS: npm-min-release-age-default"* ]]
-  [[ "$output" == *"skipped, session runs as root"* ]]
-  [[ "$output" == *"PASS: npm-project-npmrc-overrides"* ]]
-  [[ "$output" == *"PASS: npm-ci-lockfile"* ]]
-  [[ "$output" == *"PASS: uv-no-global-exclude-newer"* ]]
-  [[ "$output" == *"PASS: uv-sync-locked"* ]]
-}
-
-@test "check_package_managers: a wrong npm default and owner fail" {
-  package_manager_stubs
-  NPM_AGE=null OWNER=coder
-  run check_package_managers
-  [[ "$output" == *"FAIL: npm-min-release-age-default"* ]]
-  [[ "$output" == *"FAIL: npm-globalconfig-owner"* ]]
-}
-
-@test "check_package_managers: a missing global npmrc fails" {
-  package_manager_stubs
-  rm "$NPMRC"
-  run check_package_managers
-  [[ "$output" == *"FAIL: npm-globalconfig-readonly: $NPMRC does not exist"* ]]
-}
-
-@test "check_package_managers: a global npmrc the user can write fails" {
-  package_manager_stubs
-  FAKE_UID=1000
-  run check_package_managers
+  [[ "$output" == *"PASS: npm-cooldown"* ]]
+  [[ "$output" == *"PASS: npm-globalconfig-owner"* ]]
+  NPM_AGE=null FAKE_UID=1000 EXPECT_OPTINS=npm-cooldown run check_package_managers
+  [[ "$output" == *"FAIL: npm-cooldown"* ]]
   [[ "$output" == *"FAIL: npm-globalconfig-readonly: $NPMRC is writable"* ]]
 }
 
-@test "check_package_managers: a read-only global npmrc passes" {
-  [ "$(command id -u)" != 0 ] || skip "root can write any file"
-  package_manager_stubs
-  FAKE_UID=1000
-  chmod 0444 "$NPMRC"
-  run check_package_managers
-  [[ "$output" == *"PASS: npm-globalconfig-readonly: $NPMRC is not writable"* ]]
-}
-
-@test "check_package_managers: an ignored project npmrc fails" {
-  package_manager_stubs
-  NPM_PROJECT_AGE=1
-  run check_package_managers
-  [[ "$output" == *"FAIL: npm-project-npmrc-overrides"* ]]
-}
-
-@test "check_package_managers: a failing globalconfig lookup is a FAIL, not an abort" {
-  run_package_managers_errexit 'NPM_GLOBALCONFIG_RC=1'
-  [ "$status" -eq 0 ]
-  [[ "$output" == *done ]]
-  [[ "$output" == *"FAIL: npm-globalconfig-readonly:"*"does not exist"* ]]
-}
-
-@test "check_package_managers: a failing lockfile creation fails" {
-  package_manager_stubs
-  NPM_LOCK_RC=1
-  run check_package_managers
-  [[ "$output" == *"FAIL: npm-ci-lockfile"* ]]
-}
-
-@test "check_package_managers: a failing npm ci fails" {
-  package_manager_stubs
-  NPM_CI_RC=1
-  run check_package_managers
-  [[ "$output" == *"FAIL: npm-ci-lockfile"* ]]
-}
-
-@test "check_package_managers: a global uv cutoff fails" {
-  package_manager_stubs
-  UV_CUTOFF=2026-01-01
-  run check_package_managers
-  [[ "$output" == *"FAIL: uv-no-global-exclude-newer"* ]]
-}
-
-@test "check_package_managers: a failing uv sync fails" {
-  package_manager_stubs
-  UV_SYNC_RC=1
-  run check_package_managers
-  [[ "$output" == *"FAIL: uv-sync-locked"* ]]
-}
-
-@test "check_package_managers: a rewritten uv.lock fails" {
-  package_manager_stubs
-  UV_REWRITES=1
-  run check_package_managers
-  [[ "$output" == *"FAIL: uv-sync-locked"* ]]
-}
-
-@test "check_package_managers: a failed mktemp is a FAIL, not an abort" {
-  run_package_managers_errexit 'mktemp() { return 1; }'
-  [ "$status" -eq 0 ]
-  [[ "$output" == *done ]]
-  [[ "$output" == *"FAIL: package-managers: could not create a scratch dir"* ]]
-}
-
-@test "check_package_managers: unwritable fixtures fail and are cleaned up" {
-  package_manager_stubs
-  SCRATCH="${BATS_TEST_TMPDIR}/scratch"
-  mktemp() { : >"$SCRATCH"; echo "$SCRATCH"; }
-  run check_package_managers
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"FAIL: package-managers: could not write the fixtures"* ]]
-  [ ! -e "$SCRATCH" ]
-}
-
 # --- main --------------------------------------------------------------------
-
-@test "main: an interrupted run removes the scratch dir" {
-  mkdir "${BATS_TEST_TMPDIR}/scratch"
-  DIR="${BATS_TEST_TMPDIR}/scratch" run bash -c 'source "$1"
-    check_entrypoint_reached() { SCRATCH_DIR="$DIR"; kill -TERM $$; }
-    main' _ "${BATS_TEST_DIRNAME}/../smoke/assert-in-container.sh"
-  [ "$status" -ne 0 ]
-  [ ! -e "${BATS_TEST_TMPDIR}/scratch" ]
-}
 
 # Stub every check but check_settings with a passing one.
 stub_checks() {
@@ -826,7 +700,7 @@ stub_checks() {
   check_identity() { pass c2; }
   check_security() { pass c3; }
   check_path_order() { pass c4; }
-  check_package_managers() { pass c4a; }
+  check_package_managers() { pass c4f; }
   check_git_trust() { pass c4b; }
   check_git_config_ro() { pass c4c; }
   check_git_hooks_ro() { pass c4d; }

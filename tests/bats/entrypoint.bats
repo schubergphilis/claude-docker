@@ -8,6 +8,7 @@ setup() {
   ROOT_HOME="$BATS_TEST_TMPDIR/root"
   CA_DIR="$BATS_TEST_TMPDIR/ca"
   GIT_SYSTEM_CONFIG="$BATS_TEST_TMPDIR/gitconfig"
+  NPM_GLOBALCONFIG="$BATS_TEST_TMPDIR/etc/npmrc"
   mkdir -p "$ROOT_HOME" "$CA_DIR"
   MOUNT_ROOT="$BATS_TEST_TMPDIR/mnt"
   MOUNTINFO="$BATS_TEST_TMPDIR/mountinfo"
@@ -892,4 +893,44 @@ build_info() {
   print_version() { return 1; }
   run main echo hello
   [ "$status" -eq 0 ] && [ "$output" = hello ]
+}
+
+# --- set_npm_cooldown ---
+
+@test "set_npm_cooldown: writes nothing without --npm-cooldown" {
+  unset CLAUDE_DOCKER_NPM_COOLDOWN
+  set_npm_cooldown
+  [ ! -e "$NPM_GLOBALCONFIG" ]
+}
+
+@test "set_npm_cooldown: creates the global npmrc with a one-day window" {
+  CLAUDE_DOCKER_NPM_COOLDOWN=1
+  set_npm_cooldown
+  grep -qx 'min-release-age=1' "$NPM_GLOBALCONFIG"
+  [ -z "${CLAUDE_DOCKER_NPM_COOLDOWN:-}" ]
+}
+
+@test "set_npm_cooldown: appends to a global npmrc without a trailing newline" {
+  mkdir -p "${NPM_GLOBALCONFIG%/*}"
+  printf 'fund=false' >"$NPM_GLOBALCONFIG"
+  CLAUDE_DOCKER_NPM_COOLDOWN=1
+  set_npm_cooldown
+  grep -qx 'fund=false' "$NPM_GLOBALCONFIG"
+  grep -qx 'min-release-age=1' "$NPM_GLOBALCONFIG"
+}
+
+@test "set_npm_cooldown: keeps a window that is already set" {
+  mkdir -p "${NPM_GLOBALCONFIG%/*}"
+  echo 'min-release-age = 7' >"$NPM_GLOBALCONFIG"
+  CLAUDE_DOCKER_NPM_COOLDOWN=1
+  set_npm_cooldown
+  [ "$(cat "$NPM_GLOBALCONFIG")" = 'min-release-age = 7' ]
+}
+
+@test "set_npm_cooldown: fails when the file cannot be written" {
+  : >"$BATS_TEST_TMPDIR/etc"
+  CLAUDE_DOCKER_NPM_COOLDOWN=1
+  run set_npm_cooldown
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not write"* ]]
 }

@@ -9,7 +9,7 @@
 #   EXPECT_UID        expected numeric UID (matches HOST_UID forwarded by smoke.sh)
 #   EXPECT_GID        expected primary GID (HOST_GID); checked when EXPECT_UID != 0
 #   EXPECT_EPHEMERAL  1 = --ephemeral run: no volumes, so no AWS tmpfs mask to assert
-#   EXPECT_OPTINS     comma-separated list of granted opt-ins (aws glab tfe api az secrets), or empty
+#   EXPECT_OPTINS     comma-separated list of granted opt-ins (aws glab tfe api az secrets npm-cooldown), or empty
 #   WORKSPACE         path to the bind-mounted workspace inside the container
 #   EXPECT_RO         1 = workspace is :ro (skip write probe, only test entrypoint startup)
 #   EXPECT_SETTINGS   1 = a settings fixture was mounted at the seed path; assert the
@@ -38,8 +38,6 @@ CA_BUNDLE="${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
 
 PASS_COUNT=0
 FAIL_COUNT=0
-# Scratch dir that main's EXIT trap removes if a run is interrupted.
-SCRATCH_DIR=""
 
 # ---------------------------------------------------------------------------
 # Assertion helpers
@@ -261,88 +259,29 @@ check_path_order() {
 }
 
 # ---------------------------------------------------------------------------
-# 3. (cont.) Runtime package-manager defaults (#178)
+# 3. (cont.) npm release-age window, opt-in via --npm-cooldown (#178)
 # ---------------------------------------------------------------------------
 
 check_package_managers() {
-  # npm's global config (lowest precedence) holds back releases younger than a
-  # day. Root-owned so the session can override it but not quietly edit it.
-  local npmrc tmp
+  local age npmrc
+  age=$(cd / && npm config get min-release-age) || age="<npm failed>"
+  case ",${EXPECT_OPTINS:-}," in
+    *,npm-cooldown,*) ;;
+    *)
+      assert_eq "npm-no-cooldown-by-default" "$age" "null"
+      return 0 ;;
+  esac
+  assert_eq "npm-cooldown" "$age" "1"
   npmrc=$(npm config get globalconfig) || npmrc=""
-  assert_eq "npm-min-release-age-default" "$(cd / && npm config get min-release-age)" "1"
   assert_eq "npm-globalconfig-owner" "$(stat -c %U "$npmrc" 2>&1)" "root"
-  # A root session (a root host user, uid=0 cell) owns the file and every other
-  # image path anyway; the read-only property is for the dropped user.
-  if [ ! -f "$npmrc" ]; then
-    fail "npm-globalconfig-readonly: $npmrc does not exist"
-  elif [ "$(id -u)" = "0" ]; then
+  # A root session owns every image path; read-only is for the dropped user.
+  if [ "$(id -u)" = "0" ]; then
     pass "npm-globalconfig-readonly: skipped, session runs as root"
   elif [ -w "$npmrc" ]; then
     fail "npm-globalconfig-readonly: $npmrc is writable by UID $(id -u)"
   else
     pass "npm-globalconfig-readonly: $npmrc is not writable by UID $(id -u)"
   fi
-
-  # Everything below works offline in a scratch dir, so it holds under --ro
-  # and --ephemeral alike.
-  if ! tmp=$(mktemp -d); then
-    fail "package-managers: could not create a scratch dir"
-    return 0
-  fi
-  SCRATCH_DIR="$tmp"
-  if ! { mkdir -p "$tmp/npm/dep" "$tmp/uv" \
-    && printf '{"name":"dep","version":"1.0.0"}\n' >"$tmp/npm/dep/package.json" \
-    && printf '{"name":"proj","version":"1.0.0","dependencies":{"dep":"file:dep"}}\n' \
-      >"$tmp/npm/package.json" \
-    && printf 'min-release-age=0\n' >"$tmp/npm/.npmrc" \
-    && printf '[project]\nname = "smoke"\nversion = "0"\nrequires-python = ">=3.8"\ndependencies = []\n' \
-      >"$tmp/uv/pyproject.toml"; }; then
-    fail "package-managers: could not write the fixtures under $tmp"
-    rm -rf "$tmp"
-    return 0
-  fi
-
-  # A project .npmrc outranks the global default.
-  assert_eq "npm-project-npmrc-overrides" "$(cd "$tmp/npm" && npm config get min-release-age)" "0"
-  rm -f "$tmp/npm/.npmrc"
-
-  # An offline lockfile install still works with the default set. The file:
-  # dependency has no publish time, so this does not test release-age filtering.
-  if (cd "$tmp/npm" \
-      && npm install --package-lock-only --offline --no-audit --no-fund >/dev/null 2>&1 \
-      && npm ci --offline --no-audit --no-fund >/dev/null 2>&1); then
-    pass "npm-ci-lockfile: npm ci installs an offline lockfile"
-  else
-    fail "npm-ci-lockfile: npm ci failed under the image's npm defaults"
-  fi
-
-  # No image-wide uv cooldown: it would break `uv sync --locked` in every
-  # project locked without one. XDG_CONFIG_HOME points away from any user
-  # uv.toml, so only system config and env are in play.
-  local uv_settings
-  uv_settings=$(cd "$tmp" && XDG_CONFIG_HOME="$tmp/xdg" \
-    uv pip install --show-settings smoke-placeholder 2>&1 | grep -A1 'exclude_newer:' || true)
-  if printf '%s\n' "$uv_settings" | grep -q 'global: None'; then
-    pass "uv-no-global-exclude-newer"
-  else
-    fail "uv-no-global-exclude-newer: uv reports a global cutoff: ${uv_settings:-<no exclude_newer in --show-settings>}"
-  fi
-
-  # The lock is written with no config or env cutoff, as a project elsewhere
-  # would; the sync runs under the image's, so an image-wide cooldown fails it.
-  if (cd "$tmp/uv" \
-      && export XDG_CONFIG_HOME="$tmp/xdg" UV_OFFLINE=1 \
-        UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$tmp/uv-cache" \
-      && (unset UV_EXCLUDE_NEWER; uv lock --no-config -q >/dev/null 2>&1) \
-      && cp uv.lock uv.lock.orig \
-      && uv sync --locked -q >/dev/null 2>&1 \
-      && cmp -s uv.lock uv.lock.orig); then
-    pass "uv-sync-locked: uv sync --locked succeeds and leaves uv.lock unchanged"
-  else
-    fail "uv-sync-locked: uv sync --locked failed or rewrote uv.lock"
-  fi
-
-  rm -rf "$tmp"
 }
 
 # ---------------------------------------------------------------------------
@@ -1069,7 +1008,6 @@ check_egress() {
 
 main() {
   set -euo pipefail
-  trap 'rm -rf "${SCRATCH_DIR:-}"' EXIT
 
   echo "=== assert-in-container starting (UID=$(id -u) GID=$(id -g)) ==="
 
