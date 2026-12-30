@@ -368,7 +368,7 @@ A scoped Atlassian API token works only on `api.atlassian.com/ex/jira/<cloud-id>
 - **In the agent container** `VAR` holds `claude-docker-secret:<NAME>`, so a script that checks the variable is set keeps working. A basic `USERVAR` is not a secret (an email address, a user name) and is forwarded as it is. The real key is passed to the sidecar as an environment variable by name; it is never on a `docker run` command line or in a file.
 - **Audit log** entries carry the host, method, path and status. Request headers are left out entirely, also from the warnings and errors the sidecar logs about a request. View it with `docker logs <sidecar-name>`; the name is printed at startup.
 - **`TRACE` is refused** with 405, before the header is set. A server that answers `TRACE` sends the request back, key included.
-- **`Set-Cookie` is dropped** from every answer. Some servers answer an authenticated call with a session cookie, and that cookie would work without the proxy.
+- **`Set-Cookie` is dropped** from the headers of the final response. Some servers answer an authenticated call with a session cookie, and that cookie would work without the proxy. A `Set-Cookie` in a `101` (WebSocket handshake) or `103` answer, or in a trailer, is not removed and reaches the session.
 - **No policy on what a request may do.** Unlike `--gh` and `--glab`, the sidecar knows nothing about the API behind the host, so it forwards every other method and every path. Scope the key itself to what the session needs.
 
 ### Startup checks
@@ -399,7 +399,7 @@ Under [`--egress-allowlist`](#egress-allowlist) every secret host must be covere
   ```
 
   A client that pins the service's certificate can't be proxied at all.
-- **The session can use the key while it runs.** The sidecar never hands the key to the session, but a session that was misled can call the API through the sidecar until it ends. See the [threat model](security.md#threat-model).
+- **The session can use the key while it runs, and what it creates can outlast it.** The sidecar itself never hands the key to the session, but a session that was misled can call the API through the sidecar until it ends. If the key may create tokens, webhooks or users, that access keeps working after the session ends, and there is no policy here to block it as under `--glab`. See the [threat model](security.md#threat-model).
 - **An endpoint that echoes request headers** on the secret host hands the key back to whoever calls it. Bind a key to the API's own host, not to a host that also serves a debugging or echo endpoint.
 - **A host is a hostname the sidecar reaches over `https` with a public certificate.** Plain `http://`, an IP address and a certificate from a private CA are not supported.
 - **The key is read once, at launch.** Start a new session after rotating it.
