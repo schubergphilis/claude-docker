@@ -23,7 +23,7 @@
   - the team routes: `--egress-allowlist` enforces, while `--registry` and child-image system config are defaults.
 
   Link it from the existing runtime code-fetch bullet. Verify that every scenario of "runtime package-install policy documented in the threat model" is covered.
-- [x] 3.2 In `docs/auth.md` (Private package registries), note that a forwarded `~/.npmrc` overrides the image's `min-release-age` only when it sets the key. Also note that a feed without publish times may need `min-release-age=0` there. Verify the links with `lychee`.
+- [x] 3.2 In `docs/auth.md` (Private package registries), note that a forwarded `~/.npmrc` overrides the image's `min-release-age` only when it sets the key. Also note that the window has no effect on a feed without publish times. Verify the links with `lychee`.
 
 ## 4. Integration
 

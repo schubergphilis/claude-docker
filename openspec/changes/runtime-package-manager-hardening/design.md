@@ -87,7 +87,7 @@ The release-age filtering itself is npm's behaviour. It was tested in this analy
 - [`npx <tool>@latest` or `npm install <pkg>@latest` for a release under a day old] → npm picks the newest older release, or fails with `ENOVERSIONS`. The docs give the one-off override `--min-release-age=0`.
 - [A child image build installs a pin published within the window] → the build fails. `docs/usage.md` gives `--min-release-age=0` and says to append to `/usr/etc/npmrc` instead of overwriting it.
 - [`npm audit fix` can't install a fix published within the window, and exits non-zero] → documented. Use `min-release-age-exclude` or a one-off override.
-- [A private registry that doesn't publish `time` metadata] → behaviour depends on npm, and resolution may fail. Mitigation: the host `~/.npmrc` forwarded by `--registry` can set `min-release-age=0`. Called out in `docs/auth.md`.
+- [A private registry that doesn't publish `time` metadata] → npm keeps versions that have no publish time, so the window silently has no effect there. Called out in `docs/auth.md`.
 - [Users read the defaults as protection] → the docs state plainly that these are defaults, not a boundary, and point to `--egress-allowlist`.
 
 ## Migration Plan

@@ -2,7 +2,7 @@
 
 ### Requirement: npm holds back releases younger than one day by default
 
-The image SHALL ship npm's global config file (`$PREFIX/etc/npmrc`), owned by root, so a non-root session user cannot write it, setting `min-release-age=1`. A version npm resolves at runtime SHALL then be one published more than a day earlier. The file SHALL NOT be in effect during the image build, so freshly pinned tools still install.
+The image SHALL ship npm's global config file (`$PREFIX/etc/npmrc`), owned by root, so a non-root session user cannot write it, setting `min-release-age=1`. Where the registry reports publish times, a version npm resolves at runtime SHALL then be one published more than a day earlier. The file SHALL NOT be in effect during the image build, so freshly pinned tools still install.
 
 #### Scenario: a fresh release is not resolved
 

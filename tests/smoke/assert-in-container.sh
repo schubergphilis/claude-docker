@@ -38,6 +38,8 @@ CA_BUNDLE="${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
 
 PASS_COUNT=0
 FAIL_COUNT=0
+# Scratch dir that main's EXIT trap removes if a run is interrupted.
+SCRATCH_DIR=""
 
 # ---------------------------------------------------------------------------
 # Assertion helpers
@@ -287,6 +289,7 @@ check_package_managers() {
     fail "package-managers: could not create a scratch dir"
     return 0
   fi
+  SCRATCH_DIR="$tmp"
   if ! { mkdir -p "$tmp/npm/dep" "$tmp/uv" \
     && printf '{"name":"dep","version":"1.0.0"}\n' >"$tmp/npm/dep/package.json" \
     && printf '{"name":"proj","version":"1.0.0","dependencies":{"dep":"file:dep"}}\n' \
@@ -1066,6 +1069,7 @@ check_egress() {
 
 main() {
   set -euo pipefail
+  trap 'rm -rf "${SCRATCH_DIR:-}"' EXIT
 
   echo "=== assert-in-container starting (UID=$(id -u) GID=$(id -g)) ==="
 

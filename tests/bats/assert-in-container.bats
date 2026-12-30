@@ -811,6 +811,15 @@ package_manager_stubs() {
 
 # --- main --------------------------------------------------------------------
 
+@test "main: an interrupted run removes the scratch dir" {
+  mkdir "${BATS_TEST_TMPDIR}/scratch"
+  DIR="${BATS_TEST_TMPDIR}/scratch" run bash -c 'source "$1"
+    check_entrypoint_reached() { SCRATCH_DIR="$DIR"; kill -TERM $$; }
+    main' _ "${BATS_TEST_DIRNAME}/../smoke/assert-in-container.sh"
+  [ "$status" -ne 0 ]
+  [ ! -e "${BATS_TEST_TMPDIR}/scratch" ]
+}
+
 # Stub every check but check_settings with a passing one.
 stub_checks() {
   check_entrypoint_reached() { pass c1; }
