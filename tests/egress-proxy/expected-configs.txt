@@ -6,7 +6,8 @@ allowlist-ipv4-endpoint.conf
 allowlist-order.conf
 allowlist-overlap.conf
 allowlist-ports.conf
-lock-atlassian.conf
+allowlist-secrets.conf
 lock-endpoint-port.conf
 lock-glab.conf
+lock-secrets.conf
 lock.conf

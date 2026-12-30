@@ -7,9 +7,12 @@ heredoc, so its `{$VAR}` / `{env.VAR}` references reach Caddy unexpanded and no
 credential is ever baked into a staged file. Each heredoc is run through bash
 with those variables set and must come out byte for byte.
 
-Behavioural half: run.sh's own staging functions write the gh, glab, api, jira
-and confluence site config into a temp dir, a real Caddy serves it, and mock
-upstreams record what arrives. Skipped unless a `caddy` binary is on PATH (or named by CADDY_BIN) —
+The --secrets sites come from one such heredoc, with only the secret's name
+filled in.
+
+Behavioural half: run.sh's own staging functions write the gh, glab, api and
+secret site config into a temp dir, a real Caddy serves it, and mock upstreams record
+what arrives. Skipped unless a `caddy` binary is on PATH (or named by CADDY_BIN) —
 use the version pinned in run.sh's PROXY_IMAGE; CI copies it out of that image
 and sets CLAUDE_DOCKER_TEST_REQUIRE_CADDY=1 so a missing binary fails. gh's sites listen on :443 in
 the sidecar; here each gets a free port instead. Docker-level wiring
@@ -47,14 +50,17 @@ SECRETS = {
     "GH_HOST_TOKEN": "LEAK", "GLAB_HOST_TOKEN": "LEAK",
     "GLAB_PROXY_SITE": "LEAK", "GLAB_PROXY_UPSTREAM": "LEAK",
     "API_PROXY_UPSTREAM": "LEAK", "API_PROXY_PREFIX": "LEAK",
-    "JIRA_PROXY_SITE": "LEAK", "JIRA_PROXY_UPSTREAM": "LEAK",
-    "JIRA_PROXY_PREFIX": "LEAK", "JIRA_PROXY_AUTH": "Basic LEAK",
-    "CONFLUENCE_PROXY_SITE": "LEAK", "CONFLUENCE_PROXY_UPSTREAM": "LEAK",
-    "CONFLUENCE_PROXY_PREFIX": "LEAK", "CONFLUENCE_PROXY_AUTH": "Bearer LEAK",
+    "SECRET_PROXY_ACME_SITE": "LEAK", "SECRET_PROXY_ACME_UPSTREAM": "LEAK",
+    "SECRET_PROXY_ACME_HEADER": "LEAK", "SECRET_PROXY_ACME_VALUE": "LEAK",
 }
-# A token with everything a pattern-based substitution would trip over.
-AWKWARD_TOKEN = "Bearer tok$1-${x}\\2{env.HOME}&"
-JIRA_BASIC = "Basic bWVAZXhhbXBsZS5jb206amlyYS1yZWFs"  # me@example.com:jira-real
+# The --secrets site template: the one staged file that is not `cat`ed as it
+# is, because sed puts the secret's name where @NAME@ stands.
+SECRET_TEMPLATE = re.compile(
+    r"^[ \t]*sed \"s/@NAME@/\$2/g\" <<'CADDY' >\"\$1/sites/secret-\$2\.caddy\"[^\n]*\n(.*?\n)CADDY\n",
+    re.S | re.M,
+)
+# A key with everything a pattern-based substitution would trip over.
+AWKWARD_KEY = "sk$1-${x}\\2{env.HOME}&"
 
 
 class ConstantConfigTest(unittest.TestCase):
@@ -74,30 +80,31 @@ class ConstantConfigTest(unittest.TestCase):
             found[target] = body
         self.assertEqual(
             set(found),
-            {"Caddyfile", "sites/gh.caddy", "sites/glab.caddy", "sites/api.caddy", "api-transport.caddy",
-             "atlassian-common.caddy", "sites/jira.caddy", "confluence-routes.caddy", "sites/confluence.caddy"},
+            {"Caddyfile", "sites/gh.caddy", "sites/glab.caddy", "sites/api.caddy", "api-transport.caddy"},
         )
-        # Read per request, as a literal: never substituted into the file, and
-        # never through header_up's pattern replacement.
-        self.assertIn('"{env.JIRA_PROXY_AUTH}"', found["sites/jira.caddy"])
-        self.assertIn('"{env.CONFLUENCE_PROXY_AUTH}"', found["confluence-routes.caddy"])
-        for target in ("sites/jira.caddy", "sites/confluence.caddy"):
-            self.assertNotIn("header_up", found[target])
-            self.assertIn("request>headers delete", found[target])
-            self.assertIn("header_down -Set-Cookie", found[target])
         self.assertIn("{env.GH_PROXY_BEARER}", found["sites/gh.caddy"])
         self.assertIn("{env.GLAB_PROXY_BEARER}", found["sites/glab.caddy"])
         self.assertIn("import /etc/caddy/sites/*.caddy", found["Caddyfile"])
 
-    def test_confluence_on_the_jira_site_stages_no_second_site(self):
+    def test_secret_site_is_one_template_with_only_the_name_filled_in(self):
+        found = SECRET_TEMPLATE.findall(RUN_SH.read_text())
+        self.assertEqual(len(found), 1, "one quoted heredoc feeds stage_secret_proxy_site")
+        template = found[0]
         with tempfile.TemporaryDirectory() as d:
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **SECRETS}
-            subprocess.run(["bash", "-c", 'source "$1"; stage_proxy_root "$2"; stage_jira_proxy_site "$2"; '
-                            'stage_confluence_proxy_site "$2" 1', "_", str(RUN_SH), d], env=env, check=True)
-            self.assertFalse((Path(d) / "sites" / "confluence.caddy").exists())
-            self.assertEqual((Path(d) / "jira-shared.caddy").read_text(), "import /etc/caddy/confluence-routes.caddy\n")
-            for f in Path(d).rglob("*.caddy"):
-                self.assertNotIn("LEAK", f.read_text(), f.name)
+            subprocess.run(["bash", "-c", 'source "$1"; stage_proxy_root "$2"; stage_secret_proxy_site "$2" ACME',
+                            "_", str(RUN_SH), d], env=env, check=True)
+            out = (Path(d) / "sites" / "secret-ACME.caddy").read_text()
+        self.assertEqual(out, template.replace("@NAME@", "ACME"))
+        self.assertNotIn("LEAK", out)
+        # The value is read per request, as a literal: never substituted into
+        # the file, and never through header_up's pattern replacement.
+        self.assertIn('"{env.SECRET_PROXY_ACME_VALUE}"', out)
+        self.assertNotIn("header_up", out)
+        self.assertIn("request>headers delete", out)
+        # TRACE is answered before the header is set, and no cookie comes back.
+        self.assertLess(out.index("respond @secret_proxy_trace"), out.index("request_header"))
+        self.assertIn("header_down -Set-Cookie", out)
 
     def test_api_ca_transport_only_for_an_https_upstream(self):
         with tempfile.TemporaryDirectory() as d:
@@ -151,13 +158,15 @@ class _Recorder(http.server.BaseHTTPRequestHandler):
         body = json.dumps({"method": self.command, "path": self.path,
                            "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
         self.send_response(200)
-        # As a Data Center server does on an authenticated call.
-        self.send_header("Set-Cookie", "JSESSIONID=upstream-session; Path=/")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        # What a server may answer an authenticated call with.
+        self.send_header("Set-Cookie", "SESSION=upstream-session; Path=/")
         self.end_headers()
         self.wfile.write(body)
 
+    # TRACE is answered like any other method, headers echoed: what a server
+    # with TRACE enabled does.
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_TRACE = _handle
 
     def log_message(self, *_):
@@ -176,7 +185,7 @@ def _missing(reason):
 
 
 class SidecarBehaviourTest(unittest.TestCase):
-    """gh, glab, api, jira and confluence sites, staged by run.sh itself, served by a real Caddy."""
+    """gh, glab, api and secret sites, staged by run.sh itself, served by a real Caddy."""
 
     @classmethod
     def setUpClass(cls):
@@ -224,18 +233,13 @@ class SidecarBehaviourTest(unittest.TestCase):
         scheme = "https://localhost" if tls else "http://127.0.0.1"
         return f"{scheme}:{srv.server_address[1]}"
 
-    def _start(self, *, glab_policy="", gh_policy="", api_env=None, api_ca=False, atlassian_shared=False):
+    def _start(self, *, glab_policy="", gh_policy="", api_env=None, api_ca=False):
         """Stage via run.sh, rehome /etc/caddy and the api port, start Caddy."""
         work = Path(tempfile.mkdtemp(dir=self.tmp.name))
         caddy_dir = work / "caddy"
         self.glab_port, self.api_port, http_port = _free_port(), _free_port(), _free_port()
         self.gh_ports = {h: _free_port() for h in ("github.com", "api.github.com", "uploads.github.com")}
-        # Data Center: a site each, Jira under a context path. Cloud
-        # (atlassian_shared): one site, Confluence under /wiki.
-        self.jira_port = _free_port()
-        self.confluence_port = self.jira_port if atlassian_shared else _free_port()
-        self.jira_prefix = "" if atlassian_shared else "/jira"
-        self.confluence_prefix = "/wiki" if atlassian_shared else ""
+        self.secret_ports = {n: _free_port() for n in ("ONE", "TWO", "THREE")}
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_DOCKER_"))}
         env.update(api_env or {"ANTHROPIC_API_KEY": "sk-real",
                                "ANTHROPIC_BASE_URL": self.api_up + "/gw/"})
@@ -250,7 +254,7 @@ class SidecarBehaviourTest(unittest.TestCase):
         script = (
             'set -euo pipefail; source "$1"; d="$2"; stage_proxy_root "$d"; '
             'stage_gh_proxy_site "$d"; stage_glab_proxy_site "$d"; stage_api_proxy_site "$d"; '
-            f'stage_jira_proxy_site "$d"; stage_confluence_proxy_site "$d" {int(atlassian_shared)}; '
+            'for n in ONE TWO THREE; do stage_secret_proxy_site "$d" "$n"; done; '
             'printf "%s\\n%s\\n%s\\n%s\\n" "$API_PROXY_UPSTREAM" "$API_PROXY_PREFIX" '
             '"${API_PROXY_KEY:-}" "${API_PROXY_BEARER:-}"'
         )
@@ -284,16 +288,17 @@ class SidecarBehaviourTest(unittest.TestCase):
             "GH_PROXY_UPSTREAM_UPLOADS": self.glab_up,
             "GH_PROXY_BEARER": "Bearer ghp-real", "GH_PROXY_BASIC": "Basic eC1hY2Nlc3MtdG9rZW46Z2hwLXJlYWw=",
         }
-        # What start_auth_sidecar exports per product: Basic for Jira, a
-        # Bearer for Confluence.
-        self.caddy_env.update({
-            "JIRA_PROXY_SITE": f"atlassian.example.test:{self.jira_port}",
-            "JIRA_PROXY_UPSTREAM": self.glab_up, "JIRA_PROXY_PREFIX": self.jira_prefix,
-            "JIRA_PROXY_AUTH": JIRA_BASIC,
-            "CONFLUENCE_PROXY_SITE": f"atlassian.example.test:{self.confluence_port}",
-            "CONFLUENCE_PROXY_UPSTREAM": self.glab_up, "CONFLUENCE_PROXY_PREFIX": self.confluence_prefix,
-            "CONFLUENCE_PROXY_AUTH": AWKWARD_TOKEN,
-        })
+        # What start_auth_sidecar exports per secret: a bearer, a basic and a
+        # custom-header one, each on its own host.
+        for name, header, value in (("ONE", "Authorization", "Bearer one-real"),
+                                    ("TWO", "Authorization", "Basic bWVAZXhhbXBsZS5jb206dHdvLXJlYWw="),
+                                    ("THREE", "X-Api-Key", AWKWARD_KEY)):
+            self.caddy_env.update({
+                f"SECRET_PROXY_{name}_SITE": f"{name.lower()}.example.test:{self.secret_ports[name]}",
+                f"SECRET_PROXY_{name}_UPSTREAM": self.glab_up,
+                f"SECRET_PROXY_{name}_HEADER": header,
+                f"SECRET_PROXY_{name}_VALUE": value,
+            })
         if key:
             self.caddy_env["API_PROXY_KEY"] = key
         if bearer:
@@ -318,7 +323,7 @@ class SidecarBehaviourTest(unittest.TestCase):
         # The root exists before the site's leaf is issued; a handshake in
         # between gets TLSV1_ALERT_INTERNAL_ERROR. Ready means one succeeds.
         for name, port in (("gl.example.test", self.glab_port), ("api.github.com", self.gh_ports["api.github.com"]),
-                           *(("atlassian.example.test", p) for p in {self.jira_port, self.confluence_port})):
+                           *((f"{n.lower()}.example.test", p) for n, p in self.secret_ports.items())):
             self._await_handshake(proc, name, port, deadline)
         return caddy_dir
 
@@ -357,13 +362,9 @@ class SidecarBehaviourTest(unittest.TestCase):
         """Request through the api.github.com site; returns (status, upstream echo or body)."""
         return self._site("api.github.com", self.gh_ports["api.github.com"], method, path, headers)
 
-    def jira(self, method, path, headers=None):
-        """Request under Jira's base URL; returns (status, upstream echo or body)."""
-        return self._site("atlassian.example.test", self.jira_port, method, self.jira_prefix + path, headers)
-
-    def confluence(self, method, path, headers=None):
-        """Request under Confluence's base URL; returns (status, upstream echo or body)."""
-        return self._site("atlassian.example.test", self.confluence_port, method, self.confluence_prefix + path, headers)
+    def secret(self, name, method, path, headers=None):
+        """Request through secret NAME's site; returns (status, upstream echo or body)."""
+        return self._site(f"{name.lower()}.example.test", self.secret_ports[name], method, path, headers)
 
     def _site(self, name, port, method, path, headers):
         # SNI and Host must name the site's host; the socket goes to loopback.
@@ -709,154 +710,80 @@ class SidecarBehaviourTest(unittest.TestCase):
         self.assertNotIn("glpat-real", log)
         self.assertNotIn("claude-docker-proxy", log)
 
-    # -- jira / confluence --
+    # -- secrets --
 
-    def test_jira_token_replaces_what_the_client_sent_on_rest_and_attachments(self):
+    def test_secret_bearer_replaces_what_the_client_sent_or_adds_it(self):
         self._start()
-        for sent in ({"Authorization": "Basic bWVAZXhhbXBsZS5jb206Y2xhdWRlLWRvY2tlci1wcm94eQ=="},
-                     {"Authorization": "Bearer other"}, {}):
-            for method, path in (("GET", "/rest/api/3/issue/X-1?fields=summary"), ("POST", "/rest/api/3/issue/X-1/comment"),
-                                 ("PUT", "/rest/api/3/issue/X-1"), ("GET", "/secure/attachment/10000/a.png"),
-                                 ("GET", "/rest/agile/1.0/board")):
-                with self.subTest(sent=sent, path=path):
-                    st, echo = self.jira(method, path, sent)
-                    self.assertEqual((st, echo["method"], echo["path"]), (200, method, "/jira" + path))
-                    self.assertEqual(echo["headers"].get("authorization"), JIRA_BASIC)
-
-    def test_confluence_token_is_set_byte_for_byte(self):
-        self._start()
-        for path in ("/rest/api/content/1", "/api/v2/pages/1", "/download/attachments/1/a.png"):
-            with self.subTest(path=path):
-                st, echo = self.confluence("GET", path, {"Authorization": "Bearer claude-docker-proxy"})
+        for sent in ({"Authorization": "Bearer claude-docker-secret:ONE"}, {"Authorization": "Basic Y2xpZW50"}, {}):
+            with self.subTest(sent=sent):
+                st, echo = self.secret("ONE", "GET", "/v1/items?page=2", sent)
                 self.assertEqual(st, 200)
-                # No pattern is involved, so $1, ${x}, a backslash and a
-                # Caddy placeholder in the token all arrive as they are.
-                self.assertEqual(echo["headers"].get("authorization"), AWKWARD_TOKEN)
+                self.assertEqual(echo["path"], "/v1/items?page=2")
+                self.assertEqual(echo["headers"].get("authorization"), "Bearer one-real")
 
-    def test_atlassian_other_paths_get_no_credential(self):
+    def test_secret_basic_and_every_method(self):
         self._start()
-        sent = {"Authorization": "Bearer mine", "Cookie": "JSESSIONID=mine"}
-        # /rest/* outside Jira's context path is not Jira's API.
-        for site, path in ((self.jira, "/browse/X-1"), (self.jira, "/../rest/api/3/issue/X-1"),
-                           (self.jira, "/rest/x/..%2f..%2f..%2frest/api/3/issue/X-1"),
-                           (self.confluence, "/pages/viewpage.action"), (self.confluence, "/api/v1/x")):
-            with self.subTest(path=path):
-                st, echo = site("GET", path, sent)
-                self.assertEqual(st, 200)
-                self.assertNotIn("authorization", echo["headers"])
-                self.assertNotIn("cookie", echo["headers"])
-        # Nor does another site of the same sidecar get one.
-        _, echo = self.glab("GET", "/g/p/-/tree/main")
+        for method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                st, echo = self.secret("TWO", method, "/rest/api/3/issue/X-1",
+                                       {"Authorization": "Basic bWVAZXhhbXBsZS5jb206Y2xhdWRlLWRvY2tlci1zZWNyZXQ6VFdP"})
+                self.assertEqual((st, echo["method"]), (200, method))
+                self.assertEqual(echo["headers"].get("authorization"), "Basic bWVAZXhhbXBsZS5jb206dHdvLXJlYWw=")
+
+    def test_secret_custom_header_is_set_byte_for_byte(self):
+        self._start()
+        st, echo = self.secret("THREE", "GET", "/", {"X-Api-Key": "guess", "Authorization": "Bearer other"})
+        self.assertEqual(st, 200)
+        # No pattern is involved, so $1, ${x}, a backslash and a Caddy
+        # placeholder in the key all arrive as they are.
+        self.assertEqual(echo["headers"].get("x-api-key"), AWKWARD_KEY)
         self.assertNotIn("authorization", echo["headers"])
 
-    def test_atlassian_shared_site_keeps_each_token_on_its_own_paths(self):
-        self._start(atlassian_shared=True)
-        want = {"/rest/api/3/issue/X-1": JIRA_BASIC, "/secure/attachment/1/a": JIRA_BASIC,
-                "/wiki/rest/api/content/1": AWKWARD_TOKEN, "/wiki/api/v2/pages/1": AWKWARD_TOKEN,
-                "/wiki/spaces/X": None, "/gateway/api/graphql": None, "/api/v2/pages/1": None}
-        for path, auth in want.items():
-            with self.subTest(path=path):
-                st, echo = self._site("atlassian.example.test", self.jira_port, "GET", path, {"Authorization": "Bearer x"})
-                self.assertEqual(st, 200)
-                self.assertEqual(echo["headers"].get("authorization"), auth)
-        for path in ("/rest/api/3/group/user", "/wiki/rest/api/space/X/permission"):
-            with self.subTest(path=path):
-                self.assertEqual(self._site("atlassian.example.test", self.jira_port, "POST", path, {})[0], 403)
-
-    def test_atlassian_trace_is_refused_and_never_forwarded(self):
+    def test_secret_headers_stay_on_their_own_host(self):
         self._start()
-        for site, path in ((self.jira, "/rest/api/3/myself"), (self.jira, "/"), (self.confluence, "/rest/api/user/current")):
-            with self.subTest(path=path):
-                st, body = site("TRACE", path)
-                self.assertEqual(st, 405)
-                self.assertIn("TRACE is refused", body)
-                self.assertNotIn("amlyYS1yZWFs", str(body))
+        seen = {n: self.secret(n, "GET", "/")[1]["headers"] for n in ("ONE", "TWO", "THREE")}
+        self.assertEqual(seen["ONE"].get("authorization"), "Bearer one-real")
+        self.assertEqual(seen["TWO"].get("authorization"), "Basic bWVAZXhhbXBsZS5jb206dHdvLXJlYWw=")
+        self.assertNotIn("x-api-key", seen["ONE"])
+        self.assertNotIn("x-api-key", seen["TWO"])
+        self.assertNotIn("authorization", seen["THREE"])
+        # Nor do the other sites of the same sidecar get one.
+        _, echo = self.glab("GET", "/g/p/-/tree/main")
+        self.assertNotIn("authorization", echo["headers"])
+        self.assertNotIn("x-api-key", echo["headers"])
 
-    def test_atlassian_delete_and_method_overrides_are_refused(self):
+    def test_secret_trace_is_refused_and_never_forwarded(self):
         self._start()
-        for site, path in ((self.jira, "/rest/api/3/issue/X-1"), (self.jira, "/rest/api/3/issue/X-1/comment/7"),
-                           (self.confluence, "/rest/api/content/1"), (self.confluence, "/api/v2/pages/1?purge=true")):
-            with self.subTest(path=path):
-                st, body = site("DELETE", path)
-                self.assertEqual(st, 403)
-                self.assertIn("DELETE is blocked", body)
-        st, body = self.jira("POST", "/rest/api/3/issue/X-1?_method=DELETE")
-        self.assertEqual(st, 403)
-        self.assertIn("_method", body)
-        st, echo = self.jira("POST", "/rest/api/3/issue/X-1/comment",
-                             {"X-HTTP-Method-Override": "DELETE", "X-HTTP-Method": "DELETE", "X-Method-Override": "DELETE"})
-        self.assertEqual((st, echo["method"]), (200, "POST"))
-        for h in ("x-http-method-override", "x-http-method", "x-method-override"):
-            self.assertNotIn(h, echo["headers"])
+        # The mock upstream answers TRACE with the headers it got, so a
+        # forwarded TRACE would come back 200 with the real value in the body.
+        for name, real in (("ONE", "one-real"), ("TWO", "dHdvLXJlYWw"), ("THREE", AWKWARD_KEY)):
+            for path in ("/", "/v1/items"):
+                with self.subTest(name=name, path=path):
+                    st, body = self.secret(name, "TRACE", path, {"Authorization": "Bearer claude-docker-secret:ONE"})
+                    self.assertEqual(st, 405)
+                    self.assertIn("TRACE is refused", body)
+                    self.assertNotIn(real, str(body))
 
-    def test_jira_policy_blocks_lasting_grants(self):
+    def test_secret_session_cookie_never_reaches_the_client(self):
         self._start()
-        blocked = ("/rest/pat/latest/tokens", "/rest/webhooks/1.0/webhook", "/rest/api/3/webhook", "/rest/api/2/user",
-                   "/rest/api/3/group/user?groupId=1", "/rest/api/latest/role/1/actors",
-                   "/rest/api/3/project/X/role/10002", "/rest/api/3/permissionscheme", "/rest/api/3/filter/1/permission",
-                   "/rest/applinks/3.0/applicationlink", "/rest/auth/1/session",
-                   "/rest/servicedeskapi/servicedesk/1/customer",
-                   # Spellings a server may route the same way.
-                   "/rest/api/3/%75ser", "/REST/API/3/USER", "/rest//api/3/user/", "/rest/api/3/./user",
-                   "/rest/api;x=1/3/user", "/rest/api/3/user;x=1")
-        for method in ("POST", "PUT", "PATCH"):
-            for path in blocked:
-                with self.subTest(method=method, path=path):
-                    st, body = self.jira(method, path)
-                    self.assertEqual(st, 403, body)
-                    self.assertIn("claude-docker", body)
-        allowed = (("GET", "/rest/api/3/user?accountId=1"), ("GET", "/rest/api/3/webhook"),
-                   ("POST", "/rest/api/3/issue"), ("POST", "/rest/api/3/search/jql"), ("PUT", "/rest/api/3/issue/X-1"),
-                   ("POST", "/rest/api/3/issue/X-1/transitions"), ("POST", "/rest/api/3/issue/X-1/attachments"),
-                   ("PUT", "/rest/api/3/project/X"), ("POST", "/rest/api/3/userstory"),
-                   ("GET", "/rest/api/3/issue/X-1;x=1"))
-        for method, path in allowed:
-            with self.subTest(method=method, path=path):
-                st, echo = self.jira(method, path)
-                self.assertEqual((st, echo["method"]), (200, method))
-                self.assertEqual(echo["headers"].get("authorization"), JIRA_BASIC)
-
-    def test_confluence_policy_blocks_lasting_grants(self):
-        self._start()
-        blocked = ("/rest/pat/latest/tokens", "/rest/api/user/watch/content/1", "/rest/api/group/x/member",
-                   "/rest/api/admin/user", "/rest/api/webhooks", "/rest/api/space/X/permission",
-                   "/rest/api/content/1/restriction/byOperation/read/user", "/api/v2/admin-key",
-                   "/api/v2/spaces/1/role-assignments", "/rest/api/%73pace/X/permissions")
-        for method in ("POST", "PUT", "PATCH"):
-            for path in blocked:
-                with self.subTest(method=method, path=path):
-                    st, body = self.confluence(method, path)
-                    self.assertEqual(st, 403, body)
-                    self.assertIn("claude-docker confluence-proxy policy", body)
-        for method, path in (("GET", "/rest/api/space/X/permission"), ("POST", "/rest/api/content"),
-                             ("PUT", "/rest/api/content/1"), ("POST", "/api/v2/pages"), ("PUT", "/api/v2/pages/1"),
-                             ("POST", "/rest/api/content/1/child/attachment"), ("POST", "/api/v2/spaces")):
-            with self.subTest(method=method, path=path):
-                st, echo = self.confluence(method, path)
-                self.assertEqual((st, echo["method"]), (200, method))
-                self.assertEqual(echo["headers"].get("authorization"), AWKWARD_TOKEN)
-
-    def test_atlassian_session_cookie_never_reaches_the_client(self):
-        self._start()
-        for site, path in ((self.jira, "/rest/api/3/myself"), (self.confluence, "/rest/api/user/current"),
-                           (self.jira, "/login.jsp")):
-            with self.subTest(path=path):
-                self.assertEqual(site("GET", path)[0], 200)
+        for name in ("ONE", "TWO", "THREE"):
+            with self.subTest(name=name):
+                self.assertEqual(self.secret(name, "GET", "/v1/items")[0], 200)
                 self.assertNotIn("set-cookie", self.last_headers)
-        # The mock does send one: another site passes it on.
+        # The mock does send one: a site without the rule passes it on.
         self.glab("GET", "/api/v4/user")
         self.assertIn("set-cookie", self.last_headers)
 
-    def test_atlassian_audit_log_has_requests_but_no_secrets(self):
+    def test_secret_audit_log_has_requests_but_no_secrets(self):
         self._start()
-        self.assertEqual(self.jira("GET", "/rest/api/3/myself", {"Authorization": "Bearer client-sent"})[0], 200)
-        self.assertEqual(self.confluence("POST", "/rest/api/content", {"Cookie": "JSESSIONID=client-sent"})[0], 200)
-        self.assertEqual(self.jira("DELETE", "/rest/api/3/issue/X-1")[0], 403)
-        log, entries = self.audit_log(lambda e: e["request"]["uri"] == "/jira/rest/api/3/issue/X-1" and e["status"] == 403)
-        self.assertTrue(any(e["request"]["uri"] == "/jira/rest/api/3/myself" and e["status"] == 200 for e in entries))
-        self.assertTrue(any(e["request"]["uri"] == "/rest/api/content" and e["request"]["method"] == "POST" for e in entries))
-        self.assertTrue(all("headers" not in e["request"] for e in entries if e["request"]["host"].startswith("atlassian.")))
-        for secret in ("amlyYS1yZWFs", AWKWARD_TOKEN, "client-sent"):
+        self.assertEqual(self.secret("ONE", "GET", "/v1/items", {"Authorization": "Bearer claude-docker-secret:ONE"})[0], 200)
+        self.assertEqual(self.secret("THREE", "POST", "/v1/items", {"X-Api-Key": "client-sent"})[0], 200)
+        log, entries = self.audit_log(lambda e: e["request"]["host"].startswith("three.example.test")
+                                      and e["request"]["method"] == "POST" and e["status"] == 200)
+        self.assertTrue(any(e["request"]["host"].startswith("one.example.test") and e["request"]["uri"] == "/v1/items"
+                            for e in entries))
+        self.assertTrue(all("headers" not in e["request"] for e in entries))
+        for secret in ("one-real", "dHdvLXJlYWw", AWKWARD_KEY, "client-sent", "claude-docker-secret"):
             self.assertNotIn(secret, log)
 
     # -- api --

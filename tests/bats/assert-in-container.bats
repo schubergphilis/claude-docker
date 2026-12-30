@@ -468,27 +468,27 @@ write_mounts() {
   [[ "$output" == *"FAIL: optin-api-proxy"* ]]
 }
 
-# --- check_jira --------------------------------------------------------------
+# --- check_secrets -----------------------------------------------------------
 
-@test "check_jira: placeholder, URL and the sidecar's 405 pass" {
+@test "check_secrets: the placeholder and the sidecar's 405 pass" {
   curl() { printf 405; }
-  EXPECT_OPTINS=az,jira JIRA_URL=https://jira.example.com JIRA_API_TOKEN=claude-docker-proxy run check_jira
-  [[ "$output" == *"PASS: optin-jira-proxy"* ]]
-  [[ "$output" == *"PASS: optin-jira-site"* ]]
+  EXPECT_OPTINS=az,secrets SMOKE_SECRET_KEY=claude-docker-secret:SMOKE run check_secrets
+  [[ "$output" == *"PASS: optin-secrets-proxy"* ]]
+  [[ "$output" == *"PASS: optin-secrets-site"* ]]
 }
 
-@test "check_jira: the real token or an unreachable sidecar fails" {
+@test "check_secrets: the real key or an unreachable sidecar fails" {
   curl() { printf 000; return 6; }
-  EXPECT_OPTINS=jira JIRA_URL=https://jira.example.com JIRA_API_TOKEN=SMOKE-SENTINEL-JIRA run check_jira
-  [[ "$output" == *"FAIL: optin-jira-proxy"* ]]
-  [[ "$output" == *"FAIL: optin-jira-site: TRACE on the Jira host got HTTP 000"* ]]
+  EXPECT_OPTINS=secrets SMOKE_SECRET_KEY=SMOKE-SENTINEL-SECRETS run check_secrets
+  [[ "$output" == *"FAIL: optin-secrets-proxy"* ]]
+  [[ "$output" == *"FAIL: optin-secrets-site: TRACE on the secret host got HTTP 000"* ]]
 }
 
-@test "check_jira: a JIRA variable without the opt-in is a leak" {
-  EXPECT_OPTINS=glab run check_jira
-  [[ "$output" == *"PASS: leak-jira"* ]]
-  EXPECT_OPTINS=glab JIRA_EMAIL=me@example.com run check_jira
-  [[ "$output" == *"FAIL: leak-jira"* ]]
+@test "check_secrets: a secret variable without the opt-in is a leak" {
+  EXPECT_OPTINS=glab run check_secrets
+  [[ "$output" == *"PASS: leak-secrets"* ]]
+  EXPECT_OPTINS=glab SMOKE_SECRET_KEY=x run check_secrets
+  [[ "$output" == *"FAIL: leak-secrets"* ]]
 }
 
 # --- check_settings ----------------------------------------------------------
@@ -674,7 +674,7 @@ stub_checks() {
   check_credentials() { pass c6; }
   check_aws_state_masking() { pass c7; }
   check_api() { pass c8; }
-  check_jira() { pass c8b; }
+  check_secrets() { pass c8b; }
   check_mask_set() { pass c9; }
 }
 

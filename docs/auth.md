@@ -20,8 +20,7 @@ Credentials are opt-in per run — the [Credential opt-in](#credential-opt-in) t
 | `--registry` | Surface host-native private package-registry config so in-container `uv` / `pnpm` / pip installs resolve against your private feed (CodeArtifact, Artifactory, Nexus, …) instead of public npm/PyPI. Read-only mounts of `~/.npmrc` / `uv.toml` / `pip.conf` plus `UV_INDEX_*` / `npm_config_registry` / `PIP_*` env when set. `~/.netrc` is intentionally **not** mounted (too broad). Runtime-only; the build is unaffected. **Whole-file mounts** — see [Private package registries](#private-package-registries) for the full channel list and the scoping caution. |
 | `--api` | Claude Code talks to your LLM gateway (LiteLLM, enterprise proxy) instead of the in-container OAuth login. `ANTHROPIC_BASE_URL` and the `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` credential go to the per-session **auth proxy sidecar**; the agent container gets a sidecar base URL and placeholders. `ANTHROPIC_CUSTOM_HEADERS` / `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` / `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` / `CLAUDE_CODE_MAX_CONTEXT_TOKENS` are forwarded by name when set. Optional private CA via `CLAUDE_DOCKER_API_CA`. Bedrock/Vertex are not covered yet. See [Custom model endpoint](#custom-model-endpoint). |
 | `--api-direct` | Same as `--api`, but forwards the base URL and credential into the agent container too — no sidecar. Mutually exclusive with `--api`. |
-| `--jira` | Jira Cloud or Data Center, for scripts and tools in the session that call its REST API. `JIRA_URL` names the site; `JIRA_API_TOKEN` goes to the per-session **auth proxy sidecar**, which sets it on Jira's REST paths, and the agent container gets a placeholder. `JIRA_EMAIL` selects Basic auth (Cloud); without it the token is sent as a Bearer (Data Center). Default policy: no `DELETE`, and none of the calls known to leave access behind. See [Jira and Confluence](#jira-and-confluence---jira---confluence). |
-| `--confluence` | The same for Confluence, with `CONFLUENCE_URL`, `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL`. |
+| `--secrets` | API keys for hosts you name: each `CLAUDE_DOCKER_SECRET_<NAME>='<host>[:port] <scheme> <spec>'` variable on the host binds one key to one `https` host. The key goes to the per-session **auth proxy sidecar**, which sets the real `Authorization` (Bearer or Basic) or custom header on every request to that host; the agent container gets the placeholder `claude-docker-secret:<NAME>`. Without the flag the variables are ignored. See [Secret sites](#secret-sites---secrets). |
 | `--egress-lock` | With `--api` or `--api-direct`: **lock model traffic** to the `ANTHROPIC_BASE_URL` endpoint and log the connections that go through its proxy; see [API egress lock](#api-egress-lock). |
 | `--egress-allowlist[=FILE]` | With `--egress-lock`: **refuse every host** except the model endpoint and the hosts in one allowlist file; see [Egress allowlist](#egress-allowlist). |
 
@@ -321,86 +320,75 @@ claude-docker --az ~/repo
 
 Under `--az`, `CLAUDE_DOCKER_AZ_CA` (PEM) is mounted read-only and installed into the container's system trust store by the entrypoint, before privilege drop, so `az` **and** `git` / `curl` to the server trust it. The host path itself is not forwarded; inside the container the `az` wrapper points `REQUESTS_CA_BUNDLE` at the system bundle (Mozilla roots plus your CA). A set path that isn't a file is a startup error. Ignored without `--az`. A host `REQUESTS_CA_BUNDLE` is deliberately not used: it is often set for other reasons, and this CA is trusted for **every** TLS connection in the container (git, npm, uv, curl), not only the server. Prefer a PEM with just the server's CA over a full bundle.
 
-## Jira and Confluence (`--jira`, `--confluence`)
+## Secret sites (`--secrets`)
 
-`--jira` and `--confluence` let the session work with your tickets and pages: read an issue, add a comment, move it along, read or update a page. The image ships no Jira or Confluence client; the agent calls the REST API with `curl` or a script. The token goes to the session's [auth proxy sidecar](#github-auth-proxy) and stays there. The agent container gets a placeholder.
+`--secrets` is for an API key that belongs to none of the built-in providers: a script in the session that reads tickets from an issue tracker, say, or an MCP server that takes a static token. It is one mechanism for any service, with no flag per product ([Vision and scope](vision-and-scope.md#principles)). The key goes to the session's [auth proxy sidecar](#github-auth-proxy) and stays there. You name the host it belongs to, and the sidecar adds the key to every request for that host. The agent container gets a placeholder.
 
-Each flag reads three variables from the host environment:
+One environment variable per key, set on the host:
 
-| Variable | What it holds |
+```
+CLAUDE_DOCKER_SECRET_<NAME>='<host>[:port] <scheme> <spec>'
+```
+
+`NAME` is letters `A-Z`, digits and `_`. The value names variables, never the key itself, so it is safe in a shell profile or an env file:
+
+| Scheme | The sidecar sends |
 | --- | --- |
-| `JIRA_URL` / `CONFLUENCE_URL` | The `https` base URL of the site, with an optional port and path. Atlassian Cloud: `https://<site>.atlassian.net` for Jira and `https://<site>.atlassian.net/wiki` for Confluence. |
-| `JIRA_API_TOKEN` / `CONFLUENCE_API_TOKEN` | The API token (Cloud) or personal access token (Data Center). |
-| `JIRA_EMAIL` / `CONFLUENCE_EMAIL` | The account the token belongs to. Set: the sidecar sends `Basic email:token`, as Cloud expects. Unset: `Bearer token`, as Data Center expects. |
+| `bearer <VAR>` | `Authorization: Bearer $VAR` |
+| `basic <USERVAR>:<VAR>` | `Authorization: Basic base64($USERVAR:$VAR)` |
+| `header=<Header-Name> <VAR>` | `<Header-Name>: $VAR` |
 
-Without its flag a product's variables are ignored, and one flag never reads the other product's variables. On Cloud the same token works for both, so set it twice when you use both flags. The variables are read from the host environment only, never from a workspace, so a session can't point the token at a host of its choosing.
+Without `--secrets` these variables are ignored. They are read from the host environment only, never from a workspace, so a session can't bind a key to a host of its choosing.
 
-### Example: Atlassian Cloud
+### Example: Jira Cloud with a scoped API token
 
 ```bash
-export JIRA_URL=https://<site>.atlassian.net
 export JIRA_EMAIL=me@example.com
 export JIRA_API_TOKEN="op://<vault>/<item>/credential"
-export CONFLUENCE_URL=https://<site>.atlassian.net/wiki
-export CONFLUENCE_EMAIL="$JIRA_EMAIL"
-export CONFLUENCE_API_TOKEN="$JIRA_API_TOKEN"
-op run --no-masking -- claude-docker --jira --confluence ~/repo
+export CLAUDE_DOCKER_SECRET_JIRA='api.atlassian.com basic JIRA_EMAIL:JIRA_API_TOKEN'
+op run --no-masking -- claude-docker --secrets ~/repo
 ```
 
-`op run` swaps the reference for the token on the host before `claude-docker` starts, as in [`ANTHROPIC_AUTH_TOKEN` from 1Password](#anthropic_auth_token-from-1password). In the session the URL and email variables hold what you set, and the token variables hold `claude-docker-proxy`. A script sends the request the way Atlassian's documentation says, and the sidecar replaces the `Authorization` header on the way out:
+`op run` swaps the reference for the token on the host before `claude-docker` starts, as in [`ANTHROPIC_AUTH_TOKEN` from 1Password](#anthropic_auth_token-from-1password). In the session, `JIRA_API_TOKEN` is `claude-docker-secret:JIRA` and `JIRA_EMAIL` is your address. A script sends the request the way Jira's documentation says, and the sidecar replaces the `Authorization` header on the way out:
 
 ```bash
-curl -s -u "$JIRA_EMAIL:$JIRA_API_TOKEN" "$JIRA_URL/rest/api/3/issue/<issue-key>"
-curl -s -u "$CONFLUENCE_EMAIL:$CONFLUENCE_API_TOKEN" "$CONFLUENCE_URL/api/v2/pages/<page-id>"
+curl -s -u "$JIRA_EMAIL:$JIRA_API_TOKEN" \
+  "https://api.atlassian.com/ex/jira/<cloud-id>/rest/api/3/issue/<issue-key>"
 ```
 
-A scoped Atlassian API token works only through `api.atlassian.com`: set `JIRA_URL=https://api.atlassian.com/ex/jira/<cloud-id>` and `CONFLUENCE_URL=https://api.atlassian.com/ex/confluence/<cloud-id>/wiki`. The cloud ID is in `https://<site>.atlassian.net/_edge/tenant_info`.
-
-On Data Center, leave the email variable unset and put a personal access token in the token variable: `JIRA_URL=https://jira.example.com`, or `https://example.com/jira` with a context path.
+A scoped Atlassian API token works only on `api.atlassian.com/ex/jira/<cloud-id>`, not on `<site>.atlassian.net`. The cloud ID is in `https://<site>.atlassian.net/_edge/tenant_info`.
 
 ### What happens
 
-- **The site's host resolves to the sidecar** in the agent container (`--add-host`), and the sidecar answers for it with a certificate from the session CA, the one `--gh` and `--glab` use. It forwards to the real site over `https`. Jira and Confluence on one host, as on Cloud, share one sidecar site.
-- **The token is set on the product's own paths only.** Under the base URL that is `/rest/` and `/secure/attachment/` for Jira, and `/rest/`, `/api/v2/` and `/download/` for Confluence. Any other path on the host is forwarded without a credential. So `--jira` alone doesn't open Confluence under `/wiki`, although on Cloud the same token would.
-- **The whole header is replaced.** The sidecar removes the `Authorization` and `Cookie` headers the client sent, then sets `Authorization` to the real value. A request that carries no credential gets the header too.
-- **In the agent container** the token variable holds `claude-docker-proxy`, so a script that checks the variable is set keeps working. The real token is passed to the sidecar as an environment variable by name; it is never on a `docker run` command line or in a file.
-- **Session cookies stay out.** The sidecar drops `Set-Cookie` from every answer. A Data Center server sets a session cookie on an authenticated call, and that cookie would work without the proxy.
+- **One site per secret host.** The host resolves to the sidecar in the agent container (`--add-host`), and the sidecar answers for it with a certificate from the session CA, the one `--gh` and `--glab` use. It forwards to `https://<host>[:port]`. Other hostnames resolve normally and never see the key.
+- **The whole header is replaced.** On every request to the host the sidecar removes any `Authorization` header and any header of the configured name the client sent, then sets the configured header to the real value. Nothing is substituted inside a header, so no character in the key needs escaping, and Basic auth works. A request that carries no credential at all gets the header too.
+- **A key goes to its own host only.** One host takes one secret, whatever the port.
+- **In the agent container** `VAR` holds `claude-docker-secret:<NAME>`, so a script that checks the variable is set keeps working. A basic `USERVAR` is not a secret (an email address, a user name) and is forwarded as it is. The real key is passed to the sidecar as an environment variable by name; it is never on a `docker run` command line or in a file.
 - **Audit log** entries carry the host, method, path and status. Request headers are left out entirely. View it with `docker logs <sidecar-name>`; the name is printed at startup.
-
-### Default policy
-
-The sidecar refuses these requests itself, with a message that says why. Nothing reaches the site.
-
-- **`DELETE`**, on every path: 403. Jira deletes an issue for good. Delete things yourself, outside the session.
-- **`TRACE`**: 405. A server that answers `TRACE` sends the request back, credential included.
-- **Method overrides.** The `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override` headers are dropped, and a request with a `_method` query parameter is refused, so a `POST` can't be turned into a `DELETE`.
-- **Writes that leave access or a data feed behind** once the session ends (`POST`, `PUT`, `PATCH`):
-  - Jira: personal access tokens, webhooks, application links and OAuth, users and groups, group members, project roles and their members, permission and issue security schemes, global settings, a filter's shares and owner, service desk customers and organizations.
-  - Confluence: personal access tokens, webhooks, application links and OAuth, users and groups, the admin API, space permissions and role assignments, content restrictions, the admin key.
-- **A write with `;` in its path.** Some servers drop a `;parameter` before routing, which would hide a blocked call.
-
-Reads are not filtered: the session can read whatever the token can.
-
-The policy is best effort. The list covers known REST routes, it was written from Atlassian's API documentation and has not been run against every Jira and Confluence version, and it can't see inside a request body. The token's own permissions are the real limit: use an account, and on Cloud a scoped token, that can do only what the session needs. The policy is fixed; there is no snippet to extend it, as `--gh` and `--glab` have.
+- **`TRACE` is refused** with 405, before the header is set. A server that answers `TRACE` sends the request back, key included.
+- **`Set-Cookie` is dropped** from every answer. Some servers answer an authenticated call with a session cookie, and that cookie would work without the proxy.
+- **No policy on what a request may do.** Unlike `--gh` and `--glab`, the sidecar knows nothing about the API behind the host, so it forwards every other method and every path. Scope the key itself to what the session needs.
 
 ### Startup checks
 
-The session refuses to start, before any container exists, when under `--jira` (and likewise under `--confluence`):
+The session refuses to start, before any container exists, when a `CLAUDE_DOCKER_SECRET_<NAME>` variable:
 
-- `JIRA_URL` is unset, is not an `https://` URL, or carries a user, a query or a fragment;
-- its path has characters other than letters, digits, `_` and `-` between the slashes;
-- its host is an IP address, `localhost`, a model provider's host, or a host that `--gh`, `--glab` or `--api` already proxies;
-- its port is 80, or 8080 while `--api` is active;
-- `JIRA_API_TOKEN` is unset or empty (so a failed `op read` stops here), or `JIRA_EMAIL` contains `:`;
-- `JIRA_URL` and `CONFLUENCE_URL` are the same host, port and path.
+- has a name with anything but `A-Z`, digits and `_`, or a value that isn't three fields;
+- uses a scheme other than `bearer`, `basic` and `header=<Header-Name>`;
+- names a variable that is unset or empty (so a failed `op read` stops here), or a basic user whose value contains `:`;
+- names an `http://` URL, any other URL, an IP address, `localhost`, or a model provider's host instead of `<host>[:port]`;
+- names a host that `--gh`, `--glab` or `--api` already proxies, or that another secret has;
+- uses port 80, the plain HTTP port, or port 8080 while `--api` is active;
+- names a basic user variable that holds a secret's key, or a key variable that another flag forwards into the session (`NPM_TOKEN` under `--registry`, for example).
 
-The message names the variable and the rule it breaks. It never prints the token, also when the token was pasted into the URL.
+The message names the variable and the rule it breaks, not the value: if the key itself was written where a variable name belongs, it isn't printed. `--secrets` with no `CLAUDE_DOCKER_SECRET_<NAME>` variable set prints a warning and starts.
 
-Under [`--egress-allowlist`](#egress-allowlist) the Jira and Confluence hosts must be covered by an entry, like the `--glab` host.
+Under [`--egress-allowlist`](#egress-allowlist) every secret host must be covered by an entry, like the `--glab` host.
 
 ### Limitations
 
-- **REST with a token in the `Authorization` header only.** OAuth 2.0 (3LO) apps, the Atlassian remote MCP server and browser sign-in are not covered.
+- **No cookies.** An API that needs the cookie it sets doesn't work through a secret site, since `Set-Cookie` is dropped.
+- **The key must travel in one request header.** A key in the query string or the request body, a signed request (AWS SigV4, HMAC), and a non-HTTP protocol are out of reach. So is an OAuth client secret that is exchanged for a token; [#290](https://github.com/schubergphilis/claude-docker/issues/290) tracks that route.
 - **The client must trust the session CA.** The CA is in the container's system trust store, so `curl`, `git`, Node and `uv` work as they are. Python `requests` and `httpx` use their own bundle and fail with a certificate error until you point them at the system one:
 
   ```bash
@@ -408,10 +396,11 @@ Under [`--egress-allowlist`](#egress-allowlist) the Jira and Confluence hosts mu
   export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt        # httpx
   ```
 
-- **The session can use the token while it runs.** The token itself can't be read or taken out of the session, but a session that was misled can read and write through the sidecar, within the policy, until it ends. See the [threat model](security.md#threat-model).
-- **The site needs a public certificate.** A Data Center server with a certificate from a private CA is not supported yet, and neither is plain `http://` or an IP address.
-- **The token is read once, at launch.** Start a new session after rotating it.
-- **Other API keys are not covered.** A key for a host of your choosing was considered and left out, because the sidecar would know nothing about the API behind it and could apply no policy. [#290](https://github.com/schubergphilis/claude-docker/issues/290) tracks credentials for other services.
+  A client that pins the service's certificate can't be proxied at all.
+- **The session can use the key while it runs.** The sidecar never hands the key to the session, but a session that was misled can call the API through the sidecar until it ends. See the [threat model](security.md#threat-model).
+- **An endpoint that echoes request headers** on the secret host hands the key back to whoever calls it. Bind a key to the API's own host, not to a host that also serves a debugging or echo endpoint.
+- **A host is a hostname the sidecar reaches over `https` with a public certificate.** Plain `http://`, an IP address and a certificate from a private CA are not supported.
+- **The key is read once, at launch.** Start a new session after rotating it.
 
 ## API egress lock
 
@@ -498,11 +487,11 @@ op run --env-file team-eu.env --no-masking -- claude-docker --api --egress-lock 
 - IP addresses in any form (`10.0.0.5`, `10.5`, `167772165`, `0x7f000001`): list hosts by name. An `ANTHROPIC_BASE_URL` that is an IPv4 address still works;
 - the model providers' hosts (`anthropic.com`, `claude.ai`, `claude.com` and their subdomains), which the lock refuses anyway.
 
-**Ports.** Every listed name is reachable on 80 and 443, with `CONNECT` only to 443. An entry with `:port` adds that port for the names it covers; it doesn't replace 80/443. The endpoint keeps its own port, `claude-docker-api-proxy` 8080, and a `--glab`, `--jira` or `--confluence` host its own port. Nothing else.
+**Ports.** Every listed name is reachable on 80 and 443, with `CONNECT` only to 443. An entry with `:port` adds that port for the names it covers; it doesn't replace 80/443. The endpoint keeps its own port, `claude-docker-api-proxy` 8080, and a `--glab` host or a `--secrets` host its own port. Nothing else.
 
 **Nothing is implied.** Credential flags (`--gh`, `--gh-direct`, `--glab`, `--glab-direct`, `--tfe`, `--az`, `--aws`, `--registry`) add no hosts: list what each needs, or its traffic is refused and the end-of-session summary names the host. For example, `--tfe` needs `app.terraform.io`; `--registry` needs your feed's host; GitHub needs `github.com`, `api.github.com` and `uploads.github.com`, plus `codeload.github.com` and `objects.githubusercontent.com` for archives and release assets (`.github.com` covers the first four).
 
-**`--gh` and `--glab` with a token** run the [auth-proxy sidecar](#github-auth-proxy), which the agent can reach without squid and which forwards to its upstream regardless of the list. So under `--egress-allowlist` the session refuses to start unless `github.com`, `api.github.com` and `uploads.github.com` (for `--gh`) or the GitLab host (for `--glab`) are covered by an entry, exact or `.suffix`, and it refuses `CLAUDE_DOCKER_GH_UPSTREAM` / `CLAUDE_DOCKER_GLAB_UPSTREAM`. Without a token there is no sidecar, and their traffic goes through squid like any other. The same holds for `--jira` and `--confluence`: their hosts must be covered by an entry.
+**`--gh` and `--glab` with a token** run the [auth-proxy sidecar](#github-auth-proxy), which the agent can reach without squid and which forwards to its upstream regardless of the list. So under `--egress-allowlist` the session refuses to start unless `github.com`, `api.github.com` and `uploads.github.com` (for `--gh`) or the GitLab host (for `--glab`) are covered by an entry, exact or `.suffix`, and it refuses `CLAUDE_DOCKER_GH_UPSTREAM` / `CLAUDE_DOCKER_GLAB_UPSTREAM`. Without a token there is no sidecar, and their traffic goes through squid like any other. The same holds for `--secrets`: every secret host must be covered by an entry.
 
 **Who can change the list.** Only the host. The file must lie outside every workspace the session mounts, read-only ones included: `run.sh` resolves its symlinks and its directory's, and those of each workspace, before comparing. The same goes for `CLAUDE_DOCKER_GH_POLICY` / `CLAUDE_DOCKER_GLAB_POLICY` snippets. The file is read once into memory, so the bytes checked, hashed and used are the same; NUL and other control bytes (except tab, CR, LF) are refused, and so is a symlink chain longer than 40 links. Keep the file, and any env file that names it, outside every workspace, and don't run an allowlist session on `$HOME`: a session that can write them can widen the list of the next session. A hard link into a workspace can't be detected by path.
 
