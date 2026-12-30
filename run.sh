@@ -735,7 +735,7 @@ secret_var_names() {
 # before runtime detection: a bad value aborts with nothing to undo. A host
 # --glab proxies is known only after token discovery (check_secret_session).
 parse_secret_sites() {
-  local var name f host port scheme header keyvar uservar p i j n
+  local var name f host port scheme header keyvar uservar i j n
   local ident='^[A-Za-z_][A-Za-z0-9_]*$'
   local want="it must be '<host>[:port] <scheme> <spec>', with bearer VAR, basic USERVAR:VAR or header=Header-Name VAR, where VAR names the variable that holds the key"
   SECRET_NAMES=() SECRET_HOSTS=() SECRET_PORTS=() SECRET_SCHEMES=() SECRET_HEADERS=() SECRET_VARS=() SECRET_USERVARS=()

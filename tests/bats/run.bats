@@ -4893,8 +4893,9 @@ secrets_setup() {
   rules=$(rules_of "$output")
   [ "$(rule_at "$rules" "allow egress_auth_proxy_secret_1 egress_auth_proxy_secret_1_port")" -gt "$(rule_at "$rules" "deny egress_model_providers")" ]
   [ "$(rule_at "$rules" "allow egress_auth_proxy_secret_1 egress_auth_proxy_secret_1_port")" -lt "$(rule_at "$rules" "deny !egress_ports")" ]
-  run ! grep -q '^acl egress_allowed_names dstdomain -n acme.example.com$' <<<"$output"
+  # Saved first: the run below replaces $output.
   save_for_harness allowlist-secrets "$output"
+  run ! grep -q '^acl egress_allowed_names dstdomain -n acme.example.com$' <<<"$output"
 }
 
 @test "start_egress_sidecar: squid resolves the secret hosts to the auth sidecar" {
