@@ -462,6 +462,9 @@ relax_git_stat() {
     || printf 'entrypoint: WARN could not set core.checkStat=minimal for git\n' >&2
 }
 
+# Whether stderr is a terminal. A function so the tests can stand in for it.
+stderr_tty() { [ -t 2 ]; }
+
 # Say which image this is (#337), from the file the Dockerfile writes. On a
 # terminal the banner carries it; CLAUDE_DOCKER_NO_BANNER (the user's, or set
 # by run.sh when the host side is redirected) leaves the plain line. Never
@@ -478,8 +481,8 @@ print_version() {
     done < "$BUILD_INFO"
   fi
   version=${version:-unknown}
-  if [ -t 2 ] && [ -z "${CLAUDE_DOCKER_NO_BANNER:-}" ]; then
-    print_banner "$version${revision:+ ($revision)}" "${built:-unknown}" >&2
+  if stderr_tty && [ -z "${CLAUDE_DOCKER_NO_BANNER:-}" ]; then
+    print_banner "$version" "$revision" "${built:-unknown}" >&2
     return 0
   fi
   details=$revision
@@ -488,15 +491,16 @@ print_version() {
 }
 
 # The logo in ASCII, with the text to its right. At most 80 columns: the art is
-# padded to 40, which leaves 32 for a value behind its 8-column label.
+# padded to 40, which leaves 32 for a value behind its 8-column label. A long
+# version is clipped; the commit behind it stays whole.
 print_banner() {
-  local i=0 line text
+  local i=0 line text rev=${2:+ ($2)}
   while IFS= read -r line; do
     case $i in
       2) text="claude-docker" ;;
       3) text="Hardened container for Claude Code" ;;
-      5) printf -v text 'image   %.32s' "$1" ;;
-      6) printf -v text 'built   %.32s' "$2" ;;
+      5) printf -v text 'image   %.*s%s' "$((32 - ${#rev}))" "$1" "$rev" ;;
+      6) printf -v text 'built   %.32s' "$3" ;;
       *) text="" ;;
     esac
     if [ -n "$text" ]; then
@@ -527,6 +531,7 @@ ART
 main() {
   set -euo pipefail
   local uid="${HOST_UID:-0}" gid="${HOST_GID:-0}"
+  print_version || true
   # Explicit || return on every step: set -e is ignored when main runs in
   # an ||/if context or under bats `run`, and a failed step must not
   # fall through to the exec.
@@ -563,6 +568,5 @@ main() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-  print_version
   main "$@"
 fi

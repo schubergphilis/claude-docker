@@ -2046,6 +2046,10 @@ worktree_common_dir() {
   printf '%s\n' "$common"
 }
 
+# Whether the user sees this session's output on a terminal. A function so the
+# tests can stand in for it.
+host_tty() { [ -t 1 ] && [ -t 2 ]; }
+
 # Whether the user can be asked a question. A function so the tests can stand
 # in for a terminal.
 can_ask() { [ -t 0 ] && [ -t 2 ]; }
@@ -4587,7 +4591,7 @@ run_container() {
   [ -z "$dests" ] || opts+=(-e "CLAUDE_DOCKER_MOUNTS=$dests")
   # The container's stderr is the -t terminal even when the host redirects, so
   # only this side can tell the entrypoint to leave its banner out.
-  if [ -n "${CLAUDE_DOCKER_NO_BANNER:-}" ] || [ ! -t 1 ] || [ ! -t 2 ]; then
+  if [ -n "${CLAUDE_DOCKER_NO_BANNER:-}" ] || ! host_tty; then
     ENV_ARGS+=(-e CLAUDE_DOCKER_NO_BANNER=1)
   fi
   "$RUNTIME" run --rm -it --init \

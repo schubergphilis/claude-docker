@@ -20,7 +20,8 @@ setup() {
     CLAUDE_DOCKER_ADD_HOSTS CLAUDE_DOCKER_TMUX CLAUDE_DOCKER_TEST_ENTRY CLAUDE_DOCKER_FLAGS \
     ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_DOCKER_GLAB_UPSTREAM XDG_STATE_HOME \
     CLAUDE_DOCKER_EGRESS_PROXY_IMAGE CLAUDE_DOCKER_EGRESS_ALLOWLIST CLAUDE_DOCKER_GH_UPSTREAM \
-    CLAUDE_DOCKER_HOST_PATHS CLAUDE_DOCKER_ALLOW_SHARED_SESSION CLAUDE_DOCKER_WORKTREE_GITDIR
+    CLAUDE_DOCKER_HOST_PATHS CLAUDE_DOCKER_ALLOW_SHARED_SESSION CLAUDE_DOCKER_WORKTREE_GITDIR \
+    CLAUDE_DOCKER_NO_BANNER
   # Computed when run.sh was sourced, before HOME moved above.
   EGRESS_LOG_DIR="$HOME/.local/state/claude-docker/egress"
   RUNTIME=docker
@@ -4947,7 +4948,14 @@ secrets_setup() {
          | awk '{print $2 ".conf"}' | sort -u)
 }
 
-@test "run_container: without a host terminal the banner is turned off" {
+@test "run_container: on a host terminal the banner stays on" {
+  host_tty() { return 0; }
   run_container
+  run ! grep -q -- "CLAUDE_DOCKER_NO_BANNER" "$CALLS"
+}
+
+@test "run_container: the user's CLAUDE_DOCKER_NO_BANNER is passed on as 1" {
+  host_tty() { return 0; }
+  CLAUDE_DOCKER_NO_BANNER=yes run_container
   grep -q -- "-e CLAUDE_DOCKER_NO_BANNER=1 " "$CALLS"
 }
