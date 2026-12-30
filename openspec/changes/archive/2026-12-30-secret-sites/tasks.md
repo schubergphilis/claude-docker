@@ -9,7 +9,7 @@
 - [x] 2.1 `stage_secret_proxy_site`: one site file per secret from a constant template
 - [x] 2.2 `start_auth_sidecar`: header values by bare name, `--add-host`, placeholders, the forwarded `USERVAR`, the session CA
 - [x] 2.3 `sidecar_name` covers the secret hosts, so `CLAUDE_DOCKER_ADD_HOSTS` entries for them stay off the agent container
-- [x] 2.4 The site answers `TRACE` with 405 before the header is set, and drops `Set-Cookie` from every answer
+- [x] 2.4 The site answers `TRACE` with 405 before the header is set, and drops `Set-Cookie` from the headers of the final response
 - [x] 2.5 `parse_secret_sites` refuses port 80
 - [x] 2.6 The sidecar's global log drops request headers
 - [x] 2.7 Variable names come from `env`, so a name that is no shell identifier is refused; a token variable of `--gh`, `--glab` or `--api` is refused as the Basic user
