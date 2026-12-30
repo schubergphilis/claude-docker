@@ -16,7 +16,7 @@ It follows two principles of `docs/vision-and-scope.md`: keep credentials out of
 - **One TLS site per secret host in the session's sidecar** (`tls internal`, the session CA `--gh` and `--glab` use). The site removes the `Authorization` header and the configured header the client sent, sets the real header on every request, and forwards to `https://<host>`. The host resolves to the sidecar in the agent container through `--add-host`.
 - **The whole header is replaced, per host.** #290 proposed substituting a placeholder inside credential headers. Replacing the header instead makes Basic auth work, and a `$` in the key is safe because no regular expression is involved.
 - **In the agent container** `VAR` is the placeholder `claude-docker-secret:<NAME>`. A basic `USERVAR` is not a secret (an email address, say) and is forwarded by name.
-- **The site does not send the credential back.** `TRACE` gets 405 before the header is set, and `Set-Cookie` is dropped from the headers of the final response. A `Set-Cookie` in a `101` or `103` answer or in a trailer still gets through.
+- **The site does not send the credential back.** `TRACE` gets 405 before the header is set, as does `TRACK`, in any letter case, and `Set-Cookie` is dropped from the headers of the final response. A `Set-Cookie` in a `101` or `103` answer or in a trailer still gets through.
 - **Fail-closed startup.** A bad name or syntax, an unknown scheme, an unset or empty variable, an `http://` URL or an IP address as host, a host another proxied service or secret already has, port 80, and port 8080 next to `--api` each stop the session with a message that names the variable, never its value.
 - **`--egress-lock` and `--egress-allowlist`** treat a secret host like the `--glab` host: the egress proxy resolves it to the sidecar and opens its port, and under the allowlist the host must be covered by an entry.
 - **Statusline tag** `secrets` in `CLAUDE_DOCKER_FLAGS`.
@@ -40,7 +40,7 @@ It follows two principles of `docs/vision-and-scope.md`: keep credentials out of
 
 - Route 2 of #290 (token sources: a host command that mints a short-lived token). It stays in #290.
 - Placeholder substitution inside a header, a key in the query string or the request body, and request signing (SigV4, HMAC). The key must travel in one request header.
-- A request policy per secret host, or per product. The sidecar forwards every method but `TRACE` and every path; the key's own scope is the limit.
+- A request policy per secret host, or per product. The sidecar forwards every method but `TRACE` and `TRACK`, and every path; the key's own scope is the limit.
 - A cookie-based API. `Set-Cookie` is dropped, so an API that needs the cookie it sets does not work through a secret site.
 - Upstreams over plain `http://`, by IP address, or with a private-CA certificate.
 - Setting `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE` in the session. The docs say which clients need them.

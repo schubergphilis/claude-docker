@@ -199,7 +199,7 @@ For each secret, the session's auth-proxy sidecar SHALL serve one TLS site for `
 
 ### Requirement: A secret site does not send the credential back
 
-A secret site SHALL answer every `TRACE` request with 405 itself, before the configured header is set, and SHALL NOT forward it. A secret site SHALL remove every `Set-Cookie` header from the headers of the final response it passes to the client. A `Set-Cookie` in a `101` or `103` answer or in a trailer is outside this requirement.
+A secret site SHALL answer every `TRACE` and `TRACK` request, in any letter case, with 405 itself, before the configured header is set, and SHALL NOT forward it. A secret site SHALL remove every `Set-Cookie` header from the headers of the final response it passes to the client. A `Set-Cookie` in a `101` or `103` answer or in a trailer is outside this requirement.
 
 #### Scenario: TRACE cannot read the key back
 

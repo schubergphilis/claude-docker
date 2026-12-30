@@ -367,9 +367,9 @@ A scoped Atlassian API token works only on `api.atlassian.com/ex/jira/<cloud-id>
 - **A key goes to its own host only.** One host takes one secret, whatever the port.
 - **In the agent container** `VAR` holds `claude-docker-secret:<NAME>`, so a script that checks the variable is set keeps working. A basic `USERVAR` is not a secret (an email address, a user name) and is forwarded as it is. The real key is passed to the sidecar as an environment variable by name; it is never on a `docker run` command line or in a file.
 - **Audit log** entries carry the host, method, path and status. Request headers are left out entirely, also from the warnings and errors the sidecar logs about a request. View it with `docker logs <sidecar-name>`; the name is printed at startup.
-- **`TRACE` is refused** with 405, before the header is set. A server that answers `TRACE` sends the request back, key included.
+- **`TRACE` is refused** with 405, before the header is set. A server that answers `TRACE` sends the request back, key included. The same goes for `TRACK`, which some servers treat as `TRACE`, and for both in any letter case.
 - **`Set-Cookie` is dropped** from the headers of the final response. Some servers answer an authenticated call with a session cookie, and that cookie would work without the proxy. A `Set-Cookie` in a `101` (WebSocket handshake) or `103` answer, or in a trailer, is not removed and reaches the session.
-- **No policy on what a request may do.** Unlike `--gh` and `--glab`, the sidecar knows nothing about the API behind the host, so it forwards every other method and every path. Scope the key itself to what the session needs.
+- **No policy on what a request may do.** Unlike `--gh` and `--glab`, the sidecar knows nothing about the API behind the host, so it forwards every method but `TRACE` and `TRACK`, and every path. Scope the key itself to what the session needs.
 
 ### Startup checks
 
