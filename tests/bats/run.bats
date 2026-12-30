@@ -4706,11 +4706,15 @@ secrets_setup() {
   parse_secret_sites
   [ "${SECRET_NAMES[*]}" = "A B_2 C" ]
   [ "${SECRET_HOSTS[*]}" = "one.example.com two.example.com three.example.com" ]
-  [ "${SECRET_PORTS[0]}" = "" ] && [ "${SECRET_PORTS[1]}" = 8443 ] && [ "${SECRET_PORTS[2]}" = "" ]
+  [ "${SECRET_PORTS[0]}" = "" ]
+  [ "${SECRET_PORTS[1]}" = 8443 ]
+  [ "${SECRET_PORTS[2]}" = "" ]
   [ "${SECRET_SCHEMES[*]}" = "bearer basic header" ]
   [ "${SECRET_HEADERS[*]}" = "Authorization Authorization X-Api-Key" ]
   [ "${SECRET_VARS[*]}" = "K1 K2 K3" ]
-  [ "${SECRET_USERVARS[1]}" = U ] && [ -z "${SECRET_USERVARS[0]}" ] && [ -z "${SECRET_USERVARS[2]}" ]
+  [ "${SECRET_USERVARS[1]}" = U ]
+  [ -z "${SECRET_USERVARS[0]}" ]
+  [ -z "${SECRET_USERVARS[2]}" ]
 }
 
 @test "parse_secret_sites: no variable warns and leaves nothing to proxy" {
@@ -4727,13 +4731,16 @@ secrets_setup() {
   [[ "$output" != *sk-live-1234* ]]
   export K=k CLAUDE_DOCKER_SECRET_ACME="http://api.example.com bearer K"
   run parse_secret_sites
-  [ "$status" -eq 1 ] && [[ "$output" == *"http:// URL"* ]]
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"http:// URL"* ]]
   CLAUDE_DOCKER_SECRET_ACME="10.0.0.5 bearer K"
   run parse_secret_sites
-  [ "$status" -eq 1 ] && [[ "$output" == *"IP address"* ]]
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"IP address"* ]]
   CLAUDE_DOCKER_SECRET_ACME="api.example.com bearer NOT_SET"
   run parse_secret_sites
-  [ "$status" -eq 1 ] && [[ "$output" == *"unset or empty"* ]]
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"unset or empty"* ]]
 }
 
 @test "parse_secret_sites: port 80 is refused, with the variable named" {
@@ -4751,7 +4758,9 @@ secrets_setup() {
   [[ "$flag" == *"placeholder"* ]]
   env=$(print_help | sed -n '/^  CLAUDE_DOCKER_SECRET_<NAME>$/,/^  CLAUDE_DOCKER_API_CA/p' | sed '$d')
   [[ "$env" == *"Under --secrets"* ]]
-  [[ "$env" == *"bearer VAR"* ]] && [[ "$env" == *"basic USERVAR:VAR"* ]] && [[ "$env" == *"header=Header-Name VAR"* ]]
+  [[ "$env" == *"bearer VAR"* ]]
+  [[ "$env" == *"basic USERVAR:VAR"* ]]
+  [[ "$env" == *"header=Header-Name VAR"* ]]
 }
 
 @test "parse_secret_sites: one host takes one secret, and --gh / --api keep theirs" {
@@ -4764,12 +4773,14 @@ secrets_setup() {
   parse_secret_sites
   WITH_GH=1
   run parse_secret_sites
-  [ "$status" -eq 1 ] && [[ "$output" == *"--gh already proxies"* ]]
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--gh already proxies"* ]]
   WITH_GH=0 CLAUDE_DOCKER_SECRET_A="api.example.com:8080 bearer K"
   parse_secret_sites
   WITH_API=1
   run parse_secret_sites
-  [ "$status" -eq 1 ] && [[ "$output" == *"collides with the --api proxy port"* ]]
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"collides with the --api proxy port"* ]]
 }
 
 @test "check_secret_session: the --glab host and a key another flag forwards are refused" {
@@ -4801,14 +4812,18 @@ secrets_setup() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"auth-proxy sidecar 'claude-auth-proxy-x' is active for secrets"* ]]
   start_auth_sidecar 2>/dev/null
-  [ "$SECRET_PROXY_JIRA_SITE" = api.example.com ] && [ "$SECRET_PROXY_JIRA_UPSTREAM" = https://api.example.com ]
+  [ "$SECRET_PROXY_JIRA_SITE" = api.example.com ]
+  [ "$SECRET_PROXY_JIRA_UPSTREAM" = https://api.example.com ]
   [ "$SECRET_PROXY_JIRA_HEADER" = Authorization ]
   [ "$SECRET_PROXY_JIRA_VALUE" = "Basic $(printf 'me@example.com:jira_secret' | base64)" ]
-  [ "$SECRET_PROXY_ACME_SITE" = acme.example.com:8443 ] && [ "$SECRET_PROXY_ACME_UPSTREAM" = https://acme.example.com:8443 ]
-  [ "$SECRET_PROXY_ACME_HEADER" = X-Api-Key ] && [ "$SECRET_PROXY_ACME_VALUE" = 'acme$1_secret' ]
+  [ "$SECRET_PROXY_ACME_SITE" = acme.example.com:8443 ]
+  [ "$SECRET_PROXY_ACME_UPSTREAM" = https://acme.example.com:8443 ]
+  [ "$SECRET_PROXY_ACME_HEADER" = X-Api-Key ]
+  [ "$SECRET_PROXY_ACME_VALUE" = 'acme$1_secret' ]
   grep -q '^{$SECRET_PROXY_JIRA_SITE} {$' "$stage/auth-proxy/caddy/sites/secret-JIRA.caddy"
   grep -q 'request_header {$SECRET_PROXY_ACME_HEADER} "{env.SECRET_PROXY_ACME_VALUE}"' "$stage/auth-proxy/caddy/sites/secret-ACME.caddy"
-  [ ! -e "$stage/auth-proxy/caddy/sites/gh.caddy" ] && [ ! -e "$stage/auth-proxy/caddy/sites/api.caddy" ]
+  [ ! -e "$stage/auth-proxy/caddy/sites/gh.caddy" ]
+  [ ! -e "$stage/auth-proxy/caddy/sites/api.caddy" ]
   local mounts envs
   mounts=$(lines_of "${MOUNT_ARGS[@]}") envs=$(lines_of "${ENV_ARGS[@]}")
   [[ "$mounts" == *$'--add-host\napi.example.com:10.0.0.2'* ]]
@@ -4824,7 +4839,8 @@ secrets_setup() {
   for leak in jira_secret 'acme$1_secret' "$(printf 'me@example.com:jira_secret' | base64)"; do
     run ! grep -qF -- "$leak" "$CALLS"
     run ! grep -rqF -- "$leak" "$stage"
-    [[ "$envs" != *"$leak"* ]] && [[ "$mounts" != *"$leak"* ]]
+    [[ "$envs" != *"$leak"* ]]
+    [[ "$mounts" != *"$leak"* ]]
   done
 }
 
