@@ -524,12 +524,40 @@ read_host_file() {
   fi
 }
 
+# The host grammar --egress-allowlist and --secrets share. Both write the host
+# into configuration, so it is the injection defence of both: one copy, so a
+# rule tightened here holds for both. Takes a lowercased hostname; on failure
+# sets HOST_ERR to grammar, ip or provider and returns 1. Each caller words
+# its own message, and decides when to report a model provider's host.
+check_hostname() {
+  local h="$1" p label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  HOST_ERR=""
+  if [ "${#h}" -gt 253 ] || ! [[ $h =~ ^($label\.)*$label$ ]]; then
+    HOST_ERR=grammar; return 1
+  fi
+  # A last label that is a number is an IP address in some spelling
+  # (10.0.0.5, 10.5, 167772165, 0x7f000001).
+  if [[ ${h##*.} =~ ^([0-9]+|0x[0-9a-f]+)$ ]]; then
+    HOST_ERR=ip; return 1
+  fi
+  for p in $EGRESS_MODEL_PROVIDERS; do
+    case "$h" in "${p#.}" | *"$p") HOST_ERR=provider; return 1 ;; esac
+  done
+}
+
+# Check a port as written: set PORT_NUM to it without leading zeros, or
+# return 1 when it is not a number from 1 to 65535.
+check_port() {
+  [[ $1 =~ ^[0-9]{1,5}$ ]] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ] || return 1
+  PORT_NUM=$((10#$1))
+}
+
 # Check one --egress-allowlist entry (already trimmed and lowercased): set
 # ENTRY_NAME / ENTRY_PORT, or ENTRY_ERR and return 1. Every entry is written
 # into squid.conf, so the host grammar is also the injection defence: no
 # whitespace, quote, newline or leading - gets through.
 check_allowlist_entry() {
-  local e="$1" name port="" p label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  local e="$1" name port="" p
   ENTRY_ERR=""
   case "$e" in
     *[[:space:]]*) ENTRY_ERR="contains whitespace"; return 1 ;;
@@ -538,26 +566,20 @@ check_allowlist_entry() {
   name="$e"
   case "$e" in *:*)
     name="${e%:*}" port="${e##*:}"
-    if ! [[ $port =~ ^[0-9]{1,5}$ ]] || [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
-      ENTRY_ERR="has an invalid port (1-65535)"; return 1
-    fi
-    port=$((10#$port)) ;;
+    check_port "$port" || { ENTRY_ERR="has an invalid port (1-65535)"; return 1; }
+    port=$PORT_NUM ;;
   esac
   p="${name#.}"
-  if [ "${#p}" -gt 253 ] || ! [[ $p =~ ^($label\.)*$label$ ]]; then
-    ENTRY_ERR="is not a hostname or .suffix with an optional :port"; return 1
-  fi
-  if [[ ${p##*.} =~ ^([0-9]+|0x[0-9a-f]+)$ ]]; then
-    ENTRY_ERR="is an IP address; IP entries are not supported, list the host by name"; return 1
-  fi
+  check_hostname "$p" || case "$HOST_ERR" in
+    grammar) ENTRY_ERR="is not a hostname or .suffix with an optional :port"; return 1 ;;
+    ip) ENTRY_ERR="is an IP address; IP entries are not supported, list the host by name"; return 1 ;;
+  esac
   if [ "$name" != "$p" ] && [ "$p" = "${p#*.}" ]; then
     ENTRY_ERR="is a .suffix of one label; a .suffix needs at least two (.example.com)"; return 1
   fi
-  for e in $EGRESS_MODEL_PROVIDERS; do
-    case "$p" in "${e#.}"|*"$e")
-      ENTRY_ERR="is a model provider's host; the lock refuses model providers' hosts"; return 1 ;;
-    esac
-  done
+  if [ "$HOST_ERR" = provider ]; then
+    ENTRY_ERR="is a model provider's host; the lock refuses model providers' hosts"; return 1
+  fi
   ENTRY_NAME="$name" ENTRY_PORT="$port"
 }
 
@@ -714,7 +736,7 @@ secret_var_names() {
 # --glab proxies is known only after token discovery (check_secret_session).
 parse_secret_sites() {
   local var name f host port scheme header keyvar uservar p i j n
-  local ident='^[A-Za-z_][A-Za-z0-9_]*$' label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  local ident='^[A-Za-z_][A-Za-z0-9_]*$'
   local want="it must be '<host>[:port] <scheme> <spec>', with bearer VAR, basic USERVAR:VAR or header=Header-Name VAR, where VAR names the variable that holds the key"
   SECRET_NAMES=() SECRET_HOSTS=() SECRET_PORTS=() SECRET_SCHEMES=() SECRET_HEADERS=() SECRET_VARS=() SECRET_USERVARS=()
   while IFS= read -r var; do
@@ -760,19 +782,15 @@ parse_secret_sites() {
     # tr, not ${,,}, for bash 3.2; after the split, so the port check below
     # sees the field as written.
     host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
-    if [ "${#host}" -gt 253 ] || ! [[ $host =~ ^($label\.)*$label$ ]]; then
-      secret_fail "$name" "has a host that is not a hostname with an optional :port"
-    fi
-    # The allowlist's test: a last label that is a number is an IP address in
-    # some spelling (10.0.0.5, 10.5, 167772165, 0x7f000001).
-    if [[ ${host##*.} =~ ^([0-9]+|0x[0-9a-f]+)$ ]]; then
-      secret_fail "$name" "names an IP address, which the auth proxy can't intercept by name; use a hostname"
-    fi
+    # The allowlist's grammar. A model provider's host is reported further
+    # down, after the port.
+    check_hostname "$host" || case "$HOST_ERR" in
+      grammar) secret_fail "$name" "has a host that is not a hostname with an optional :port" ;;
+      ip) secret_fail "$name" "names an IP address, which the auth proxy can't intercept by name; use a hostname" ;;
+    esac
     if [ -n "$port" ] || [ "${f[0]%:}" != "${f[0]}" ]; then
-      if ! [[ $port =~ ^[0-9]{1,5}$ ]] || [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
-        secret_fail "$name" "has an invalid port (1-65535)"
-      fi
-      port=$((10#$port))
+      check_port "$port" || secret_fail "$name" "has an invalid port (1-65535)"
+      port=$PORT_NUM
       [ "$port" = 443 ] && port=""
     fi
     # Caddy reads port 80 as plain HTTP and rejects the https upstream built
@@ -781,11 +799,8 @@ parse_secret_sites() {
     # The whole value has passed the grammar: from here a message may print
     # the host.
     [ "$host" != localhost ] || secret_fail "$name" "names localhost, which must keep resolving to the container itself"
-    for p in $EGRESS_MODEL_PROVIDERS; do
-      case "$host" in "${p#.}" | *"$p")
-        secret_fail "$name" "names a model provider's host ($host), which would capture Claude Code's own login; use --api for a model endpoint" ;;
-      esac
-    done
+    [ "$HOST_ERR" != provider ] \
+      || secret_fail "$name" "names a model provider's host ($host), which would capture Claude Code's own login; use --api for a model endpoint"
     if [ "$WITH_GH" = "1" ]; then
       case "$host" in github.com | api.github.com | uploads.github.com)
         secret_fail "$name" "names $host, which --gh already proxies; drop one of the two" ;;
