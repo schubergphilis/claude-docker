@@ -468,6 +468,29 @@ write_mounts() {
   [[ "$output" == *"FAIL: optin-api-proxy"* ]]
 }
 
+# --- check_secrets -----------------------------------------------------------
+
+@test "check_secrets: the placeholder and the sidecar's 405 pass" {
+  curl() { printf 405; }
+  EXPECT_OPTINS=az,secrets SMOKE_SECRET_KEY=claude-docker-secret:SMOKE run check_secrets
+  [[ "$output" == *"PASS: optin-secrets-proxy"* ]]
+  [[ "$output" == *"PASS: optin-secrets-site"* ]]
+}
+
+@test "check_secrets: the real key or an unreachable sidecar fails" {
+  curl() { printf 000; return 6; }
+  EXPECT_OPTINS=secrets SMOKE_SECRET_KEY=SMOKE-SENTINEL-SECRETS run check_secrets
+  [[ "$output" == *"FAIL: optin-secrets-proxy"* ]]
+  [[ "$output" == *"FAIL: optin-secrets-site: TRACE on the secret host got HTTP 000"* ]]
+}
+
+@test "check_secrets: a secret variable without the opt-in is a leak" {
+  EXPECT_OPTINS=glab run check_secrets
+  [[ "$output" == *"PASS: leak-secrets"* ]]
+  EXPECT_OPTINS=glab SMOKE_SECRET_KEY=x run check_secrets
+  [[ "$output" == *"FAIL: leak-secrets"* ]]
+}
+
 # --- check_settings ----------------------------------------------------------
 
 @test "check_egress_api_key: the short --api placeholder is matched whole" {
@@ -651,6 +674,7 @@ stub_checks() {
   check_credentials() { pass c6; }
   check_aws_state_masking() { pass c7; }
   check_api() { pass c8; }
+  check_secrets() { pass c8b; }
   check_mask_set() { pass c9; }
 }
 
@@ -659,7 +683,7 @@ stub_checks() {
   check_settings() { fail settings; }
   run main
   [ "$status" -eq 1 ]
-  [[ "$output" == *"Results: 13 passed, 1 failed"* ]]
+  [[ "$output" == *"Results: 14 passed, 1 failed"* ]]
   [[ "$output" == *"RESULT: FAIL" ]]
   [[ "$output" != *"RESULT: PASS"* ]]
 }

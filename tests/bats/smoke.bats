@@ -105,13 +105,15 @@ EOF
 }
 
 @test "every opt-in sets its flag, env and fixture" {
-  setup_cell --optins=aws,glab,tfe,api,az
-  [ "${RUN_FLAGS[*]}" = "--aws --glab --tfe --api --az" ]
+  setup_cell --optins=aws,glab,tfe,api,az,secrets
+  [ "${RUN_FLAGS[*]}" = "--aws --glab --tfe --api --az --secrets" ]
   [[ " ${OPTIN_ENV[*]} " == *" AWS_PROFILE=default "* ]]
   [[ " ${OPTIN_ENV[*]} " == *" GITLAB_TOKEN=fake-gitlab-token "* ]]
   [[ " ${OPTIN_ENV[*]} " == *" TF_TOKEN_app_terraform_io=fake-tfe-token "* ]]
   [[ " ${OPTIN_ENV[*]} " == *" CLAUDE_DOCKER_API_CA=${FAKE_HOME}/api-ca.crt "* ]]
   [[ " ${OPTIN_ENV[*]} " == *" AZURE_DEVOPS_EXT_PAT=SMOKE-SENTINEL-AZ "* ]]
+  [[ " ${OPTIN_ENV[*]} " == *" SMOKE_SECRET_KEY=SMOKE-SENTINEL-SECRETS "* ]]
+  [[ " ${OPTIN_ENV[*]} " == *" CLAUDE_DOCKER_SECRET_SMOKE=secrets.smoke.invalid bearer SMOKE_SECRET_KEY "* ]]
   grep -q SMOKE-SENTINEL-AWS "${FAKE_HOME}/.aws/config"
   grep -q SMOKE-SENTINEL-GLAB "${FAKE_HOME}/.config/glab-cli/config.yml"
   grep -q SMOKE-SENTINEL-TFE "${FAKE_HOME}/.terraform.d/credentials.tfrc.json"

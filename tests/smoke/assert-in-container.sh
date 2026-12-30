@@ -9,7 +9,7 @@
 #   EXPECT_UID        expected numeric UID (matches HOST_UID forwarded by smoke.sh)
 #   EXPECT_GID        expected primary GID (HOST_GID); checked when EXPECT_UID != 0
 #   EXPECT_EPHEMERAL  1 = --ephemeral run: no volumes, so no AWS tmpfs mask to assert
-#   EXPECT_OPTINS     comma-separated list of granted opt-ins (aws glab tfe api az), or empty
+#   EXPECT_OPTINS     comma-separated list of granted opt-ins (aws glab tfe api az secrets), or empty
 #   WORKSPACE         path to the bind-mounted workspace inside the container
 #   EXPECT_RO         1 = workspace is :ro (skip write probe, only test entrypoint startup)
 #   EXPECT_SETTINGS   1 = a settings fixture was mounted at the seed path; assert the
@@ -628,6 +628,37 @@ check_api() {
   esac
 }
 
+# --secrets keeps the key in the auth-proxy sidecar. The agent sees a
+# placeholder in the key's variable and reaches the secret host through the
+# sidecar with the session CA. The sidecar answers TRACE itself with 405, so
+# that request proves the name resolves to it and its certificate is trusted,
+# without an API behind it. smoke.sh binds SMOKE_SECRET_KEY to this host.
+check_secrets() {
+  local code
+  case ",${EXPECT_OPTINS:-}," in
+    *,secrets,*)
+      if [ "${SMOKE_SECRET_KEY:-}" = "claude-docker-secret:SMOKE" ]; then
+        pass "optin-secrets-proxy: SMOKE_SECRET_KEY is the auth-proxy placeholder"
+      else
+        fail "optin-secrets-proxy: SMOKE_SECRET_KEY is not the placeholder claude-docker-secret:SMOKE"
+      fi
+      code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' -X TRACE "https://secrets.smoke.invalid/" 2>/dev/null) || true
+      if [ "$code" = "405" ]; then
+        pass "optin-secrets-site: the auth-proxy sidecar answers for the secret host over the session CA"
+      else
+        fail "optin-secrets-site: TRACE on the secret host got HTTP ${code:-none}, not the sidecar's 405"
+      fi
+      ;;
+    *)
+      if [ -n "${SMOKE_SECRET_KEY:-}" ] || [ -n "${CLAUDE_DOCKER_SECRET_SMOKE:-}" ]; then
+        fail "leak-secrets: a secret variable is set but opt-in 'secrets' was not granted"
+      else
+        pass "leak-secrets: no secret variable (opt-in off)"
+      fi
+      ;;
+  esac
+}
+
 # The full tmpfs mask set under /root, by equality: a mask run.sh adds or drops
 # without a matching update here (and a spec delta in external-cli-tools) fails
 # the cell. Presence checks alone can't catch a dropped glab/tfe mask on a fresh
@@ -983,6 +1014,7 @@ main() {
   check_credentials
   check_aws_state_masking
   check_api
+  check_secrets
   check_mask_set
   check_plugin
   check_settings
