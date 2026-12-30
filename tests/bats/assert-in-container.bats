@@ -665,11 +665,17 @@ package_manager_stubs() {
   NPMRC="${BATS_TEST_TMPDIR}/npmrc"
   : >"$NPMRC"
   NPM_AGE=1 NPM_CI_RC=0 OWNER=root FAKE_UID=0 UV_CUTOFF=None UV_SYNC_RC=0 UV_REWRITES=0
+  NPM_GLOBALCONFIG_RC=0 NPM_LOCK_RC=0 NPM_PROJECT_AGE=""
   npm() {
     case "$*" in
-      "config get globalconfig") echo "$NPMRC" ;;
+      "config get globalconfig")
+        [ "$NPM_GLOBALCONFIG_RC" = 0 ] || return "$NPM_GLOBALCONFIG_RC"
+        echo "$NPMRC" ;;
       "config get min-release-age")
-        if [ -f .npmrc ]; then sed -n 's/^min-release-age=//p' .npmrc; else echo "$NPM_AGE"; fi ;;
+        if [ ! -f .npmrc ]; then echo "$NPM_AGE"
+        elif [ -n "$NPM_PROJECT_AGE" ]; then echo "$NPM_PROJECT_AGE"
+        else sed -n 's/^min-release-age=//p' .npmrc; fi ;;
+      install*) return "$NPM_LOCK_RC" ;;
       ci*) return "$NPM_CI_RC" ;;
     esac
   }
@@ -692,6 +698,7 @@ package_manager_stubs() {
   [[ "$output" != *"FAIL:"* ]]
   [[ "$output" == *"PASS: npm-min-release-age-default"* ]]
   [[ "$output" == *"skipped, session runs as root"* ]]
+  [[ "$output" == *"PASS: npm-project-npmrc-overrides"* ]]
   [[ "$output" == *"PASS: npm-ci-lockfile"* ]]
   [[ "$output" == *"PASS: uv-no-global-exclude-newer"* ]]
   [[ "$output" == *"PASS: uv-sync-locked"* ]]
@@ -726,6 +733,28 @@ package_manager_stubs() {
   chmod 0444 "$NPMRC"
   run check_package_managers
   [[ "$output" == *"PASS: npm-globalconfig-readonly: $NPMRC is not writable"* ]]
+}
+
+@test "check_package_managers: an ignored project npmrc fails" {
+  package_manager_stubs
+  NPM_PROJECT_AGE=1
+  run check_package_managers
+  [[ "$output" == *"FAIL: npm-project-npmrc-overrides"* ]]
+}
+
+@test "check_package_managers: a failing globalconfig lookup is a FAIL, not an abort" {
+  package_manager_stubs
+  NPM_GLOBALCONFIG_RC=1
+  run check_package_managers
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"FAIL: npm-globalconfig-readonly:"*"does not exist"* ]]
+}
+
+@test "check_package_managers: a failing lockfile creation fails" {
+  package_manager_stubs
+  NPM_LOCK_RC=1
+  run check_package_managers
+  [[ "$output" == *"FAIL: npm-ci-lockfile"* ]]
 }
 
 @test "check_package_managers: a failing npm ci fails" {

@@ -34,6 +34,7 @@ None.
 
 - `Dockerfile`: a late layer writes `/usr/etc/npmrc` after every build-time `npm install -g`, so fresh pins don't trip the window at build time.
 - `tests/smoke/assert-in-container.sh`: assertions on the default and on lockfile installs.
-- `docs/security.md` (threat model, runtime package installs) and `docs/auth.md` (private registries: precedence with a mounted `~/.npmrc`).
+- `docs/security.md` (threat model, runtime package installs), `docs/auth.md` (private registries: precedence with a mounted `~/.npmrc`) and `docs/usage.md` (extending the image).
+- Child images inherit the window: a build-time `npm install -g <pkg>@<version>` fails for a version published less than a day ago unless it passes `--min-release-age=0`.
 - No change to `run.sh` flags, `--registry` mounts or pins.
 - Follow-up: #178 closes with this change. Per-project uv/pnpm cooldowns stay the project's own choice.
