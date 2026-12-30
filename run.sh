@@ -8,7 +8,8 @@
 IMAGE="${CLAUDE_DOCKER_IMAGE:-claude-code:local}"
 
 # Auth-proxy sidecar image (Caddy), used by --gh / --glab when a host token is
-# found and by --api (see openspec/specs/gh-auth-proxy and friends).
+# found, by --api and by --secrets (see openspec/specs/gh-auth-proxy and
+# friends).
 # Digest-pinned and deliberately excluded from update_pins.py: a Caddy
 # upgrade can change Caddyfile directive semantics — i.e. this
 # security-critical config — so bumping it is a reviewed change (changelog +
