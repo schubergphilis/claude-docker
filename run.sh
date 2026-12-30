@@ -654,9 +654,10 @@ validate_allowlist() {
 # any container resource exists. The --gh / --glab sidecar sits on the
 # agent's internal network and the agent's /etc/hosts points their hosts at
 # it, so a client that ignores the proxy env reaches it without squid: its
-# hosts must be on the list. The --secrets hosts are served the same way. Same condition as start_auth_sidecar, which sets
+# hosts must be on the list. Same condition as start_auth_sidecar, which sets
 # the *_SIDECAR_ACTIVE flags only later. The DNS probe's passing codes are
-# verified on docker only (egress_dns_probe).
+# verified on docker only (egress_dns_probe). The --secrets hosts are served
+# the same way, so they must be on the list too.
 check_allowlist_session() {
   local missing="" h
   [ "$WITH_EGRESS_ALLOWLIST" = "1" ] || return 0
@@ -2780,7 +2781,10 @@ stage_proxy_root() {
 	skip_install_trust
 	log {
 		output stdout
-		format json
+		format filter {
+			wrap json
+			request>headers delete
+		}
 	}
 }
 

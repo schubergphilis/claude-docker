@@ -155,6 +155,17 @@ class _Recorder(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass  # the test hangs up after the first event
             return
+        if self.path.endswith("/abort"):
+            # Promise more than is sent, then hang up: an answer that breaks
+            # off midway, which Caddy's reverse proxy logs a warning about.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "100000")
+            self.end_headers()
+            self.wfile.write(b"x" * 10)
+            self.wfile.flush()
+            self.close_connection = True
+            return
         body = json.dumps({"method": self.command, "path": self.path,
                            "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
         self.send_response(200)
@@ -773,6 +784,24 @@ class SidecarBehaviourTest(unittest.TestCase):
         # The mock does send one: a site without the rule passes it on.
         self.glab("GET", "/api/v4/user")
         self.assertIn("set-cookie", self.last_headers)
+
+    def test_secret_broken_answer_logs_no_header(self):
+        self._start()
+        # Caddy's reverse proxy logs the outgoing request, real header set,
+        # when an answer breaks off. It redacts Authorization itself, but not
+        # a custom header, so the global log drops request headers too.
+        for name in ("ONE", "THREE"):
+            with self.assertRaises((http.client.HTTPException, OSError)):
+                self.secret(name, "GET", "/abort")
+        deadline = time.time() + 10
+        while self.log.read_text().count("aborting with incomplete response") < 2:
+            self.assertLess(time.time(), deadline, "no warning about the broken answer:\n" + self.log.read_text())
+            time.sleep(0.05)
+        log = self.log.read_text()
+        warnings = [json.loads(line) for line in log.split("\n")[:-1] if "aborting with incomplete response" in line]
+        self.assertTrue(all("headers" not in w["request"] for w in warnings))
+        for secret in ("one-real", json.dumps(AWKWARD_KEY)[1:-1], "X-Api-Key"):
+            self.assertNotIn(secret, log)
 
     def test_secret_audit_log_has_requests_but_no_secrets(self):
         self._start()
