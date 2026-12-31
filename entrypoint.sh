@@ -14,6 +14,7 @@ ROOT_HOME=/root
 CA_DIR=/usr/local/share/ca-certificates
 GIT_SYSTEM_CONFIG=/etc/gitconfig
 BUILD_INFO=/etc/claude-docker-build
+NPM_GLOBALCONFIG=/usr/etc/npmrc
 REGISTRY_DIR=/root/.claude/sessions.d
 REGISTRY_SCRIPT=/usr/local/bin/session-registry.sh
 REGISTRY_LIVE_AGE=10
@@ -531,6 +532,28 @@ print_banner() {
 ART
 }
 
+# --npm-cooldown: npm skips releases published less than a day ago. Written to
+# npm's global config, the lowest-precedence layer, so a user or project
+# .npmrc, npm_config_* env or a flag still wins; env would override a
+# project's own window. A value already there (a child image's) is kept.
+# Fatal on failure: the user asked for the window.
+set_npm_cooldown() {
+  [ "${CLAUDE_DOCKER_NPM_COOLDOWN:-}" = 1 ] || return 0
+  unset CLAUDE_DOCKER_NPM_COOLDOWN
+  # npm derives its global config path from `prefix`, so a prefix set in a
+  # user ~/.npmrc (or an earlier `npm config set prefix`) would send npm to
+  # another file and drop the window. Pin the path for the session.
+  export NPM_CONFIG_GLOBALCONFIG=$NPM_GLOBALCONFIG
+  grep -qs '^[[:space:]]*min-release-age[[:space:]]*=' "$NPM_GLOBALCONFIG" && return 0
+  # The leading newline covers a file whose last line has none.
+  if ! { mkdir -p "${NPM_GLOBALCONFIG%/*}" \
+    && printf '\nmin-release-age=1\n' >>"$NPM_GLOBALCONFIG" \
+    && chmod 0644 "$NPM_GLOBALCONFIG"; }; then
+    printf 'entrypoint: ERROR --npm-cooldown: could not write %s\n' "$NPM_GLOBALCONFIG" >&2
+    return 1
+  fi
+}
+
 main() {
   set -euo pipefail
   local uid="${HOST_UID:-0}" gid="${HOST_GID:-0}"
@@ -545,6 +568,7 @@ main() {
   trust_workspaces || return
   set_git_identity
   relax_git_stat
+  set_npm_cooldown || return
   approve_api_key || return
   resume_guard || return
   # A root host user: claude runs as root, so run.sh grants this container no

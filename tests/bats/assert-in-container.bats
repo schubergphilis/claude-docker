@@ -658,6 +658,40 @@ git_hooks_ro_stubs() {
   [[ "$output" != *FAIL* ]]
 }
 
+# --- check_package_managers --------------------------------------------------
+
+package_manager_stubs() {
+  NPMRC="${BATS_TEST_TMPDIR}/npmrc"
+  : >"$NPMRC"
+  npm() {
+    case "$*" in
+      "config get globalconfig") echo "$NPMRC" ;;
+      "config get min-release-age") echo "$NPM_AGE" ;;
+    esac
+  }
+  stat() { echo root; }
+  id() { echo "$FAKE_UID"; }
+}
+
+@test "check_package_managers: without the opt-in npm has no window" {
+  package_manager_stubs
+  NPM_AGE=null EXPECT_OPTINS=aws run check_package_managers
+  [[ "$output" == *"PASS: npm-no-cooldown-by-default"* ]]
+  NPM_AGE=1 EXPECT_OPTINS= run check_package_managers
+  [[ "$output" == *"FAIL: npm-no-cooldown-by-default"* ]]
+}
+
+@test "check_package_managers: --npm-cooldown expects a one-day window in a root-owned file" {
+  package_manager_stubs
+  NPM_AGE=1 FAKE_UID=0 EXPECT_OPTINS=aws,npm-cooldown run check_package_managers
+  [[ "$output" != *"FAIL:"* ]]
+  [[ "$output" == *"PASS: npm-cooldown"* ]]
+  [[ "$output" == *"PASS: npm-globalconfig-owner"* ]]
+  NPM_AGE=null FAKE_UID=1000 EXPECT_OPTINS=npm-cooldown run check_package_managers
+  [[ "$output" == *"FAIL: npm-cooldown"* ]]
+  [[ "$output" == *"FAIL: npm-globalconfig-readonly: $NPMRC is writable"* ]]
+}
+
 # --- main --------------------------------------------------------------------
 
 # Stub every check but check_settings with a passing one.
@@ -666,6 +700,7 @@ stub_checks() {
   check_identity() { pass c2; }
   check_security() { pass c3; }
   check_path_order() { pass c4; }
+  check_package_managers() { pass c4f; }
   check_git_trust() { pass c4b; }
   check_git_config_ro() { pass c4c; }
   check_git_hooks_ro() { pass c4d; }
@@ -683,7 +718,7 @@ stub_checks() {
   check_settings() { fail settings; }
   run main
   [ "$status" -eq 1 ]
-  [[ "$output" == *"Results: 14 passed, 1 failed"* ]]
+  [[ "$output" == *"Results: 15 passed, 1 failed"* ]]
   [[ "$output" == *"RESULT: FAIL" ]]
   [[ "$output" != *"RESULT: PASS"* ]]
 }

@@ -313,6 +313,7 @@ parse_optins() {
       api)  setup_fake_api  ;;
       az)   setup_fake_az   ;;
       secrets) setup_fake_secrets ;;
+      npm-cooldown) RUN_FLAGS+=("--npm-cooldown") ;;
       *)    die "unknown opt-in: '$optin'" ;;
     esac
   done

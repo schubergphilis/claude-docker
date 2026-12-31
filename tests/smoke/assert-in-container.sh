@@ -9,7 +9,7 @@
 #   EXPECT_UID        expected numeric UID (matches HOST_UID forwarded by smoke.sh)
 #   EXPECT_GID        expected primary GID (HOST_GID); checked when EXPECT_UID != 0
 #   EXPECT_EPHEMERAL  1 = --ephemeral run: no volumes, so no AWS tmpfs mask to assert
-#   EXPECT_OPTINS     comma-separated list of granted opt-ins (aws glab tfe api az secrets), or empty
+#   EXPECT_OPTINS     comma-separated list of granted opt-ins (aws glab tfe api az secrets npm-cooldown), or empty
 #   WORKSPACE         path to the bind-mounted workspace inside the container
 #   EXPECT_RO         1 = workspace is :ro (skip write probe, only test entrypoint startup)
 #   EXPECT_SETTINGS   1 = a settings fixture was mounted at the seed path; assert the
@@ -256,6 +256,32 @@ check_path_order() {
   # And the resolution actually lands on the system copy, not merely earlier in
   # a string — this is the invariant the ordering exists to buy.
   assert_eq "path-git-resolves-system" "$(command -v git)" "/usr/bin/git"
+}
+
+# ---------------------------------------------------------------------------
+# 3. (cont.) npm release-age window, opt-in via --npm-cooldown (#178)
+# ---------------------------------------------------------------------------
+
+check_package_managers() {
+  local age npmrc
+  age=$(cd / && npm config get min-release-age) || age="<npm failed>"
+  case ",${EXPECT_OPTINS:-}," in
+    *,npm-cooldown,*) ;;
+    *)
+      assert_eq "npm-no-cooldown-by-default" "$age" "null"
+      return 0 ;;
+  esac
+  assert_eq "npm-cooldown" "$age" "1"
+  npmrc=$(npm config get globalconfig) || npmrc=""
+  assert_eq "npm-globalconfig-owner" "$(stat -c %U "$npmrc" 2>&1)" "root"
+  # A root session owns every image path; read-only is for the dropped user.
+  if [ "$(id -u)" = "0" ]; then
+    pass "npm-globalconfig-readonly: skipped, session runs as root"
+  elif [ -w "$npmrc" ]; then
+    fail "npm-globalconfig-readonly: $npmrc is writable by UID $(id -u)"
+  else
+    pass "npm-globalconfig-readonly: $npmrc is not writable by UID $(id -u)"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1006,6 +1032,7 @@ main() {
   check_identity
   check_security
   check_path_order
+  check_package_managers
   check_git_trust
   check_git_config_ro
   check_git_hooks_ro
