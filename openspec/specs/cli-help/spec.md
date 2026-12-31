@@ -91,3 +91,12 @@ When help is printed, `run.sh` SHALL NOT default an empty workspace list to `$PW
 
 - **WHEN** user runs `claude-docker --help` on a host with no `docker` binary on PATH
 - **THEN** the command still succeeds with exit 0
+
+### Requirement: Help lists the banner switch
+
+The help output SHALL describe the `CLAUDE_DOCKER_NO_BANNER` environment variable.
+
+#### Scenario: The variable is listed
+
+- **WHEN** user runs `claude-docker --help`
+- **THEN** the output names `CLAUDE_DOCKER_NO_BANNER` and says it turns the startup banner off

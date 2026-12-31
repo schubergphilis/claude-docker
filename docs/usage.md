@@ -18,7 +18,7 @@ The env var is the canonical mechanism: it works everywhere — scripts, CI, edi
 alias claude-podman='CLAUDE_DOCKER_RUNTIME=podman claude-docker'
 ```
 
-Only `docker` and `podman` are accepted; any other value is rejected before anything runs. The image build is the engine's own command — `podman build -t claude-code:local .` on a podman host, mirroring the `docker build` line in the [Quickstart](../README.md#quickstart).
+Only `docker` and `podman` are accepted; any other value is rejected before anything runs. The image build is the engine's own command — `podman build --build-arg CLAUDE_DOCKER_VERSION="$(git describe --tags --always --dirty)" -t claude-code:local .` on a podman host, mirroring the `docker build` line in the [Quickstart](../README.md#quickstart).
 
 **Windows:** run `claude-docker` from PowerShell (via the [`claude-docker.ps1`](../claude-docker.ps1) launcher), WSL2 or Git Bash — see [Windows](windows.md) for setup and the Git Bash specifics.
 
@@ -102,6 +102,31 @@ Each container gets its own `~/.claude/sessions`, the directory where Claude Cod
 The registry also guards resuming. A session started with `-- --continue` refuses to start when a session in another container is live in the same working directory, since `--continue` would likely pick that conversation. `-- --resume <session-id>` refuses when that session is live elsewhere. Two sessions writing one transcript corrupt it. To start anyway, add `--fork-session` (a new conversation from the old one) or set `CLAUDE_DOCKER_ALLOW_SHARED_SESSION=1`. The guard can't check `--resume` without an ID (the picker), and two containers that start at the same moment can both pass it. It compares container paths: `~/a/api` and `~/b/api` both mount at `/workspaces/api`, so a live session in one blocks `--continue` in the other. Claude Code files conversations by that same path, so `--continue` would indeed pick that conversation.
 
 `--no-session-registry` turns off the registry and, with it, the guard. `--ephemeral` sessions have neither.
+
+## Image version
+
+Every start prints which image is running, on stderr. On a terminal it comes with a banner:
+
+```
+  .--o-------o-------o-------o--.
+  |            \ | /            |
+  |          '-.\|/.-'          |       claude-docker
+  |        ----- * -----        |       Hardened container for Claude Code
+  |          .-'/|\'-.          |
+  |            / | \            |       image   v2.1.0 (d40882e)
+  |          [=][=][=]          |       built   2026-12-28
+  ...
+```
+
+Without one, it is a single line:
+
+```
+claude-docker: image v2.1.0 (d40882e, built 2026-12-28)
+```
+
+Set `CLAUDE_DOCKER_NO_BANNER=1` to always get the line. When `claude-docker`'s stdout or stderr is redirected, it prints neither the banner nor the line, so `claude-docker ~/repo -- -p … --output-format json > out.json` leaves a file with only the command's output.
+
+A published image reports its release tag. A local build reports `dev` unless it is given a version, as in the [Quickstart](../README.md#quickstart) command; `--build-arg CLAUDE_DOCKER_REVISION="$(git rev-parse HEAD)"` adds the commit. An image built before the version was recorded prints nothing, and one without `/etc/claude-docker-build` prints `unknown`. A child image reports the version of the image it extends.
 
 ## Host config parity
 

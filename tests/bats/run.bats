@@ -20,7 +20,8 @@ setup() {
     CLAUDE_DOCKER_ADD_HOSTS CLAUDE_DOCKER_TMUX CLAUDE_DOCKER_TEST_ENTRY CLAUDE_DOCKER_FLAGS \
     ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_DOCKER_GLAB_UPSTREAM XDG_STATE_HOME \
     CLAUDE_DOCKER_EGRESS_PROXY_IMAGE CLAUDE_DOCKER_EGRESS_ALLOWLIST CLAUDE_DOCKER_GH_UPSTREAM \
-    CLAUDE_DOCKER_HOST_PATHS CLAUDE_DOCKER_ALLOW_SHARED_SESSION CLAUDE_DOCKER_WORKTREE_GITDIR
+    CLAUDE_DOCKER_HOST_PATHS CLAUDE_DOCKER_ALLOW_SHARED_SESSION CLAUDE_DOCKER_WORKTREE_GITDIR \
+    CLAUDE_DOCKER_NO_BANNER
   # Computed when run.sh was sourced, before HOME moved above.
   EGRESS_LOG_DIR="$HOME/.local/state/claude-docker/egress"
   RUNTIME=docker
@@ -3984,7 +3985,7 @@ YML
 @test "run_container: hands everything to the runtime" {
   MOUNT_ARGS=(-v a:b) ENV_ARGS=(-e TERM) CWD=/workspaces/repo CMD=(claude)
   run_container
-  grep -q "^docker run --rm -it --init .* -v a:b -e TERM -w /workspaces/repo claude-code:local claude$" "$CALLS"
+  grep -q "^docker run --rm -it --init .* -v a:b -e TERM -e CLAUDE_DOCKER_NO_BANNER=1 -e CLAUDE_DOCKER_NO_VERSION=1 -w /workspaces/repo claude-code:local claude$" "$CALLS"
 }
 
 @test "run_container: a non-root host user gets the four setup caps" {
@@ -4055,7 +4056,7 @@ YML
 @test "main: end to end with stubs" {
   run_script --ephemeral --aws "$WS" -- --resume
   [ "$status" -eq 0 ]
-  grep -q "^docker run --rm -it .*-v $WS:/workspaces/repo .*CLAUDE_DOCKER_FLAGS=aws,ephemeral -w /workspaces/repo claude-code:local claude --resume$" "$CALLS"
+  grep -q "^docker run --rm -it .*-v $WS:/workspaces/repo .*CLAUDE_DOCKER_FLAGS=aws,ephemeral -e CLAUDE_DOCKER_NO_BANNER=1 -e CLAUDE_DOCKER_NO_VERSION=1 -w /workspaces/repo claude-code:local claude --resume$" "$CALLS"
 }
 
 @test "main: -- --resume <session-id> reaches claude unchanged" {
@@ -4671,6 +4672,12 @@ allowlist_main() {
   [ "$(cat "$BATS_TEST_TMPDIR/caddy/policy.caddy")" = "route /x { respond 1 }" ]
 }
 
+@test "--help: lists CLAUDE_DOCKER_NO_BANNER and says it turns the banner off" {
+  local env
+  env=$(print_help | sed -n '/^  CLAUDE_DOCKER_NO_BANNER /,/^  CLAUDE_DOCKER_CONFIG_DIR/p')
+  [[ "$env" == *"banner"* ]]
+}
+
 @test "--help: documents --egress-allowlist and its env var" {
   local flag env
   # The flag's own entry: from its name to the next flag.
@@ -4945,4 +4952,23 @@ secrets_setup() {
   diff <(sed -e '/^#/d' -e '/^$/d' "$dir/expected-configs.txt" | sort) \
        <(grep -o '^ *save_for_harness [a-z0-9-][a-z0-9-]*' "$BATS_TEST_FILENAME" \
          | awk '{print $2 ".conf"}' | sort -u)
+}
+
+@test "run_container: on a host terminal the banner stays on" {
+  host_tty() { return 0; }
+  run_container
+  run ! grep -q -- "CLAUDE_DOCKER_NO_BANNER" "$CALLS"
+}
+
+@test "run_container: the user's CLAUDE_DOCKER_NO_BANNER is passed on as 1" {
+  host_tty() { return 0; }
+  CLAUDE_DOCKER_NO_BANNER=yes run_container
+  grep -q -- "-e CLAUDE_DOCKER_NO_BANNER=1 " "$CALLS"
+  run ! grep -q -- "CLAUDE_DOCKER_NO_VERSION" "$CALLS"
+}
+
+@test "run_container: redirected output passes CLAUDE_DOCKER_NO_VERSION=1" {
+  host_tty() { return 1; }
+  run_container
+  grep -q -- "-e CLAUDE_DOCKER_NO_VERSION=1 " "$CALLS"
 }

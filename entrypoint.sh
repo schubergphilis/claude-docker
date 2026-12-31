@@ -13,6 +13,7 @@ SEED_SETTINGS=/run/claude-docker/settings.json
 ROOT_HOME=/root
 CA_DIR=/usr/local/share/ca-certificates
 GIT_SYSTEM_CONFIG=/etc/gitconfig
+BUILD_INFO=/etc/claude-docker-build
 REGISTRY_DIR=/root/.claude/sessions.d
 REGISTRY_SCRIPT=/usr/local/bin/session-registry.sh
 REGISTRY_LIVE_AGE=10
@@ -461,9 +462,79 @@ relax_git_stat() {
     || printf 'entrypoint: WARN could not set core.checkStat=minimal for git\n' >&2
 }
 
+# Whether stderr is a terminal. A function so the tests can stand in for it.
+stderr_tty() { [ -t 2 ]; }
+
+# Say which image this is (#337), from the file the Dockerfile writes. On a
+# terminal the banner carries it; CLAUDE_DOCKER_NO_BANNER (the user's, or set
+# by run.sh when the host side is redirected) leaves the plain line.
+# CLAUDE_DOCKER_NO_VERSION, set by run.sh only when the host's stdout or stderr
+# is redirected, prints nothing: with -t the line would land in the redirected
+# file. Never fails: an image without the file still starts.
+print_version() {
+  local key value version="" revision="" built="" details=""
+  [ -z "${CLAUDE_DOCKER_NO_VERSION:-}" ] || return 0
+  if [ -r "$BUILD_INFO" ]; then
+    while read -r key value; do
+      case $key in
+        version) version=$value ;;
+        revision) revision=${value:0:7} ;;
+        built) built=$value ;;
+      esac
+    done < "$BUILD_INFO"
+  fi
+  version=${version:-unknown}
+  if stderr_tty && [ -z "${CLAUDE_DOCKER_NO_BANNER:-}" ]; then
+    print_banner "$version" "$revision" "${built:-unknown}" >&2
+    return 0
+  fi
+  details=$revision
+  [ -z "$built" ] || details="${details:+$details, }built $built"
+  printf 'claude-docker: image %s%s\n' "$version" "${details:+ ($details)}" >&2
+}
+
+# The logo in ASCII, with the text to its right. At most 80 columns: the art is
+# padded to 40, which leaves 32 for a value behind its 8-column label. A long
+# version is clipped; the commit behind it stays whole.
+print_banner() {
+  local i=0 line text rev=${2:+ ($2)}
+  while IFS= read -r line; do
+    case $i in
+      2) text="claude-docker" ;;
+      3) text="Hardened container for Claude Code" ;;
+      5) printf -v text 'image   %.*s%s' "$((32 - ${#rev}))" "$1" "$rev" ;;
+      6) printf -v text 'built   %.32s' "$3" ;;
+      *) text="" ;;
+    esac
+    if [ -n "$text" ]; then
+      printf '%-40s%s\n' "$line" "$text"
+    else
+      printf '%s\n' "$line"
+    fi
+    i=$((i + 1))
+  done <<'ART'
+  .--o-------o-------o-------o--.
+  |            \ | /            |
+  |          '-.\|/.-'          |
+  |        ----- * -----        |
+  |          .-'/|\'-.          |
+  |            / | \            |
+  |          [=][=][=]          |
+  o       [=][=][=][=][=]       o
+  |  |\   .~~~~~~~~~~~~~~~~~.   |
+  |  | '-'               o  \ .--.
+   \ '.                  __.'/    \
+    '. '-..____________..-' [======]
+      '-.                 .-[  ()  ]
+         '-.           .-'  [======]
+            '-..___..-'
+ART
+}
+
 main() {
   set -euo pipefail
   local uid="${HOST_UID:-0}" gid="${HOST_GID:-0}"
+  print_version || true
   # Explicit || return on every step: set -e is ignored when main runs in
   # an ||/if context or under bats `run`, and a failed step must not
   # fall through to the exec.

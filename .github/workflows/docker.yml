@@ -110,13 +110,18 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           platforms: linux/amd64,linux/arm64
+          # What the image reports at startup. Keep this multiline: the action
+          # prefixes a single-line value with `APPLICATION=`.
+          build-args: |
+            CLAUDE_DOCKER_VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'dev' }}
+            CLAUDE_DOCKER_REVISION=${{ github.sha }}
           # The action passes an empty sensitive-word, which makes dockle's
           # CIS-DI-0010 regex end in an `.*` alternative — so EVERY NAME=value
           # token in layer history is FATAL and this list is the only
           # suppression. It reports one key per line per run, so this is the
           # exhaustive set: the base image's own tokens (Canonical's
           # rockcraft/umoci build) plus this Dockerfile's.
-          dockle-accept-key: --clear,org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.title,org.opencontainers.image.version,PATH,--chmod,--strip-components,ARCH,CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS,DISABLE_AUTOUPDATER,IS_SANDBOX,LANG,LC_ALL,NODE_VERSION,SHA,TASK_VERSION,URL,magic,nodejs,task,owner,whl,UV_PYTHON_INSTALL_DIR,azure-cli-core,AZURE_DEVOPS_EXT__DEFAULTS_ORGANIZATION,AZURE_EXTENSION_DIR,AZURE_CONFIG_DIR,REQUESTS_CA_BUNDLE,AZURE_CORE_COLLECT_TELEMETRY
+          dockle-accept-key: --clear,org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.title,org.opencontainers.image.version,PATH,--chmod,--strip-components,ARCH,CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS,DISABLE_AUTOUPDATER,IS_SANDBOX,LANG,LC_ALL,NODE_VERSION,SHA,TASK_VERSION,URL,magic,nodejs,task,owner,whl,UV_PYTHON_INSTALL_DIR,azure-cli-core,AZURE_DEVOPS_EXT__DEFAULTS_ORGANIZATION,AZURE_EXTENSION_DIR,AZURE_CONFIG_DIR,REQUESTS_CA_BUNDLE,AZURE_CORE_COLLECT_TELEMETRY,CLAUDE_DOCKER_VERSION,CLAUDE_DOCKER_REVISION
           # CIS-DI-0010 also flags a hard-coded list of file names, which
           # accept-key cannot suppress. azure-core ships azure/core/settings.py
           # under /opt/az. Dockle matches the name, not the path, so settings.py

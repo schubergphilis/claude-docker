@@ -199,6 +199,8 @@ Environment:
   CLAUDE_DOCKER_IMAGE      Override the image tag (default: claude-code:local).
                            Used by child images that extend this one and want to
                            reuse this wrapper.
+  CLAUDE_DOCKER_NO_BANNER  1 → print the image version at startup as one line,
+                           without the ASCII banner.
   CLAUDE_DOCKER_CONFIG_DIR Override the host Claude config dir (same as
                            --claude-dir=PATH).
   CLAUDE_DOCKER_HOST_PATHS 1 → same as --host-paths.
@@ -2043,6 +2045,10 @@ worktree_common_dir() {
   [ "$(cd -P "${back%/*}/" 2>/dev/null && pwd -P)" = "$(cd -P "$ws" 2>/dev/null && pwd -P)" ] || return 1
   printf '%s\n' "$common"
 }
+
+# Whether the user sees this session's output on a terminal. A function so the
+# tests can stand in for it.
+host_tty() { [ -t 1 ] && [ -t 2 ]; }
 
 # Whether the user can be asked a question. A function so the tests can stand
 # in for a terminal.
@@ -4583,6 +4589,14 @@ run_container() {
   fi
   dests=$(mount_dests)
   [ -z "$dests" ] || opts+=(-e "CLAUDE_DOCKER_MOUNTS=$dests")
+  # The container's stderr is the -t terminal even when the host redirects, so
+  # only this side can tell the entrypoint to stay quiet. A redirected host
+  # gets no version line either: it would end up in the file.
+  if ! host_tty; then
+    ENV_ARGS+=(-e CLAUDE_DOCKER_NO_BANNER=1 -e CLAUDE_DOCKER_NO_VERSION=1)
+  elif [ -n "${CLAUDE_DOCKER_NO_BANNER:-}" ]; then
+    ENV_ARGS+=(-e CLAUDE_DOCKER_NO_BANNER=1)
+  fi
   "$RUNTIME" run --rm -it --init \
     --security-opt no-new-privileges \
     "${opts[@]}" \

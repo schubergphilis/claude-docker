@@ -32,6 +32,10 @@ setup() {
   printf '#!/bin/sh\necho "runuser $*"\n' > "$BATS_TEST_TMPDIR/bin/runuser"
   chmod +x "$BATS_TEST_TMPDIR/bin/runuser"
   PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  # main prints the image line first; its tests compare exact output.
+  eval "real_$(declare -f print_version)"
+  print_version() { :; }
+  unset CLAUDE_DOCKER_NO_BANNER CLAUDE_DOCKER_NO_VERSION
 }
 
 @test "HOST_UID unset execs the command as root" {
@@ -805,4 +809,87 @@ setup_plugins() {
   CLAUDE_DOCKER_PLUGINS="demo=$SUM" run install_plugins
   [ "$(stat -c %a "$PLUGINS_DIR/demo/notes.txt")" = 644 ]
   [ "$(stat -c %a "$PLUGINS_DIR/demo/hooks/run.sh")" = 755 ]
+}
+
+build_info() {
+  BUILD_INFO="$BATS_TEST_TMPDIR/build"
+  printf 'version %s\nrevision %s\nbuilt 2026-12-28\n' "$1" "$2" > "$BUILD_INFO"
+}
+
+@test "print_version: version, short commit and build date" {
+  build_info v2.1.0 d40882e0123456789
+  run real_print_version
+  [ "$status" -eq 0 ]
+  [ "$output" = "claude-docker: image v2.1.0 (d40882e, built 2026-12-28)" ]
+}
+
+@test "print_version: an unknown commit is left out" {
+  build_info dev ""
+  run real_print_version
+  [ "$output" = "claude-docker: image dev (built 2026-12-28)" ]
+}
+
+@test "print_version: an image without the file says unknown" {
+  BUILD_INFO="$BATS_TEST_TMPDIR/absent"
+  run real_print_version
+  [ "$status" -eq 0 ]
+  [ "$output" = "claude-docker: image unknown" ]
+}
+
+@test "print_version: writes to stderr only" {
+  build_info v2.1.0 ""
+  [ -z "$(real_print_version 2>/dev/null)" ]
+}
+
+@test "print_banner: plain ASCII within 80 columns, a long version clipped before the commit" {
+  run print_banner v2.1.0-16-g9464de9-dirty-and-some-more d40882e 2026-12-28
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"image   v2.1.0-16-g9464de9-dir (d40882e)"* ]]
+  [[ "$output" == *"built   2026-12-28"* ]]
+  local line
+  while IFS= read -r line; do
+    [ "${#line}" -le 80 ]
+    [[ "$line" != *[!\ -~]* ]]
+  done <<< "$output"
+}
+
+@test "print_version: on a terminal the banner carries version, commit and date" {
+  build_info v2.1.0 d40882e0123456789
+  stderr_tty() { return 0; }
+  run real_print_version
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"image   v2.1.0 (d40882e)"* ]]
+  [[ "$output" == *"built   2026-12-28"* ]]
+  [[ "$output" != *"claude-docker: image"* ]]
+}
+
+@test "print_version: CLAUDE_DOCKER_NO_BANNER keeps the plain line on a terminal" {
+  build_info v2.1.0 ""
+  stderr_tty() { return 0; }
+  CLAUDE_DOCKER_NO_BANNER=1 run real_print_version
+  [ "$output" = "claude-docker: image v2.1.0 (built 2026-12-28)" ]
+}
+
+@test "print_version: CLAUDE_DOCKER_NO_VERSION prints nothing, on a terminal or not" {
+  build_info v2.1.0 d40882e0123456789
+  run real_print_version
+  [ "$output" = "claude-docker: image v2.1.0 (d40882e, built 2026-12-28)" ]
+  CLAUDE_DOCKER_NO_VERSION=1 run real_print_version
+  [ -z "$output" ]
+  stderr_tty() { return 0; }
+  CLAUDE_DOCKER_NO_VERSION=1 run real_print_version
+  [ -z "$output" ]
+}
+
+@test "main: prints the image line before it runs the command" {
+  print_version() { echo image-line >&2; }
+  run main echo hello
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'image-line\nhello')" ]
+}
+
+@test "main: a failing print_version does not stop the start" {
+  print_version() { return 1; }
+  run main echo hello
+  [ "$status" -eq 0 ] && [ "$output" = hello ]
 }

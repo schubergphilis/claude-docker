@@ -26,7 +26,7 @@ Use the full name: Homebrew 6 refuses the short `brew install claude-docker` fro
 
 ```bash
 # Build the image from your checkout (one-time; rerun after Dockerfile or tool pins change)
-docker build -t claude-code:local .
+docker build --build-arg CLAUDE_DOCKER_VERSION="$(git describe --tags --always --dirty)" -t claude-code:local .
 
 # Put on your PATH (create ~/bin if it doesn't exist)
 mkdir -p ~/bin

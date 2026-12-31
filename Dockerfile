@@ -410,5 +410,14 @@ WORKDIR /workspaces
 
 COPY --chmod=0755 entrypoint.sh session-registry.sh /usr/local/bin/
 
+# What entrypoint.sh prints at startup (#337). Last, so a new version or commit
+# rebuilds nothing above. No '=' in the RUN: dockle flags NAME=value words, and
+# the two ARG names are on docker.yml's dockle-accept-key.
+ARG CLAUDE_DOCKER_VERSION=dev
+ARG CLAUDE_DOCKER_REVISION=
+RUN printf 'version %s\nrevision %s\nbuilt %s\n' \
+      "${CLAUDE_DOCKER_VERSION}" "${CLAUDE_DOCKER_REVISION}" "$(date -u +%F)" \
+      > /etc/claude-docker-build
+
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["claude"]

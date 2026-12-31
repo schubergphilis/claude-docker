@@ -74,7 +74,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 bats tests/bats
 
 # Build the image and run a smoke cell against it
-docker build -t claude-code:local .
+docker build --build-arg CLAUDE_DOCKER_VERSION="$(git describe --tags --always --dirty)" -t claude-code:local .
 IMAGE=claude-code:local bash tests/smoke/smoke.sh --uid="$(id -u)" --optins=aws,glab,tfe,api,az,secrets
 ```
 
