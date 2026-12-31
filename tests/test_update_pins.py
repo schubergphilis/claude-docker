@@ -213,6 +213,7 @@ class TestRedirectAuthStrip(unittest.TestCase):
 # what proves the shape still matches reality.
 SENTINEL = "9.8.7"
 VERSION_OUTPUT_SAMPLES = {
+    "node": f"v{SENTINEL}",
     "npm": SENTINEL,
     "claude-code": f"{SENTINEL} (Claude Code)",
     "openspec": SENTINEL,
@@ -509,6 +510,44 @@ class TestPerToolSoak(unittest.TestCase):
         self.assertEqual(r.version, "2.1.11")
 
 
+class TestNodeCandidates(unittest.TestCase):
+    """nodejs.org index -> (version, date) candidates for the node pin."""
+
+    INDEX = [
+        {"version": "v25.1.0", "date": "2026-12-20", "lts": False},
+        {"version": "v24.24.0", "date": "2026-12-07", "lts": "Krypton"},
+        {"version": "v24.25.0-rc.1", "date": "2026-12-28", "lts": False},
+        {"version": "v24.22.1", "date": "2026-11-01", "lts": "Krypton"},
+        {"version": "v22.20.0", "date": "2026-10-01", "lts": "Jod"},
+    ]
+
+    def test_keeps_only_lts_releases_of_the_pinned_major(self):
+        with unittest.mock.patch.object(up, "get_json", return_value=self.INDEX):
+            cand = up.candidates("nodejs", "24")
+        self.assertEqual(cand, [
+            ("24.24.0", "2026-12-07T00:00:00Z"),
+            ("24.22.1", "2026-11-01T00:00:00Z"),
+        ])
+
+    def test_selection_never_picks_another_major_or_prerelease(self):
+        with unittest.mock.patch.object(up, "get_json", return_value=self.INDEX):
+            cand = up.candidates("nodejs", "24")
+        now = datetime(2027, 1, 31, tzinfo=timezone.utc)
+        r = up.select_version(cand, "24.22.1", timedelta(days=7), now)
+        self.assertEqual((r.version, r.status), ("24.24.0", "UPDATE"))
+
+    def test_fragment_carries_both_arch_tarballs_and_hashes(self):
+        with unittest.mock.patch.object(up, "sha256_of_download", side_effect=lambda u: "f" * 64):
+            lines = up.fragment_lines("node", "24.22.1")
+        self.assertEqual(lines, [
+            "NODE_VERSION=24.22.1",
+            "NODE_URL_X86_64=https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz",
+            "NODE_SHA256_X86_64=" + "f" * 64,
+            "NODE_URL_AARCH64=https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-arm64.tar.xz",
+            "NODE_SHA256_AARCH64=" + "f" * 64,
+        ])
+
+
 class TestAzCandidates(unittest.TestCase):
     """The two az-specific candidate listings — mocked get_json, no network."""
 
@@ -743,7 +782,7 @@ class TestPrintReminders(unittest.TestCase):
 
     def test_reminder_block_covers_every_manual_pin(self):
         out = self._capture("3.53.1")
-        for pin in ("nodejs", "task", "ubuntu base"):
+        for pin in ("task", "ubuntu base"):
             self.assertIn(pin, out, f"{pin} missing from the manual-pin reminder block")
 
     def test_reminder_block_has_no_go_pin(self):

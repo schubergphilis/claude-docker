@@ -77,8 +77,8 @@ The container narrows blast radius vs. running `claude --yolo` on the host, but 
 **Applied at build time:**
 
 - Pinned base image digest.
-- sha256-verified downloads where the ecosystem supports it: uv, glab, AWS CLI, tfenv source archive, azure-devops extension wheel.
-- `nodejs` and `task` pinned by version alone, from a signature-verified apt repo. There is no committed hash, but apt checks the repo's signed index and the package digests it carries.
+- sha256-verified downloads where the ecosystem supports it: Node.js (nodejs.org tarball, per architecture), uv, glab, AWS CLI, tfenv source archive, azure-devops extension wheel.
+- `task` pinned by version alone, from a signature-verified apt repo. There is no committed hash, but apt checks the repo's signed index and the package digests it carries.
 - `azure-cli-core` and all its transitive deps installed from a hash-locked `pins/az-requirements.txt` (`--require-hashes`).
 - npm packages (npm itself, claude-code, openspec, pnpm) pinned by version with `--ignore-scripts`, not sha256-verified. A compromised npm registry serving a malicious tarball at the pinned version would not be caught at build time.
 - Lifecycle scripts: claude-code and pnpm ship their native binary in a per-arch optional dependency and are unusable until their own install script links it. The build runs exactly those two scripts by hand (claude-code's `install.cjs`, pnpm's `install.js`) and asserts the result; the Dockerfile names them with the conditions they're held to. No other package's, or transitive dependency's, lifecycle script ever runs.

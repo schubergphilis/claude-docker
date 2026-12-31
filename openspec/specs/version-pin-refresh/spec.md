@@ -113,7 +113,7 @@ The Dockerfile SHALL obtain every automated tool's version (and, for binary tool
 #### Scenario: npm itself is installed from its own fragment
 
 - **WHEN** the image is built
-- **THEN** the npm that replaces the one bundled with `nodejs` is installed at the version sourced from `pins/npm.env`, in its own layer before the npm-backed CLIs
+- **THEN** the npm that replaces the one bundled with the Node.js tarball is installed at the version sourced from `pins/npm.env`, in its own layer before the npm-backed CLIs
 - **AND** the Dockerfile carries no literal npm version
 
 #### Scenario: build downloads from the fragment's pinned URL
@@ -139,19 +139,20 @@ The Dockerfile SHALL obtain every automated tool's version (and, for binary tool
 
 - **GIVEN** a build cache populated from a prior build
 - **WHEN** only `pins/npm.env` changes and the image is rebuilt
-- **THEN** the apt layer that installs `nodejs` is served from cache and not re-run
+- **THEN** the Node.js stage that unpacks the tarball is served from cache and not re-run
 
 ### Requirement: Operator report
 
-The refresh tooling SHALL print a report describing the outcome for every tool: each updated tool's previous and new version with the new version's age, each `held` tool with the in-soak version that was withheld, and explicit reminders for every residual manual pin (the NodeSource `nodejs` version, the `task` version, and the ubuntu base-image digest). The report SHALL indicate when the base-image tag's currently-resolved digest differs from the pinned digest.
+The refresh tooling SHALL print a report describing the outcome for every tool: each updated tool's previous and new version with the new version's age, each `held` tool with the in-soak version that was withheld, and explicit reminders for every residual manual pin (the `task` version and the ubuntu base-image digest). The report SHALL indicate when the base-image tag's currently-resolved digest differs from the pinned digest.
 
 #### Scenario: report shows updates, holds, and reminders
 
 - **WHEN** the operator runs the refresh script
 - **THEN** the report lists per-tool `old → new` versions with ages
 - **AND** lists any `held` tools with the withheld version and its age
-- **AND** lists `nodejs`, `task`, and the base-image digest as manual
+- **AND** lists `task` and the base-image digest as manual
   reminders
+- **AND** does not list `nodejs`, which is an automated pin
 
 #### Scenario: base digest drift surfaced
 
@@ -217,7 +218,7 @@ pin: the tool installs from a signed apt repo whose Debian `Packages` index
 carries no publish dates, so the soak window that governs the `pins/` fragments
 cannot be evaluated for `task` from that source. `task` SHALL therefore stay
 pinned in the Dockerfile (not under `pins/`) and SHALL appear in the script's
-manual-pin reminder block alongside `nodejs` and the base-image digest,
+manual-pin reminder block alongside the base-image digest,
 reporting the pinned version against the newest version published in the apt
 repo the build installs from. When the two differ, the reminder SHALL say so and
 SHALL name the newest published version.
@@ -287,8 +288,8 @@ change the status it exits on. Decompression of the fetched index SHALL be
 bounded, so an oversized payload degrades the same way rather than exhausting
 memory.
 
-This states the rule for `task` only. `nodejs` and the base-image digest are
-reported from their own pins and need no network resolution of a newest version.
+This states the rule for `task` only. The base-image digest is
+reported from its own pin and needs no network resolution of a newest version.
 
 #### Scenario: reminder degrades gracefully without network
 
@@ -316,7 +317,7 @@ reported from their own pins and need no network resolution of a newest version.
 
 ### Requirement: Every automated pin is verified at runtime, not just at install
 
-For every tool pinned by an automated `pins/<tool>.env` fragment, the build pipeline SHALL execute that tool inside the image it just built and SHALL require the version the tool reports to equal its pinned version. Coverage SHALL be every automated tool, not a subset: a tool that gains an automated pin SHALL become verified without any edit to the pipeline. A reported version that differs from the pin, a tool that cannot be executed, and a tool whose version cannot be read from its output SHALL each fail the pipeline before merge. Manual pins (`nodejs`, `task`, the base-image digest) are outside this requirement; they remain operator reminders.
+For every tool pinned by an automated `pins/<tool>.env` fragment, the build pipeline SHALL execute that tool inside the image it just built and SHALL require the version the tool reports to equal its pinned version. Coverage SHALL be every automated tool, not a subset: a tool that gains an automated pin SHALL become verified without any edit to the pipeline. A reported version that differs from the pin, a tool that cannot be executed, and a tool whose version cannot be read from its output SHALL each fail the pipeline before merge. Manual pins (`task`, the base-image digest) are outside this requirement; they remain operator reminders.
 
 This closes the gap between "the tool installed" and "the tool works": an install step exiting zero says nothing about whether the resulting executable runs or which version it is.
 
@@ -440,3 +441,32 @@ token, that step SHALL be documented at the point of configuration.
 - **THEN** the proposed change contains no edit to a manual pin
 - **AND** the pull request body carries the manual-pin reminders for an operator
   to act on separately
+
+### Requirement: Node.js is an automated pin installed from the nodejs.org tarball
+
+The Node.js runtime SHALL be installed from the official nodejs.org binary tarball for each published architecture, not from an apt repository. Its version, per-architecture download URL and sha256 SHALL be recorded in `pins/node.env`, written by the refresh tooling like the other binary tools. The build SHALL verify the downloaded tarball against that sha256 before unpacking it. The refresh tooling SHALL select the newest LTS release of the pinned major line that is past the soak window, using the release dates in the nodejs.org release index. The image SHALL NOT carry the NodeSource apt repository, its signing key, or a Python interpreter installed as a dependency of Node.js. The npm bundled with the tarball SHALL be removed by the build, so the npm pinned in `pins/npm.env` is the only npm in the image.
+
+#### Scenario: fragment records the tarball and its hashes
+
+- **GIVEN** the refresh tooling resolves Node.js version V
+- **WHEN** it writes `pins/node.env`
+- **THEN** the file records `NODE_VERSION=V` and, for x86_64 and aarch64, the tarball URL and the sha256 of that URL's bytes
+
+#### Scenario: build verifies the tarball before unpacking
+
+- **GIVEN** a `pins/node.env` whose sha256 does not match the downloaded tarball
+- **WHEN** the image is built
+- **THEN** the build fails before the tarball is unpacked
+
+#### Scenario: a newer Node.js release soaks like the other tools
+
+- **GIVEN** a newer LTS release of the pinned major line was published less than seven days ago
+- **WHEN** the refresh runs
+- **THEN** the newer release is held and the pin stays on the newest soaked release
+
+#### Scenario: no apt Node.js in the image
+
+- **WHEN** the image is built
+- **THEN** no NodeSource apt source, keyring or `nodejs` package is present
+- **AND** no Python interpreter is installed as a dependency of Node.js
+- **AND** the npm bundled with the tarball is removed before the pinned npm is installed

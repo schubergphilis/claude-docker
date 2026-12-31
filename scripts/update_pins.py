@@ -17,7 +17,7 @@ into the *selection* — the resulting image is safe to use the moment it is bui
 The pins/ fragments are the Dockerfile's source of truth: it COPYs + sources
 them. For az it also writes pins/az-requirements.txt: azure-cli-core and every
 transitive dep, hash-locked with `uv pip compile` (uv is on PATH whenever this
-runs via `uv run`; pins-updater.yml installs it with setup-uv). Nothing here ever edits the Dockerfile. nodejs and the base-image digest
+runs via `uv run`; pins-updater.yml installs it with setup-uv). Nothing here ever edits the Dockerfile. task and the base-image digest
 stay manual on purpose and are surfaced as reminders.
 
 Usage:
@@ -81,6 +81,7 @@ class Tool(NamedTuple):
       npm    -> npm package name        github -> owner/repo (releases)
       gitlab -> owner/repo (releases)   awscli -> special-cased (tag date + CDN)
       pypi   -> PyPI project name       azext  -> owner/repo (releases; version from the .whl asset)
+      nodejs -> major line, e.g. "24" (nodejs.org release index, LTS only)
 
     `probe` is the argv asking the installed tool its version; `version_re`
     pulls the version out of that argv's stdout. Both live here rather than in
@@ -108,7 +109,12 @@ def soak_days_for(tool: Tool, override: int | None) -> int:
 # one capture group. No tool reports its version the same way as another, hence
 # a rule per tool rather than one shared template.
 TOOLS = [
-    # npm itself, upgraded past the one NodeSource bundles with nodejs: npm
+    # Node.js, from the official nodejs.org tarball (the Dockerfile's node stage).
+    # `ref` is the major line the image tracks: only LTS releases of that line
+    # are candidates. The probe reads the one `node --version` line ("v24.22.1").
+    Tool("node", "nodejs", "24",
+         "node --version", r"^v([^ ]+)$"),
+    # npm itself, upgraded past the one the nodejs tarball bundles: npm
     # vendors its dependencies (undici, brace-expansion, tar, …), so a CVE in
     # one is only cleared by a newer npm release (see .trivyignore and #51).
     Tool("npm", "npm", "npm",
@@ -274,6 +280,16 @@ def soak_status(pinned: str, cand, soak: timedelta, now: datetime):
 
 # ---- candidate listing: returns [(version, iso8601), ...] -----------------
 def candidates(kind: str, ref: str):
+    if kind == "nodejs":
+        # nodejs.org's index carries each release's publish date only (YYYY-MM-DD),
+        # read as midnight UTC, so the soak can count up to a day more than the
+        # real age. Harmless at a 7-day window; the reason is recorded here.
+        idx = get_json("https://nodejs.org/dist/index.json")
+        return [
+            (e["version"].lstrip("v"), f"{e['date']}T00:00:00Z")
+            for e in idx
+            if e["version"].startswith(f"v{ref}.") and e.get("lts")
+        ]
     if kind == "npm":
         enc = ref.replace("/", "%2F")
         doc = get_json(f"https://registry.npmjs.org/{enc}")
@@ -474,6 +490,12 @@ def fragment_lines(name: str, v: str) -> list[str]:
     the registry-advertised dist.integrity; CI runs `npm audit signatures`).
     Binary tools emit the resolved download URL next to its sha256 so the build
     fetches and verifies from one committed source of truth (_arch_url_sha_lines)."""
+    if name == "node":
+        base = f"https://nodejs.org/dist/v{v}"
+        return [f"NODE_VERSION={v}"] + _arch_url_sha_lines("NODE", {
+            "X86_64": f"{base}/node-v{v}-linux-x64.tar.xz",
+            "AARCH64": f"{base}/node-v{v}-linux-arm64.tar.xz",
+        })
     if name == "npm":
         return [f"NPM_VERSION={v}"]
     if name == "claude-code":
@@ -685,12 +707,9 @@ def task_latest_published(codename: str) -> str:
 
 def print_reminders():
     print("\n  ⚠ needs your eyes (manual pins) ─────────────────────────────")
-    node = ""
     task_v = ""
     base_line = ""
     for line in DOCKERFILE.read_text().splitlines():
-        if line.startswith("ARG NODE_VERSION="):
-            node = line.split("=", 1)[1]
         if line.startswith("ARG TASK_VERSION="):
             task_v = line.split("=", 1)[1]
         if line.startswith("FROM ubuntu"):
@@ -700,7 +719,6 @@ def print_reminders():
     # separate scans let them disagree about which FROM line wins.
     m = re.search(r"@(sha256:[0-9a-f]+)", base_line)
     base = m.group(1) if m else ""
-    print(f"  ⚠ nodejs        pinned {node or '?'}  — bump via the NodeSource note in the Dockerfile")
     codename = base_image_codename(base_line)
     task_cur = task_latest_published(codename)
     if task_cur and task_cur != task_v:
