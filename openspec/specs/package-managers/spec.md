@@ -186,7 +186,8 @@ registry credentials and a `--registry` session cannot persist registry
 credential state into the `claude-code-root` volume.
 
 Resolution policy SHALL be whatever the host configuration expresses: the
-wrapper imposes none of its own. Setting a default registry/index in the host
+wrapper imposes none of its own, unless `--npm-cooldown` is also passed:
+then npm's release-age window applies (see the `--npm-cooldown` requirement). Setting a default registry/index in the host
 config natively replaces the public default (confining resolution to the
 configured feed), and re-admitting public registries is expressed in the host's
 own native config.
@@ -308,7 +309,7 @@ a later run.
 
 ### Requirement: --npm-cooldown opts in to a one-day npm release-age window
 
-Without `--npm-cooldown` the image and `run.sh` SHALL set no release-age window for npm. With it, the entrypoint SHALL set `min-release-age=1` in npm's global config file (`$PREFIX/etc/npmrc`, root-owned) before the session starts, keeping a value already set there, and SHALL NOT start the session if it can't write the file. The image build SHALL NOT be affected.
+Without `--npm-cooldown` the image and `run.sh` SHALL set no release-age window for npm. With it, the entrypoint SHALL set `min-release-age=1` in npm's global config file (`/usr/etc/npmrc`, root-owned) before the session starts, and SHALL export `NPM_CONFIG_GLOBALCONFIG` pointing at that file so a `prefix` set anywhere (a user `~/.npmrc`, an earlier `npm config set prefix`) can't move npm to another global config, keeping a value already set there, and SHALL NOT start the session if it can't write the file. The image build SHALL NOT be affected.
 
 #### Scenario: no flag, no window
 
@@ -320,6 +321,12 @@ Without `--npm-cooldown` the image and `run.sh` SHALL set no release-age window 
 - **WHEN** the user runs `claude-docker --npm-cooldown ~/repo` and the session runs `npm config get min-release-age` with no user, project or env override
 - **THEN** it prints `1`
 - **AND** `$(npm config get globalconfig)` is owned by root and not writable by a non-root session user
+
+#### Scenario: a prefix in the user config keeps the window
+
+- **GIVEN** `--npm-cooldown` and a host `~/.npmrc` that sets `prefix=~/.npm-global`
+- **WHEN** the session runs `npm config get min-release-age`
+- **THEN** it prints `1`
 
 #### Scenario: a fresh release is not resolved
 
