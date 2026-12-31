@@ -35,7 +35,7 @@ setup() {
   # main prints the image line first; its tests compare exact output.
   eval "real_$(declare -f print_version)"
   print_version() { :; }
-  unset CLAUDE_DOCKER_NO_BANNER
+  unset CLAUDE_DOCKER_NO_BANNER CLAUDE_DOCKER_NO_VERSION
 }
 
 @test "HOST_UID unset execs the command as root" {
@@ -868,6 +868,17 @@ build_info() {
   stderr_tty() { return 0; }
   CLAUDE_DOCKER_NO_BANNER=1 run real_print_version
   [ "$output" = "claude-docker: image v2.1.0 (built 2026-12-28)" ]
+}
+
+@test "print_version: CLAUDE_DOCKER_NO_VERSION prints nothing, on a terminal or not" {
+  build_info v2.1.0 d40882e0123456789
+  run real_print_version
+  [ "$output" = "claude-docker: image v2.1.0 (d40882e, built 2026-12-28)" ]
+  CLAUDE_DOCKER_NO_VERSION=1 run real_print_version
+  [ -z "$output" ]
+  stderr_tty() { return 0; }
+  CLAUDE_DOCKER_NO_VERSION=1 run real_print_version
+  [ -z "$output" ]
 }
 
 @test "main: prints the image line before it runs the command" {

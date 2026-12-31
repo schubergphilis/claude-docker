@@ -22,7 +22,7 @@ The image SHALL record its version, commit and build date in `/etc/claude-docker
 
 ### Requirement: The entrypoint prints the identifier at startup
 
-`entrypoint.sh` SHALL print the image's identifier on stderr before it runs the command, however the container was started. The commit is shortened to seven characters and left out when unknown. A missing or unreadable file SHALL print `unknown` and SHALL NOT stop the start.
+`entrypoint.sh` SHALL print the image's identifier on stderr before it runs the command, however the container was started, unless `run.sh` set `CLAUDE_DOCKER_NO_VERSION` because the host's output is redirected. The commit is shortened to seven characters and left out when unknown. A missing or unreadable file SHALL print `unknown` and SHALL NOT stop the start.
 
 #### Scenario: Version and commit known
 
@@ -34,9 +34,14 @@ The image SHALL record its version, commit and build date in `/etc/claude-docker
 - **WHEN** the file is absent
 - **THEN** stderr carries `claude-docker: image unknown` and the command runs
 
+#### Scenario: Redirected output
+
+- **WHEN** `claude-docker`'s stdout or stderr is not a terminal, so `run.sh` sets `CLAUDE_DOCKER_NO_VERSION`
+- **THEN** the container prints neither the identifier nor the banner, and `claude-docker ~/repo -- -p … --output-format json > out.json` leaves a file holding only the command's output
+
 ### Requirement: A banner on a terminal
 
-When the container's stderr is a terminal and `CLAUDE_DOCKER_NO_BANNER` is unset or empty, the entrypoint SHALL print an ASCII banner carrying the version, commit and build date in place of the plain line. The banner SHALL be plain ASCII and at most 80 columns wide. `run.sh` SHALL set `CLAUDE_DOCKER_NO_BANNER` in the container when the user set it, or when its own stdout or stderr is not a terminal.
+When the container's stderr is a terminal and `CLAUDE_DOCKER_NO_BANNER` is unset or empty, the entrypoint SHALL print an ASCII banner carrying the version, commit and build date in place of the plain line. The banner SHALL be plain ASCII and at most 80 columns wide. `run.sh` SHALL set `CLAUDE_DOCKER_NO_BANNER` in the container when the user set it, or when its own stdout or stderr is not a terminal. In that redirected case it SHALL also set `CLAUDE_DOCKER_NO_VERSION`, which silences the plain line as well.
 
 #### Scenario: Interactive start
 

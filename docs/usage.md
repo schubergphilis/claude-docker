@@ -18,7 +18,7 @@ The env var is the canonical mechanism: it works everywhere — scripts, CI, edi
 alias claude-podman='CLAUDE_DOCKER_RUNTIME=podman claude-docker'
 ```
 
-Only `docker` and `podman` are accepted; any other value is rejected before anything runs. The image build is the engine's own command — `podman build -t claude-code:local .` on a podman host, mirroring the `docker build` line in the [Quickstart](../README.md#quickstart).
+Only `docker` and `podman` are accepted; any other value is rejected before anything runs. The image build is the engine's own command — `podman build --build-arg CLAUDE_DOCKER_VERSION="$(git describe --tags --always --dirty)" -t claude-code:local .` on a podman host, mirroring the `docker build` line in the [Quickstart](../README.md#quickstart).
 
 **Windows:** run `claude-docker` from PowerShell (via the [`claude-docker.ps1`](../claude-docker.ps1) launcher), WSL2 or Git Bash — see [Windows](windows.md) for setup and the Git Bash specifics.
 
@@ -124,7 +124,7 @@ Without one, it is a single line:
 claude-docker: image v2.1.0 (d40882e, built 2026-12-28)
 ```
 
-Set `CLAUDE_DOCKER_NO_BANNER=1` to always get the line. `claude-docker` also leaves the banner out when its stdout or stderr is redirected. The line still goes to the container's terminal, so `claude-docker ~/repo -- -p … > file` has it in the file.
+Set `CLAUDE_DOCKER_NO_BANNER=1` to always get the line. When `claude-docker`'s stdout or stderr is redirected, it prints neither the banner nor the line, so `claude-docker ~/repo -- -p … --output-format json > out.json` leaves a file with only the command's output.
 
 A published image reports its release tag. A local build reports `dev` unless it is given a version, as in the [Quickstart](../README.md#quickstart) command; `--build-arg CLAUDE_DOCKER_REVISION="$(git rev-parse HEAD)"` adds the commit. An image built before the version was recorded prints nothing, and one without `/etc/claude-docker-build` prints `unknown`. A child image reports the version of the image it extends.
 

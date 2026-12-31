@@ -8,7 +8,7 @@ The `RUN` that writes it is the last layer that does work, so a new version rebu
 
 ## The banner depends on the wrapper for one thing
 
-`run.sh` always starts the agent with `-it`, so inside the container stderr is a terminal even when the host redirects stdout. The entrypoint's own `-t 2` test covers a container started without a terminal; `run.sh` covers host redirection by setting `CLAUDE_DOCKER_NO_BANNER`.
+`run.sh` always starts the agent with `-it`, so inside the container stderr is a terminal even when the host redirects stdout. The entrypoint's own `-t 2` test covers a container started without a terminal; `run.sh` covers host redirection by setting `CLAUDE_DOCKER_NO_BANNER` and `CLAUDE_DOCKER_NO_VERSION`; the latter silences the plain line too, since the `-t` terminal would otherwise write it into a redirected file.
 
 The banner replaces the plain line, as it carries the same version, commit and date.
 

@@ -9,7 +9,7 @@ Three routes work. All three require Git for Windows except WSL2, because `run.s
 **PowerShell.** Run `claude-docker` straight from PowerShell (in Windows Terminal) against the Windows `podman.exe`. [`claude-docker.ps1`](../claude-docker.ps1) is a thin launcher: it runs `run.sh` with the `bash.exe` that ships with Git for Windows, so you need Git for Windows installed but never have to open Git Bash, and every flag works the same. Everything under "Git Bash" below applies, because that's what runs underneath — except the mintty TTY caveat, since PowerShell runs in a real console. One-time setup, from the repo folder:
 
 ```powershell
-podman build --format docker -t claude-code:local .
+podman build --format docker --build-arg CLAUDE_DOCKER_VERSION="$(git describe --tags --always --dirty)" -t claude-code:local .
 # Put the repo folder on your user PATH so `claude-docker` resolves to claude-docker.ps1
 $p = [Environment]::GetEnvironmentVariable('Path', 'User')
 [Environment]::SetEnvironmentVariable('Path', "$p;$PWD", 'User')

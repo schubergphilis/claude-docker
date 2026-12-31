@@ -4590,8 +4590,11 @@ run_container() {
   dests=$(mount_dests)
   [ -z "$dests" ] || opts+=(-e "CLAUDE_DOCKER_MOUNTS=$dests")
   # The container's stderr is the -t terminal even when the host redirects, so
-  # only this side can tell the entrypoint to leave its banner out.
-  if [ -n "${CLAUDE_DOCKER_NO_BANNER:-}" ] || ! host_tty; then
+  # only this side can tell the entrypoint to stay quiet. A redirected host
+  # gets no version line either: it would end up in the file.
+  if ! host_tty; then
+    ENV_ARGS+=(-e CLAUDE_DOCKER_NO_BANNER=1 -e CLAUDE_DOCKER_NO_VERSION=1)
+  elif [ -n "${CLAUDE_DOCKER_NO_BANNER:-}" ]; then
     ENV_ARGS+=(-e CLAUDE_DOCKER_NO_BANNER=1)
   fi
   "$RUNTIME" run --rm -it --init \

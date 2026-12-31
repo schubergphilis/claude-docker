@@ -3985,7 +3985,7 @@ YML
 @test "run_container: hands everything to the runtime" {
   MOUNT_ARGS=(-v a:b) ENV_ARGS=(-e TERM) CWD=/workspaces/repo CMD=(claude)
   run_container
-  grep -q "^docker run --rm -it --init .* -v a:b -e TERM -e CLAUDE_DOCKER_NO_BANNER=1 -w /workspaces/repo claude-code:local claude$" "$CALLS"
+  grep -q "^docker run --rm -it --init .* -v a:b -e TERM -e CLAUDE_DOCKER_NO_BANNER=1 -e CLAUDE_DOCKER_NO_VERSION=1 -w /workspaces/repo claude-code:local claude$" "$CALLS"
 }
 
 @test "run_container: a non-root host user gets the four setup caps" {
@@ -4056,7 +4056,7 @@ YML
 @test "main: end to end with stubs" {
   run_script --ephemeral --aws "$WS" -- --resume
   [ "$status" -eq 0 ]
-  grep -q "^docker run --rm -it .*-v $WS:/workspaces/repo .*CLAUDE_DOCKER_FLAGS=aws,ephemeral -e CLAUDE_DOCKER_NO_BANNER=1 -w /workspaces/repo claude-code:local claude --resume$" "$CALLS"
+  grep -q "^docker run --rm -it .*-v $WS:/workspaces/repo .*CLAUDE_DOCKER_FLAGS=aws,ephemeral -e CLAUDE_DOCKER_NO_BANNER=1 -e CLAUDE_DOCKER_NO_VERSION=1 -w /workspaces/repo claude-code:local claude --resume$" "$CALLS"
 }
 
 @test "main: -- --resume <session-id> reaches claude unchanged" {
@@ -4672,6 +4672,12 @@ allowlist_main() {
   [ "$(cat "$BATS_TEST_TMPDIR/caddy/policy.caddy")" = "route /x { respond 1 }" ]
 }
 
+@test "--help: lists CLAUDE_DOCKER_NO_BANNER and says it turns the banner off" {
+  local env
+  env=$(print_help | sed -n '/^  CLAUDE_DOCKER_NO_BANNER /,/^  CLAUDE_DOCKER_CONFIG_DIR/p')
+  [[ "$env" == *"banner"* ]]
+}
+
 @test "--help: documents --egress-allowlist and its env var" {
   local flag env
   # The flag's own entry: from its name to the next flag.
@@ -4958,4 +4964,11 @@ secrets_setup() {
   host_tty() { return 0; }
   CLAUDE_DOCKER_NO_BANNER=yes run_container
   grep -q -- "-e CLAUDE_DOCKER_NO_BANNER=1 " "$CALLS"
+  run ! grep -q -- "CLAUDE_DOCKER_NO_VERSION" "$CALLS"
+}
+
+@test "run_container: redirected output passes CLAUDE_DOCKER_NO_VERSION=1" {
+  host_tty() { return 1; }
+  run_container
+  grep -q -- "-e CLAUDE_DOCKER_NO_VERSION=1 " "$CALLS"
 }

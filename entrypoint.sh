@@ -467,10 +467,13 @@ stderr_tty() { [ -t 2 ]; }
 
 # Say which image this is (#337), from the file the Dockerfile writes. On a
 # terminal the banner carries it; CLAUDE_DOCKER_NO_BANNER (the user's, or set
-# by run.sh when the host side is redirected) leaves the plain line. Never
-# fails: an image without the file still starts.
+# by run.sh when the host side is redirected) leaves the plain line.
+# CLAUDE_DOCKER_NO_VERSION, set by run.sh only when the host's stdout or stderr
+# is redirected, prints nothing: with -t the line would land in the redirected
+# file. Never fails: an image without the file still starts.
 print_version() {
   local key value version="" revision="" built="" details=""
+  [ -z "${CLAUDE_DOCKER_NO_VERSION:-}" ] || return 0
   if [ -r "$BUILD_INFO" ]; then
     while read -r key value; do
       case $key in
