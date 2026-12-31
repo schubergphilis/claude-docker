@@ -733,6 +733,29 @@ secret_var_names() {
   done < <(env -0) | LC_ALL=C sort
 }
 
+# The host environment as main() found it, one NAME=value per element, taken
+# before any other code runs. Read at lookup time instead, a local of run.sh
+# with the same name as an exported variable would hide its value from env.
+snapshot_host_env() {
+  _CD_HOST_ENV=()
+  while IFS= read -r -d '' _cd_kv; do
+    _CD_HOST_ENV+=("$_cd_kv")
+  done < <(env -0)
+}
+
+# The value of NAME in the host environment, or nothing. Not ${!NAME}: indirect
+# expansion also reads run.sh's own variables (a local named host, say), so a
+# name the user never exported would pass as set.
+host_env_value() {
+  local kv i=0
+  while [ "$i" -lt "${#_CD_HOST_ENV[@]}" ]; do
+    kv="${_CD_HOST_ENV[$i]}"
+    case "$kv" in "$1="*) printf '%s' "${kv#"$1="}"; return 0 ;; esac
+    i=$((i + 1))
+  done
+  return 1
+}
+
 # --secrets: read every exported CLAUDE_DOCKER_SECRET_<NAME> into the SECRET_*
 # arrays, or exit 1. The value is '<host>[:port] <scheme> <spec>':
 #   bearer VAR              Authorization: Bearer $VAR
@@ -820,10 +843,10 @@ parse_secret_sites() {
       # Caddy can't serve TLS and plain HTTP on one port.
       [ "$port" != 8080 ] || secret_fail "$name" "uses port 8080, which collides with the --api proxy port; use --api-direct, or another port"
     fi
-    [ -n "${!keyvar:-}" ] || secret_fail "$name" "names a key variable that is unset or empty (it takes the variable's name, not the key)"
+    [ -n "$(host_env_value "$keyvar")" ] || secret_fail "$name" "names a key variable that is unset or empty (it takes the variable's name, not the key)"
     if [ "$scheme" = basic ]; then
-      [ -n "${!uservar:-}" ] || secret_fail "$name" "names a user variable that is unset or empty"
-      case "${!uservar}" in *:*) secret_fail "$name" "names a user variable whose value contains ':', which Basic auth can't carry" ;; esac
+      [ -n "$(host_env_value "$uservar")" ] || secret_fail "$name" "names a user variable that is unset or empty"
+      case "$(host_env_value "$uservar")" in *:*) secret_fail "$name" "names a user variable whose value contains ':', which Basic auth can't carry" ;; esac
     fi
     SECRET_NAMES+=("$name") SECRET_HOSTS+=("$host") SECRET_PORTS+=("$port") SECRET_SCHEMES+=("$scheme")
     SECRET_HEADERS+=("$header") SECRET_VARS+=("$keyvar") SECRET_USERVARS+=("$uservar")
@@ -3271,9 +3294,9 @@ start_auth_sidecar() {
     # The complete header value, computed host-side like the gh and glab ones.
     secret_var="${SECRET_VARS[$s]}" secret_user="${SECRET_USERVARS[$s]}"
     case "${SECRET_SCHEMES[$s]}" in
-      bearer) secret_value="Bearer ${!secret_var}" ;;
-      basic) secret_value="Basic $(printf '%s' "${!secret_user}:${!secret_var}" | base64 | tr -d '\n')" || exit 1 ;;
-      *) secret_value="${!secret_var}" ;;
+      bearer) secret_value="Bearer $(host_env_value "$secret_var")" ;;
+      basic) secret_value="Basic $(printf '%s' "$(host_env_value "$secret_user"):$(host_env_value "$secret_var")" | base64 | tr -d '\n')" || exit 1 ;;
+      *) secret_value="$(host_env_value "$secret_var")" ;;
     esac
     export "SECRET_PROXY_${secret_name}_SITE=$secret_site" \
       "SECRET_PROXY_${secret_name}_UPSTREAM=https://$secret_site" \
@@ -4658,6 +4681,7 @@ report_sidecar_exit() {
 
 main() {
   set -euo pipefail
+  snapshot_host_env
   init_shell
   parse_args "$@"
   validate_opts
