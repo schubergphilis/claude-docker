@@ -39,7 +39,7 @@ The container narrows blast radius vs. running `claude --yolo` on the host, but 
     - the build script of the package `pnpm dlx` executes;
     - uv building a package from source (an sdist) through its PEP 517 build backend, which is arbitrary code. `no-build = true` or `--only-binary :all:` refuses sdists.
   - **npm release-age window (`--npm-cooldown`):** sets `min-release-age=1` in npm's global config (`/usr/etc/npmrc`), so `npm install` and `npx` skip versions published less than a day ago.
-    - A fresh exact pin fails with `ETARGET` and a range with no older match fails with `ENOVERSIONS`, both worded as if the version doesn't exist. `--min-release-age=0` overrides it once, and a user or project `.npmrc` or an `npm_config_*` variable overrides it too.
+    - An exact pin, or a range, that matches only versions newer than a day fails with `ETARGET`, worded as if the version doesn't exist. `ENOVERSIONS` appears only when no version of the package is old enough at all. `--min-release-age=0` overrides it once, and a user or project `.npmrc` or an `npm_config_*` variable overrides it too.
     - `npm ci` is unaffected when the lockfile has `resolved` URLs, as it does unless `omit-lockfile-registry-resolved` is set.
     - `npm audit fix` can't install a fix published within that day and exits non-zero; use `min-release-age-exclude` or a one-off override.
     - A feed that doesn't return publish times gets no window.

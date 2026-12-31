@@ -540,6 +540,10 @@ ART
 set_npm_cooldown() {
   [ "${CLAUDE_DOCKER_NPM_COOLDOWN:-}" = 1 ] || return 0
   unset CLAUDE_DOCKER_NPM_COOLDOWN
+  # npm derives its global config path from `prefix`, so a prefix set in a
+  # user ~/.npmrc (or an earlier `npm config set prefix`) would send npm to
+  # another file and drop the window. Pin the path for the session.
+  export NPM_CONFIG_GLOBALCONFIG=$NPM_GLOBALCONFIG
   grep -qs '^[[:space:]]*min-release-age[[:space:]]*=' "$NPM_GLOBALCONFIG" && return 0
   # The leading newline covers a file whose last line has none.
   if ! { mkdir -p "${NPM_GLOBALCONFIG%/*}" \

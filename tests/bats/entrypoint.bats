@@ -934,3 +934,17 @@ build_info() {
   [ "$status" -eq 1 ]
   [[ "$output" == *"could not write"* ]]
 }
+
+@test "set_npm_cooldown: pins npm's global config path, so a prefix cannot move it" {
+  CLAUDE_DOCKER_NPM_COOLDOWN=1
+  NPM_CONFIG_GLOBALCONFIG=/elsewhere/npmrc
+  set_npm_cooldown
+  [ "$NPM_CONFIG_GLOBALCONFIG" = "$NPM_GLOBALCONFIG" ]
+  grep -qx 'min-release-age=1' "$NPM_GLOBALCONFIG"
+}
+
+@test "set_npm_cooldown: leaves the global config path alone without the flag" {
+  unset CLAUDE_DOCKER_NPM_COOLDOWN NPM_CONFIG_GLOBALCONFIG
+  set_npm_cooldown
+  [ -z "${NPM_CONFIG_GLOBALCONFIG:-}" ]
+}
