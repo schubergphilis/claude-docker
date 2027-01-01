@@ -91,7 +91,8 @@
 
   <!-- Model traffic -->
   <path d="M570,300 C620,300 640,244 679,244" fill="none" stroke="#4a5361" stroke-width="2.5" marker-end="url(#arrow)"/>
-  <path d="M570,340 C760,345 1035,345 1035,311" fill="none" stroke="#4a5361" stroke-width="2.5" stroke-dasharray="7 6" marker-end="url(#arrow)"/>
+  <path d="M570,344 H1023 Q1035,344 1035,332 V312" fill="none" stroke="#4a5361" stroke-width="2.5" stroke-dasharray="7 6" marker-end="url(#arrow)"/>
+  <text x="800" y="330" font-size="11" fill="#5a6270" text-anchor="middle">prompts / completions</text>
   <text x="645" y="196" font-size="11" fill="#5a6270" text-anchor="middle">prompts /</text>
   <text x="645" y="210" font-size="11" fill="#5a6270" text-anchor="middle">completions</text>
 
