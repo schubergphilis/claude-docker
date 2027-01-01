@@ -118,7 +118,7 @@ RUN install -d -m 0755 /etc/apt/keyrings \
 # the next upstream release the way pinning against Ubuntu's own archive would.
 FROM base AS task
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
-ARG TASK_VERSION=3.53.1
+ARG TASK_VERSION=3.55.0
 RUN apt-get update && apt-get install -y --no-install-recommends gnupg \
  && . /etc/os-release \
  && install -d -m 0755 /etc/apt/keyrings \
