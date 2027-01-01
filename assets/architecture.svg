@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="715" viewBox="0 0 1160 715" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="1000" viewBox="0 0 1160 1000" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title>claude-docker architecture</title>
-  <desc>You give a task to Claude Code, which runs in the claude-docker container on your machine with your mounted workspace and opt-in config. It talks to one model backend (a gateway such as LiteLLM via --api, or the Anthropic API directly) and to your Git forge (Azure DevOps via --az, GitLab via --glab, GitHub via --gh). The container sees only the directories you pass in, gets host credentials only with an opt-in flag, and is removed when the session ends.</desc>
+  <desc>You give a task to Claude Code, which runs in the claude-docker container on your machine with your mounted workspace and opt-in config. It talks to one model backend (a gateway such as LiteLLM via --api, or the Anthropic API directly) and to your Git forge (Azure DevOps via --az, GitLab via --glab, GitHub via --gh), and to other services you opt into: Jira via --secrets, Terraform Cloud via --tfe, AWS via --aws. The container sees only the directories you pass in, gets host credentials only with an opt-in flag, and is removed when the session ends.</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#4a5361"/>
     </marker>
     <g id="asterisk" stroke="#d97757" stroke-width="5" stroke-linecap="round">
@@ -17,7 +17,7 @@
     </g>
   </defs>
 
-  <rect width="1160" height="715" fill="#ffffff"/>
+  <rect width="1160" height="1000" fill="#ffffff"/>
 
   <!-- Title -->
   <text x="20" y="55" font-size="34" font-weight="700" fill="#111">claude-docker<tspan font-size="24" font-weight="400" fill="#5a6270">: the harness that runs Claude Code in a container</tspan></text>
@@ -33,7 +33,7 @@
   <path d="M58,284 C58,266 102,266 102,284 Z" fill="#4a5361"/>
   <text x="80" y="322" font-size="17" font-weight="700" fill="#111" text-anchor="middle">You</text>
   <text x="80" y="342" font-size="13" fill="#5a6270" text-anchor="middle">prompt / task</text>
-  <line x1="122" y1="262" x2="172" y2="262" stroke="#4a5361" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <path d="M122,262 H160 V300 H198" fill="none" stroke="#4a5361" stroke-width="2.5" marker-end="url(#arrow)"/>
 
   <!-- Container -->
   <rect x="180" y="180" width="410" height="495" rx="14" fill="#eef3fc" stroke="#3b6fd8" stroke-width="3"/>
@@ -61,7 +61,7 @@
   <circle cx="420" cy="440" r="4" fill="#4a5361"/>
   <text x="442" y="434" font-size="15" font-weight="700" fill="#111">Config</text>
   <text x="442" y="455" font-size="12" fill="#5a6270">model endpoint,</text>
-  <text x="442" y="471" font-size="12" fill="#5a6270">forge tokens</text>
+  <text x="442" y="471" font-size="12" fill="#5a6270">forge and API keys</text>
   <text x="442" y="487" font-size="12" fill="#5a6270">(opt-in per flag)</text>
 
   <!-- Isolation -->
@@ -90,8 +90,9 @@
   <text x="946" y="274" font-size="12.5" fill="#333">your Claude login or API key</text>
 
   <!-- Model traffic -->
-  <path d="M570,300 C620,300 640,244 676,244" fill="none" stroke="#4a5361" stroke-width="2.5" marker-end="url(#arrow)"/>
-  <path d="M570,340 C760,345 940,345 1035,314" fill="none" stroke="#4a5361" stroke-width="2.5" stroke-dasharray="7 6" marker-end="url(#arrow)"/>
+  <path d="M570,300 H625 V244 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <path d="M570,344 H1035 V312" fill="none" stroke="#4a5361" stroke-width="2.5" stroke-dasharray="7 6" marker-end="url(#arrow)"/>
+  <text x="800" y="330" font-size="11" fill="#5a6270" text-anchor="middle">prompts / completions</text>
   <text x="645" y="196" font-size="11" fill="#5a6270" text-anchor="middle">prompts /</text>
   <text x="645" y="210" font-size="11" fill="#5a6270" text-anchor="middle">completions</text>
 
@@ -115,9 +116,32 @@
   <text x="708" y="634" font-size="13" fill="#333">github.com via --gh; Enterprise Server via --gh-direct</text>
   <text x="708" y="652" font-size="13" fill="#5a6270">pull requests, issues</text>
 
-  <!-- Forge traffic -->
-  <path d="M570,450 C625,450 630,530 674,530" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-  <text x="645" y="588" font-size="11" fill="#5a6270" text-anchor="middle">clone, push,</text>
-  <text x="645" y="602" font-size="11" fill="#5a6270" text-anchor="middle">PRs, MRs,</text>
-  <text x="645" y="616" font-size="11" fill="#5a6270" text-anchor="middle">issues</text>
+  <!-- Other services (opt-in) -->
+  <rect x="668" y="696" width="484" height="289" rx="16" fill="none" stroke="#9aa3b0" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="686" y="716" font-size="14" font-weight="700" letter-spacing="2" fill="#5a6270">INTERACTING WITH APIs: OPT IN</text>
+  <rect x="680" y="727" width="460" height="72" rx="12" fill="#fff" stroke="#0052cc" stroke-width="2.5"/>
+  <rect x="680" y="727" width="10" height="72" rx="4" fill="#0052cc"/>
+  <text x="708" y="754" font-size="18" font-weight="700" fill="#111">Jira Cloud</text>
+  <text x="708" y="774" font-size="13" fill="#333">api.atlassian.com via --secrets: the key stays in the sidecar</text>
+  <text x="708" y="790" font-size="13" fill="#5a6270">the agent gets a placeholder; the key goes to that host only</text>
+
+  <rect x="680" y="811" width="460" height="72" rx="12" fill="#fff" stroke="#7b42bc" stroke-width="2.5"/>
+  <rect x="680" y="811" width="10" height="72" rx="4" fill="#7b42bc"/>
+  <text x="708" y="838" font-size="18" font-weight="700" fill="#111">Terraform Cloud</text>
+  <text x="708" y="858" font-size="13" fill="#333">app.terraform.io via --tfe: token file mounted :ro</text>
+  <text x="708" y="874" font-size="13" fill="#5a6270">no sidecar: the token is in the container</text>
+
+  <rect x="680" y="895" width="460" height="72" rx="12" fill="#fff" stroke="#ff9900" stroke-width="2.5"/>
+  <rect x="680" y="895" width="10" height="72" rx="4" fill="#ff9900"/>
+  <text x="708" y="922" font-size="18" font-weight="700" fill="#111">AWS</text>
+  <text x="708" y="942" font-size="13" fill="#333">AWS APIs via --aws: ~/.aws config and SSO mounted :ro</text>
+  <text x="708" y="958" font-size="13" fill="#5a6270">no sidecar: AWS env keys are forwarded when set</text>
+
+  <!-- Forge and service traffic: one elbow from Config to each target, no shared bus -->
+  <path d="M570,412 H655 V436 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M570,430 H645 V530 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M570,448 H635 V624 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M570,466 H625 V763 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M570,484 H615 V847 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M570,496 H605 V931 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
 </svg>
