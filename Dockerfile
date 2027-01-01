@@ -156,7 +156,8 @@ RUN . /tmp/glab.env; set -e; ARCH=$(dpkg --print-architecture); \
 # Version + download URL + sha256 from the generated pins/awscli.env. URL sourced
 # from the fragment so the pinned sha256 covers exactly what is fetched (the URL
 # is single-sourced in update_pins.py, not rebuilt here). The installer's default
-# layout (/usr/local/aws-cli, /usr/local/bin/aws) is what the final image copies.
+# layout is what the final image uses: /usr/local/aws-cli is copied, and the
+# bin links are made in the final stage.
 FROM base AS awscli
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 RUN apt-get update && apt-get install -y --no-install-recommends unzip \
@@ -345,16 +346,21 @@ COPY --from=task /etc/apt/sources.list.d/task.list /etc/apt/sources.list.d/task.
 COPY --from=task /usr/bin/task /usr/bin/task
 COPY --from=glab /opt/glab/usr/ /usr/
 COPY --from=awscli /usr/local/aws-cli /usr/local/aws-cli
-COPY --from=awscli /usr/local/bin/aws /usr/local/bin/aws
-COPY --from=awscli /usr/local/bin/aws_completer /usr/local/bin/aws_completer
 COPY --from=uv /usr/local/bin/uv /usr/local/bin/uv
 COPY --from=uv /usr/local/bin/uvx /usr/local/bin/uvx
 # Before the npm layers: az moves monthly, claude-code near-daily.
 COPY --from=az /opt/az /opt/az
 COPY --from=az /usr/local/bin/az /usr/local/bin/az
 COPY --from=tfenv /opt/tfenv /opt/tfenv
-COPY --from=tfenv /usr/local/bin/tfenv /usr/local/bin/tfenv
-COPY --from=tfenv /usr/local/bin/terraform /usr/local/bin/terraform
+# These symlinks are made here, not copied: COPY dereferences a symlink that is
+# named as its source, so a copied aws or tfenv would sit in /usr/local/bin as a
+# plain file. The PyInstaller aws then looks for its libpython beside that file,
+# and tfenv finds its helpers under /usr/local/lib. The directories they point
+# into are copied above and below, so the links resolve.
+RUN ln -s /usr/local/aws-cli/v2/current/bin/aws /usr/local/bin/aws \
+ && ln -s /usr/local/aws-cli/v2/current/bin/aws_completer /usr/local/bin/aws_completer \
+ && ln -s /opt/tfenv/bin/tfenv /usr/local/bin/tfenv \
+ && ln -s /opt/tfenv/bin/terraform /usr/local/bin/terraform
 
 # npm itself, replacing the one the Node tarball bundles. npm vendors its
 # dependencies (undici, brace-expansion, tar, …), so their CVEs are cleared only
