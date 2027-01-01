@@ -6,39 +6,20 @@
 # Ubuntu (not Debian): only ubuntu:26.04 ships git ≥ 2.48 in its main archive,
 # needed for the `extensions.relativeWorktrees` repo extension. Rationale and
 # alternatives in openspec/changes/worktree-relative-paths/design.md.
-FROM ubuntu:resolute-20261123@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+#
+# Multi-stage build. Each downloaded tool is fetched, verified and unpacked in
+# its own stage, and the final image COPYs only the installed files from it.
+# Fetch-only packages (gnupg, unzip, the xz tool) stay in the stages that need
+# them and never reach the final image. Stages FROM `base` (the shared Ubuntu
+# setup below) build in parallel under BuildKit. The final stage is `base` plus
+# the runtime packages and the COPYs, in the same order as the layers they
+# replaced.
+FROM ubuntu:resolute-20261123@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
 
 # pipefail propagates failures in RUN ... | ... — without this, a failed curl
 # into tee/sha256sum silently succeeds and the build continues with bad data.
+# SHELL resets per stage, so every stage below repeats it.
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
-
-# nodejs stays a MANUAL pin: NodeSource's apt repo is signed, and its publish
-# dates aren't cleanly machine-readable for the soak, so update_pins.py leaves
-# it alone and only reminds the operator to check it.
-# NODE_VERSION format is NodeSource's: <upstream>-1nodesource1.
-# Bump with: curl -fsSL https://deb.nodesource.com/node_24.x/dists/nodistro/main/binary-amd64/Packages.gz | gunzip | grep -E '^(Package|Version):' | head -4
-ARG NODE_VERSION=24.22.1-1nodesource1
-
-# task (go-task) is the same class of MANUAL pin as nodejs above: it installs from
-# a signed apt repo (Cloudsmith), and update_pins.py only knows how to pin direct
-# downloads by URL + sha256, so it never rewrites this ARG. It does REPORT on it:
-# each run reads the same Packages index as the command below (for the suite the
-# FROM tag names) and flags the pin when a newer version has been published. That
-# report is the only thing watching this pin — Cloudsmith retains every published
-# version, so a stale pin keeps building successfully and forever.
-# Bump with (stanza-scoped and sorted, so it agrees with update_pins.py rather
-# than trusting the index's happens-to-be-newest-first order):
-# Bump with: curl -fsSL https://dl.cloudsmith.io/public/task/task/deb/ubuntu/dists/resolute/main/binary-amd64/Packages.gz | gunzip | awk '/^Package: task$/{t=1} /^Version:/{if(t){print $2; t=0}} /^$/{t=0}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1
-ARG TASK_VERSION=3.53.1
-
-# Every other tool's version (and per-arch sha256) is a GENERATED pin under
-# pins/<tool>.env — NOT an ARG. Each install RUN below COPYs and sources its
-# fragment, so `docker build .` is reproducible from the committed lockfile with
-# no --build-arg. Refresh them with uv run scripts/update_pins.py (see
-# docs/maintenance.md): it selects the newest stable version already past its
-# soak window (7 days; 1 day for claude-code) and recomputes the hashes. The
-# soak policy that used to be hand-applied here now lives in that script. To
-# override a single tool: uv run scripts/update_pins.py --pin <tool>=<version>.
 
 # Make apt runnable under --cap-drop ALL at runtime. Two pieces:
 #  1. APT::Sandbox::User "root" stops the http method from setgroups()→_apt
@@ -74,74 +55,47 @@ RUN if getent passwd ubuntu >/dev/null; then userdel -r ubuntu; fi \
 # since no rebuild against a patched stdlib exists yet.
 RUN ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 && rm -f /usr/bin/pebble
 
-# NodeSource ships Node 24 LTS pinned to upstream releases — Ubuntu's archive
-# `nodejs` tracks an older minor and isn't LTS-pinned. `nodistro` is
-# NodeSource's distro-independent codename (works on any Debian/Ubuntu).
-# The npm NodeSource bundles is replaced by a pinned one further down (see the
-# npm layer before the npm-backed CLIs).
-# openssl, libssl3t64 and openssl-provider-legacy are named explicitly so apt
-# upgrades them past the base image's 3.5.5-1ubuntu3.3 (CVE-2026-84782, fixed
-# in 3.5.5-1ubuntu3.6, which no ubuntu:26.04 tag carries yet) — drop them at
-# the next base-image bump that ships the fix.
-# libcurl4t64 and libcurl3t64-gnutls (git's libcurl) are named for
-# CVE-2026-92392, fixed in 8.18.0-1ubuntu2.8. A fresh build already gets that,
-# but CI's gha cache kept serving this layer with 8.18.0-1ubuntu2.7 (see
-# .trivyignore); naming them changes the RUN, so the layer is rebuilt. Drop
-# them together with the openssl names.
-# libbrotli1 (curl's brotli) is named for CVE-2026-111497, fixed in
-# 1.2.0-3ubuntu0.1. Same stale-cache pattern: a fresh build gets the fix, CI's
-# gha cache served 1.2.0-3build1. Drop at the next base-image bump.
-# libc-bin is named for CVE-2026-136270, fixed in 2.43-2ubuntu2.8: the
-# resolute-20261123 base still ships 2.43-2ubuntu2.7. Drop at the next
-# base-image bump.
-# passwd and login.defs (both from shadow) are named for CVE-2026-150246, fixed
-# in 1:4.17.4-2ubuntu3.2: the resolute-20261123 base still ships
-# 1:4.17.4-2ubuntu3 (#318). Drop at the next base-image bump.
-# apt and libapt-pkg7.0 are named for CVE-2026-109518, fixed in
-# 3.2.1ubuntu0.1: the digest-pinned base still ships 3.2.0 and CI's gha cache
-# kept serving this layer stale. Naming them changes the RUN, so the layer is
-# rebuilt against the current archive. Drop at the next base-image bump.
-# apt is spelled "apt" (quoted, no '='): bare `apt` next to `apt-get` trips
-# dockle DKL-DI-0003 (space-split tokens, quotes kept, any 2 of {apt-get, apt,
-# dist-upgrade}); `apt=<ver>` trips CIS-DI-0010 (every NAME=value word is
-# FATAL unless on dockle-accept-key, see docker.yml). Only the post-merge
-# publish run executes dockle. The shell strips the quotes, so apt-get sees apt.
+# What every stage needs to fetch and unpack: curl to download, ca-certificates
+# for TLS, xz-utils for the Node tarball. Not in the final image's own apt layer
+# below, which names curl again (users and scripts need it there).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    "apt" libapt-pkg7.0 libc-bin passwd login.defs \
-    ca-certificates curl gnupg \
- && install -d -m 0755 /etc/apt/keyrings \
- && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
-      | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
- && chmod go+r /etc/apt/keyrings/nodesource.gpg \
- && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" \
-      > /etc/apt/sources.list.d/nodesource.list \
- && apt-get update \
- && apt-get install -y --no-install-recommends \
-      "nodejs=${NODE_VERSION}" \
-      openssl \
-      libssl3t64 \
-      openssl-provider-legacy \
-      libcurl4t64 \
-      libcurl3t64-gnutls \
-      libbrotli1 \
-      git \
-      git-lfs \
-      tmux \
-      ncurses-term \
-      jq \
-      less \
-      openssh-client \
-      unzip \
- && git lfs install --system --skip-repo \
- && git config --system branch.autoSetupMerge false \
+    ca-certificates curl xz-utils \
  && rm -rf /var/lib/apt/lists/*
-# branch.autoSetupMerge=false: a workspace's .git/config is read-only in a
-# session (run.sh stage_git_overlays, #1), so creating a branch from a remote
-# one would print a failed config write for tracking it can't save. System
-# scope, not GIT_CONFIG_* env: a session that exports its own GIT_CONFIG_COUNT
-# replaces that whole set. Repo and global config still override it.
 
-# GitHub CLI (keyring fetched at build; TODO: commit the keyring to the repo)
+# ---- Node.js ---------------------------------------------------------------
+# Node 24 LTS from the official nodejs.org tarball, sha256-pinned per arch in
+# pins/node.env (the same trust model as uv and AWS CLI below): the refresh
+# tooling downloads the tarball, hashes it and soaks the version, so the build
+# fetches exactly the bytes that were hashed. No NodeSource apt repo, key or
+# python3 dependency. The tarball's bundled npm is moved out of the copied tree
+# here, since the pinned npm (pins/npm.env) is installed further down, from
+# this stage's /opt/npm-bootstrap. Headers (include/node)
+# stay so native npm modules still build offline.
+FROM base AS node
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+COPY pins/node.env /tmp/node.env
+RUN . /tmp/node.env; set -e; ARCH=$(uname -m); \
+    case "$ARCH" in \
+      x86_64)  URL="${NODE_URL_X86_64}";  SHA="${NODE_SHA256_X86_64}" ;; \
+      aarch64) URL="${NODE_URL_AARCH64}"; SHA="${NODE_SHA256_AARCH64}" ;; \
+      *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "$URL" -o /tmp/node.tar.xz \
+ && echo "${SHA}  /tmp/node.tar.xz" | sha256sum -c - \
+ && mkdir -p /opt/node \
+ && tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1 \
+ && rm -f /tmp/node.tar.xz /tmp/node.env \
+ && mv /opt/node/lib/node_modules/npm /opt/npm-bootstrap \
+ && rm -f /opt/node/bin/npm /opt/node/bin/npx \
+ && rm -f /opt/node/LICENSE /opt/node/README.md /opt/node/CHANGELOG.md \
+ && /opt/node/bin/node --version >/dev/null
+
+# ---- GitHub CLI ------------------------------------------------------------
+# Floats with Ubuntu's signed repo, as before; only the binary and the repo
+# definition (keyring + list) reach the final image, so `apt-get upgrade`
+# keeps working for gh exactly as it did.
+FROM base AS gh
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 RUN install -d -m 0755 /etc/apt/keyrings \
  && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       | tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null \
@@ -152,16 +106,21 @@ RUN install -d -m 0755 /etc/apt/keyrings \
  && apt-get install -y --no-install-recommends gh \
  && rm -rf /var/lib/apt/lists/*
 
-# Task (go-task) — the upstream apt instructions are `curl … setup.deb.sh | bash`;
-# that script is inlined here instead (fetch key, write sources.list, install), so
-# nothing pipes a remote script into a shell at build time. Repo, key and layout
-# are exactly what setup.deb.sh produces. Cloudsmith serves one pool under every
-# codename path, so $VERSION_CODENAME survives a base-image bump to a release the
-# repo has no explicit dist for.
+# ---- Task (go-task) --------------------------------------------------------
+# The upstream apt instructions are `curl … setup.deb.sh | bash`; that script is
+# inlined here instead (fetch key, write sources.list, install), so nothing
+# pipes a remote script into a shell at build time. Repo, key and layout are
+# exactly what setup.deb.sh produces. Cloudsmith serves one pool under every
+# codename path, so $VERSION_CODENAME survives a base-image bump to a release
+# the repo has no explicit dist for.
 # Version-pinned via TASK_VERSION (unlike `gh` above, which floats): Cloudsmith
-# keeps every published version in the pool, so pinning here does not break on the
-# next upstream release the way pinning against Ubuntu's own archive would.
-RUN . /etc/os-release \
+# keeps every published version in the pool, so pinning here does not break on
+# the next upstream release the way pinning against Ubuntu's own archive would.
+FROM base AS task
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+ARG TASK_VERSION=3.55.0
+RUN apt-get update && apt-get install -y --no-install-recommends gnupg \
+ && . /etc/os-release \
  && install -d -m 0755 /etc/apt/keyrings \
  && curl -fsSL https://dl.cloudsmith.io/public/task/task/gpg.046FD1186CA342F0.key \
       | gpg --dearmor -o /etc/apt/keyrings/task-archive-keyring.gpg \
@@ -172,11 +131,14 @@ RUN . /etc/os-release \
  && apt-get install -y --no-install-recommends "task=${TASK_VERSION}" \
  && rm -rf /var/lib/apt/lists/*
 
-# GitLab CLI (glab) — version + download URL + sha256 from the generated
-# pins/glab.env. The URL is sourced from the fragment (not rebuilt here), so the
-# pinned sha256 provably covers the exact .deb update_pins.py hashed — the two
-# can't drift. COPY sits immediately before its RUN so a glab pin bump only
-# rebuilds this layer and those after it, not the apt/gh layers above.
+# ---- GitLab CLI (glab) -----------------------------------------------------
+# Version + download URL + sha256 from the generated pins/glab.env. The URL is
+# sourced from the fragment (not rebuilt here), so the pinned sha256 provably
+# covers the exact .deb update_pins.py hashed — the two can't drift. The .deb is
+# unpacked with dpkg-deb -x rather than installed: glab is one static binary
+# with no maintainer scripts, so the final image gets just its files.
+FROM base AS glab
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 COPY pins/glab.env /tmp/glab.env
 RUN . /tmp/glab.env; set -e; ARCH=$(dpkg --print-architecture); \
     case "$ARCH" in \
@@ -186,12 +148,20 @@ RUN . /tmp/glab.env; set -e; ARCH=$(dpkg --print-architecture); \
     esac; \
     curl -fsSL "$URL" -o /tmp/glab.deb \
  && echo "${SHA}  /tmp/glab.deb" | sha256sum -c - \
- && apt-get install -y --no-install-recommends /tmp/glab.deb \
+ && mkdir -p /opt/glab \
+ && dpkg-deb -x /tmp/glab.deb /opt/glab \
  && rm /tmp/glab.deb /tmp/glab.env
 
-# AWS CLI v2 — version + download URL + sha256 from the generated pins/awscli.env.
-# URL sourced from the fragment so the pinned sha256 covers exactly what is
-# fetched (the URL is single-sourced in update_pins.py, not rebuilt here).
+# ---- AWS CLI v2 ------------------------------------------------------------
+# Version + download URL + sha256 from the generated pins/awscli.env. URL sourced
+# from the fragment so the pinned sha256 covers exactly what is fetched (the URL
+# is single-sourced in update_pins.py, not rebuilt here). The installer's default
+# layout is what the final image uses: /usr/local/aws-cli is copied, and the
+# bin links are made in the final stage.
+FROM base AS awscli
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends unzip \
+ && rm -rf /var/lib/apt/lists/*
 COPY pins/awscli.env /tmp/awscli.env
 RUN . /tmp/awscli.env; set -e; ARCH=$(uname -m); \
     case "$ARCH" in \
@@ -205,12 +175,15 @@ RUN . /tmp/awscli.env; set -e; ARCH=$(uname -m); \
  && /tmp/aws/install \
  && rm -rf /tmp/aws /tmp/awscli.zip /tmp/awscli.env
 
-# uv (Astral) — pinned version + sha256 verify; uvx ships in the same archive.
+# ---- uv (Astral) -----------------------------------------------------------
+# Pinned version + sha256 verify; uvx ships in the same archive.
 # gnu variant: ubuntu is glibc; musl would silently fail at runtime.
 # URL + hash pinned in pins/uv.env (not fetched from a .sha256 sidecar) so a CDN
 # swap is caught at build time, and the hash provably covers the sourced URL —
-# same trust model as the AWS CLI block above. ARCH still drives the path *inside*
+# same trust model as the AWS CLI above. ARCH still drives the path *inside*
 # the archive (uv-<arch>-unknown-linux-gnu/), which is not a download URL.
+FROM base AS uv
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 COPY pins/uv.env /tmp/uv.env
 RUN . /tmp/uv.env; set -e; ARCH=$(uname -m); \
     case "$ARCH" in \
@@ -226,19 +199,23 @@ RUN . /tmp/uv.env; set -e; ARCH=$(uname -m); \
  && install -m 0755 "/tmp/uv/uv-${ARCH}-unknown-linux-gnu/uvx" /usr/local/bin/uvx \
  && rm -rf /tmp/uv /tmp/uv.tar.gz /tmp/uv.env
 
-# Azure DevOps CLI: azure-cli-core + the azure-devops extension, not full
-# azure-cli (~500 MB of unused service modules). azure-cli-core and every
-# transitive dep come from pins/az-requirements.txt (--require-hashes), the lock
-# update_pins.py writes with pins/az.env; the build fails if they disagree.
-# Extension wheel pinned by sha256 instead of the unpinned extension index.
-# `-I` keeps PYTHONPATH and the volume-backed user site out of az. Bundled pip
-# deleted: uv installs, and pip's vendored deps are scanner findings. So is
-# ensurepip, which bundles another pip wheel, and so are Tcl/Tk, tkinter, IDLE
-# and turtle (~11 MB), a GUI stack az never imports. The
-# wrapper forces telemetry off (not relying on bypassing azure-cli's __main__),
-# points requests at the system store instead of certifi so a --az private CA
-# is trusted, and maps AZURE_DEVOPS_ORG_URL onto the extension's default org.
-# Before the npm layers: az moves monthly, claude-code near-daily.
+# ---- Azure DevOps CLI (az) -------------------------------------------------
+# azure-cli-core + the azure-devops extension, not full azure-cli (~500 MB of
+# unused service modules). azure-cli-core and every transitive dep come from
+# pins/az-requirements.txt (--require-hashes), the lock update_pins.py writes
+# with pins/az.env; the build fails if they disagree. Extension wheel pinned by
+# sha256 instead of the unpinned extension index. `-I` keeps PYTHONPATH and the
+# volume-backed user site out of az. Bundled pip deleted: uv installs, and pip's
+# vendored deps are scanner findings. So is ensurepip, which bundles another pip
+# wheel, and so are Tcl/Tk, tkinter, IDLE and turtle (~11 MB), a GUI stack az
+# never imports. The wrapper forces telemetry off (not relying on bypassing
+# azure-cli's __main__), points requests at the system store instead of certifi
+# so a --az private CA is trusted, and maps AZURE_DEVOPS_ORG_URL onto the
+# extension's default org. The stage copies /opt/az (venv + managed CPython) and
+# the wrapper; uv is copied in from the uv stage.
+FROM base AS az
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+COPY --from=uv /usr/local/bin/uv /usr/local/bin/uv
 COPY pins/az.env pins/azure-devops.env pins/az-requirements.txt /tmp/
 # SC2016: the single-quoted $… lines are the az wrapper's own text, written
 # literally into /usr/local/bin/az and expanded when az runs, not at build time.
@@ -272,14 +249,132 @@ RUN . /tmp/az.env && . /tmp/azure-devops.env \
  && AZURE_CONFIG_DIR=/tmp/azcfg az devops -h > /dev/null \
  && rm -rf "$whl" /tmp/azcfg /tmp/az.env /tmp/azure-devops.env /tmp/az-requirements.txt
 
-# npm itself, replacing the one NodeSource bundles with nodejs. npm vendors its
+# ---- tfenv -----------------------------------------------------------------
+# pure-bash terraform version manager. Arch-independent (just bash scripts), so
+# a single sha256 covers amd64 and arm64. We deliberately ship NO terraform
+# binary; the project's `.terraform-version` (or an interactive `tfenv install
+# <v>`) fetches the right version from releases.hashicorp.com at runtime, in the
+# same runtime-fetch class as `pnpm dlx`/`uvx`. Installed under /opt (not /root)
+# so image-level version bumps aren't shadowed by the claude-code-root named
+# volume at runtime.
+FROM base AS tfenv
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+COPY pins/tfenv.env /tmp/tfenv.env
+RUN . /tmp/tfenv.env \
+ && curl -fsSL "$TFENV_URL" -o /tmp/tfenv.tar.gz \
+ && echo "${TFENV_SHA256}  /tmp/tfenv.tar.gz" | sha256sum -c - \
+ && mkdir -p /opt/tfenv \
+ && tar -xzf /tmp/tfenv.tar.gz -C /opt/tfenv --strip-components=1 \
+ && ln -s /opt/tfenv/bin/tfenv /usr/local/bin/tfenv \
+ && ln -s /opt/tfenv/bin/terraform /usr/local/bin/terraform \
+ && rm /tmp/tfenv.tar.gz /tmp/tfenv.env
+
+# ---- Final image -----------------------------------------------------------
+FROM base
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+
+# Runtime packages from Ubuntu's archive, then the stage outputs. The apt names
+# below are the security pins (each one's CVE is in its comment) plus the
+# runtime set. Node's tarball links libstdc++ and libgcc; libstdc++6 is named so
+# the final image keeps it even if the base stops shipping it.
+#
+# apt is spelled "apt" (quoted, no '='): bare `apt` next to `apt-get` trips
+# dockle DKL-DI-0003 (space-split tokens, quotes kept, any 2 of {apt-get, apt,
+# dist-upgrade}); `apt=<ver>` trips CIS-DI-0010 (every NAME=value word is
+# FATAL unless on dockle-accept-key, see docker.yml). Only the post-merge
+# publish run executes dockle. The shell strips the quotes, so apt-get sees apt.
+#
+# openssl, libssl3t64 and openssl-provider-legacy are named explicitly so apt
+# upgrades them past the base image's 3.5.5-1ubuntu3.3 (CVE-2026-84782, fixed
+# in 3.5.5-1ubuntu3.6, which no ubuntu:26.04 tag carries yet) — drop them at
+# the next base-image bump that ships the fix.
+# libcurl4t64 and libcurl3t64-gnutls (git's libcurl) are named for
+# CVE-2026-92392, fixed in 8.18.0-1ubuntu2.8. A fresh build already gets that,
+# but CI's gha cache kept serving this layer with 8.18.0-1ubuntu2.7 (see
+# .trivyignore); naming them changes the RUN, so the layer is rebuilt. Drop
+# them together with the openssl names.
+# libbrotli1 (curl's brotli) is named for CVE-2026-111497, fixed in
+# 1.2.0-3ubuntu0.1. Same stale-cache pattern: a fresh build gets the fix, CI's
+# gha cache served 1.2.0-3build1. Drop at the next base-image bump.
+# libc-bin is named for CVE-2026-136270, fixed in 2.43-2ubuntu2.8: the
+# resolute-20261123 base still ships 2.43-2ubuntu2.7. Drop at the next
+# base-image bump.
+# passwd and login.defs (both from shadow) are named for CVE-2026-150246, fixed
+# in 1:4.17.4-2ubuntu3.2: the resolute-20261123 base still ships
+# 1:4.17.4-2ubuntu3 (#318). Drop at the next base-image bump.
+# apt and libapt-pkg7.0 are named for CVE-2026-109518, fixed in
+# 3.2.1ubuntu0.1: the digest-pinned base still ships 3.2.0 and CI's gha cache
+# kept serving this layer stale. Naming them changes the RUN, so the layer is
+# rebuilt against the current archive. Drop at the next base-image bump.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    "apt" libapt-pkg7.0 libc-bin passwd login.defs \
+    libstdc++6 \
+    openssl \
+    libssl3t64 \
+    openssl-provider-legacy \
+    libcurl4t64 \
+    libcurl3t64-gnutls \
+    libbrotli1 \
+    git \
+    git-lfs \
+    tmux \
+    ncurses-term \
+    jq \
+    less \
+    openssh-client \
+ && git lfs install --system --skip-repo \
+ && git config --system branch.autoSetupMerge false \
+ && rm -rf /var/lib/apt/lists/*
+# branch.autoSetupMerge=false: a workspace's .git/config is read-only in a
+# session (run.sh stage_git_overlays, #1), so creating a branch from a remote
+# one would print a failed config write for tracking it can't save. System
+# scope, not GIT_CONFIG_* env: a session that exports its own GIT_CONFIG_COUNT
+# replaces that whole set. Repo and global config still override it.
+
+# Node.js: the tarball's bin/, lib/, include/ and share/ land in /usr/local. The
+# npm that replaces the bundled one is installed in a layer further down.
+COPY --from=node /opt/node/ /usr/local/
+
+# gh and task keep their apt repo definitions (keyring + list) so `apt-get
+# upgrade` still reaches them, as in the single-stage image. Their binaries are
+# copied from the stages.
+COPY --from=gh /etc/apt/keyrings/githubcli-archive-keyring.gpg /etc/apt/keyrings/githubcli-archive-keyring.gpg
+COPY --from=gh /etc/apt/sources.list.d/github-cli.list /etc/apt/sources.list.d/github-cli.list
+COPY --from=gh /usr/bin/gh /usr/bin/gh
+COPY --from=task /etc/apt/keyrings/task-archive-keyring.gpg /etc/apt/keyrings/task-archive-keyring.gpg
+COPY --from=task /etc/apt/sources.list.d/task.list /etc/apt/sources.list.d/task.list
+COPY --from=task /usr/bin/task /usr/bin/task
+COPY --from=glab /opt/glab/usr/ /usr/
+COPY --from=awscli /usr/local/aws-cli /usr/local/aws-cli
+COPY --from=uv /usr/local/bin/uv /usr/local/bin/uv
+COPY --from=uv /usr/local/bin/uvx /usr/local/bin/uvx
+# Before the npm layers: az moves monthly, claude-code near-daily.
+COPY --from=az /opt/az /opt/az
+COPY --from=az /usr/local/bin/az /usr/local/bin/az
+COPY --from=tfenv /opt/tfenv /opt/tfenv
+# These symlinks are made here, not copied: COPY dereferences a symlink that is
+# named as its source, so a copied aws or tfenv would sit in /usr/local/bin as a
+# plain file. The PyInstaller aws then looks for its libpython beside that file,
+# and tfenv finds its helpers under /usr/local/lib. The directories they point
+# into are copied above and below, so the links resolve.
+RUN ln -s /usr/local/aws-cli/v2/current/bin/aws /usr/local/bin/aws \
+ && ln -s /usr/local/aws-cli/v2/current/bin/aws_completer /usr/local/bin/aws_completer \
+ && ln -s /opt/tfenv/bin/tfenv /usr/local/bin/tfenv \
+ && ln -s /opt/tfenv/bin/terraform /usr/local/bin/terraform
+
+# npm itself, replacing the one the Node tarball bundles. npm vendors its
 # dependencies (undici, brace-expansion, tar, …), so their CVEs are cleared only
 # by a newer npm release; pinning it in pins/npm.env lets the weekly refresh bump
 # it with the same soak, signature audit and version check as the CLIs below.
-# Its own layer, ahead of theirs, so an npm bump doesn't rerun the apt layer.
+# Its own layer, ahead of theirs, so an npm bump doesn't rerun the node layers.
+# The tarball's npm was moved out of the copied tree by the node stage, so it
+# is not in any layer here. It is bind-mounted from that stage for this one
+# RUN only, and runs the install through node: the bootstrap is not on PATH
+# and leaves no copy behind.
 COPY pins/npm.env /tmp/npm.env
-RUN . /tmp/npm.env \
- && npm install -g --ignore-scripts "npm@${NPM_VERSION}" \
+RUN --mount=type=bind,from=node,source=/opt/npm-bootstrap,target=/tmp/npm-bootstrap \
+    . /tmp/npm.env \
+ && node /tmp/npm-bootstrap/bin/npm-cli.js install -g --ignore-scripts "npm@${NPM_VERSION}" \
  && npm cache clean --force \
  && rm /tmp/npm.env
 
@@ -331,26 +426,6 @@ RUN . /tmp/claude-code.env && . /tmp/openspec.env && . /tmp/pnpm.env \
     fi \
  && npm cache clean --force \
  && rm /tmp/claude-code.env /tmp/openspec.env /tmp/pnpm.env
-
-# tfenv — pure-bash terraform version manager. Arch-independent (just
-# bash scripts), so a single sha256 covers amd64 and arm64. We deliberately
-# ship NO terraform binary; the project's `.terraform-version` (or an
-# interactive `tfenv install <v>`) fetches the right version from
-# releases.hashicorp.com at runtime, in the same runtime-fetch class as
-# `pnpm dlx`/`uvx`. Installed under /opt (not /root) so image-level
-# version bumps aren't shadowed by the claude-code-root named volume.
-# Placed after the heavier npm install so a tfenv version bump doesn't
-# invalidate that layer's cache (tfenv pins move far less often than the
-# claude-code/openspec/pnpm pins above).
-COPY pins/tfenv.env /tmp/tfenv.env
-RUN . /tmp/tfenv.env \
- && curl -fsSL "$TFENV_URL" -o /tmp/tfenv.tar.gz \
- && echo "${TFENV_SHA256}  /tmp/tfenv.tar.gz" | sha256sum -c - \
- && mkdir -p /opt/tfenv \
- && tar -xzf /tmp/tfenv.tar.gz -C /opt/tfenv --strip-components=1 \
- && ln -s /opt/tfenv/bin/tfenv /usr/local/bin/tfenv \
- && ln -s /opt/tfenv/bin/terraform /usr/local/bin/terraform \
- && rm /tmp/tfenv.tar.gz /tmp/tfenv.env
 
 # Plain `tmux` mode swallows Shift+Enter so Claude's prompt sees only Enter,
 # forcing users to type `\` for a literal newline. `always` is required
