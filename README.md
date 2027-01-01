@@ -43,14 +43,16 @@ The build needs BuildKit — on a Homebrew `docker` CLI with Colima, see [BuildK
 
 ### Prebuilt image
 
-Building from your checkout stays fully supported, and `run.sh` still defaults to `claude-code:local`. Released versions are also published to `ghcr.io/schubergphilis/claude-docker` for `linux/amd64` and `linux/arm64`; point the wrapper at one with the `CLAUDE_DOCKER_IMAGE` override:
+Building from your checkout stays fully supported, and `run.sh` still defaults to `claude-code:local`. Released versions are also published to `ghcr.io/schubergphilis/claude-docker` for `linux/amd64` and `linux/arm64`; point the wrapper at one with the `CLAUDE_DOCKER_IMAGE` override.
+
+The latest release is **v2.3.0**. Pull it by its digest, which names one exact image on both architectures, so what you run is what this README shows:
 
 ```bash
-docker pull ghcr.io/schubergphilis/claude-docker:v0.1.0
-export CLAUDE_DOCKER_IMAGE=ghcr.io/schubergphilis/claude-docker:v0.1.0
+docker pull ghcr.io/schubergphilis/claude-docker:v2.3.0@sha256:93c65d327a333e887b1c7dee027b212bdec26cc2357ed73ef744ae98eda73069
+export CLAUDE_DOCKER_IMAGE=ghcr.io/schubergphilis/claude-docker:v2.3.0@sha256:93c65d327a333e887b1c7dee027b212bdec26cc2357ed73ef744ae98eda73069
 ```
 
-Pin the full `v`-prefixed tag — there is no `latest` and no `:0.1`. Only `linux/amd64` passes the publish pipeline's dockle, dive and grype scans; `linux/arm64` is published without them. See [Prebuilt image from GHCR](docs/installation.md#prebuilt-image-from-ghcr) for release candidates and the scan-coverage detail.
+Keep the full `v`-prefixed tag in the reference: it tells you the version, and Docker pulls by the digest after the `@`. There is no `latest` and no `:2.3`. This README is updated for each new stable release. Only `linux/amd64` passes the publish pipeline's dockle, dive and grype scans; `linux/arm64` is published without them. See [Prebuilt image from GHCR](docs/installation.md#prebuilt-image-from-ghcr) for release candidates and the scan-coverage detail.
 
 ## Documentation
 

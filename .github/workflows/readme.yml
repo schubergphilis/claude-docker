@@ -1,0 +1,144 @@
+# yamllint disable rule:line-length
+---
+name: README
+
+# README.md names the latest stable release and pulls its image by digest.
+# Once a tag's image is published, this reads the digest the registry holds
+# for the tag and opens a pull request that moves the README to it, so the
+# README always shows the version users should run.
+#
+# docker.yml calls this after its publishing job, the same ordering homebrew.yml
+# relies on: a tag whose scan fails publishes nothing, so the README never
+# names an image that is not there. Release candidates are skipped, as they
+# are for Homebrew.
+#
+# The dispatch is the fallback for a tag whose README update did not happen;
+# re-running docker.yml cannot do it, since it refuses a tag that is already
+# published.
+"on":
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag the README should name
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag the README should name, e.g. v1.2.3
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # Two updates at once would race on main's README. Never cancel one in
+  # flight; it may be mid-push.
+  group: readme
+  cancel-in-progress: false
+
+jobs:
+  readme:
+    name: Point the README at the published image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # The digest is read from the registry rather than passed from the
+      # publishing job: it is the index digest of the tag, which is what the
+      # README pulls. A tag is never replaced (docker.yml refuses that), so
+      # the digest read here is the one that was published.
+      - name: Check the tag is a published stable release
+        id: tag
+        env:
+          TAG: ${{ inputs.tag }}
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "${TAG} is not a stable vX.Y.Z tag, so the README does not name it." >> "$GITHUB_STEP_SUMMARY"
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "${IMAGE,,}:${TAG}" 2>/dev/null | tr -d '"')"; then
+            echo "::error title=Image not published::${IMAGE,,}:${TAG} is not published, so the README would name an image that does not exist. Publish it first: gh workflow run docker.yml --ref ${TAG}"
+            exit 1
+          fi
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=No digest::Could not read a digest for ${IMAGE,,}:${TAG}."
+            exit 1
+          fi
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "stable=true" >> "$GITHUB_OUTPUT"
+
+      # main, not the tag: the README is edited on the default branch.
+      - if: steps.tag.outputs.stable == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          # No persisted credentials: only the push below needs write access,
+          # and it authenticates explicitly.
+          persist-credentials: false
+
+      - name: Open the pull request
+        if: steps.tag.outputs.stable == 'true'
+        env:
+          TAG: ${{ inputs.tag }}
+          DIGEST: ${{ steps.tag.outputs.digest }}
+          # A pull request opened with GITHUB_TOKEN holds its checks until a
+          # maintainer approves the run, as homebrew.yml's does.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+
+          # Prints the version the README named, or nothing when it already
+          # names this tag or a newer one.
+          current="$(scripts/update-readme-image.sh "${TAG}" "${DIGEST}")"
+          if [[ -z "${current}" ]]; then
+            exit 0
+          fi
+
+          # docs: a merged docs change adds a patch to release.yml's draft, as
+          # any non-feat merge does, but publishes nothing. A maintainer
+          # publishes the draft only when there is more in it than this.
+          title="docs(readme): point the README at claude-docker ${version}"
+          branch="readme/${TAG}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B "${branch}"
+          git commit -m "${title}" -m "Automated by .github/workflows/readme.yml after ${TAG}'s image was published, pinned to ${DIGEST}." -- README.md
+          # The token goes in a header passed through git's environment, the
+          # way actions/checkout does it, so it is in neither the remote URL
+          # nor the command line.
+          auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git push --force "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+
+          body="Points the README at ${TAG}, the latest stable release, pulled by digest: \`ghcr.io/${GITHUB_REPOSITORY,,}:${TAG}@${DIGEST}\`. Until this merges, the README names ${current}."
+          # --head matches the branch name only, so a fork's PR from a
+          # readme/<tag> branch would match too. Reuse ours only.
+          number="$(gh pr list --base main --head "${branch}" --state open --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not))[0].number // empty')"
+          if [[ -n "${number}" ]]; then
+            gh pr edit "${number}" --title "${title}" --body "${body}"
+          else
+            gh pr create --base main --head "${branch}" --title "${title}" --body "${body}"
+          fi
+
+          # Every update rewrites the same lines, so an open update for an older
+          # tag would conflict with this one once it merges. Close them.
+          # Same-repository branches only: a fork's PR is not ours to close.
+          open="$(gh pr list --state open --limit 100 --json number,headRefName,isCrossRepository \
+            --jq '.[] | select((.isCrossRepository | not) and (.headRefName | startswith("readme/v"))) | "\(.number) \(.headRefName)"')"
+          while read -r other head; do
+            [[ -n "${other}" && "${head}" != "${branch}" ]] || continue
+            theirs="${head#readme/v}"
+            if [[ "$(printf '%s\n' "${theirs}" "${version}" | sort -V | tail -n1)" == "${version}" ]]; then
+              gh pr close "${other}" --delete-branch --comment "Superseded by the README update to ${TAG}."
+            fi
+          done <<< "${open}"

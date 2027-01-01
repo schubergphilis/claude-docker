@@ -8,6 +8,8 @@ A merge to `main` doesn't release anything. [`release.yml`](../.github/workflows
 
 To release, open the draft, check the version and the notes, and click **Publish release**. That creates the tag under your account, and `docker.yml` builds, scans and publishes the image for it (see [Prebuilt image from GHCR](installation.md#prebuilt-image-from-ghcr)).
 
+Once a stable tag's image is published, [`readme.yml`](../.github/workflows/readme.yml) opens a `readme/<tag>` pull request that points the README's latest release and its digest-pinned pull command at that image, via [`scripts/update-readme-image.sh`](../scripts/update-readme-image.sh). Merge it so the README names the current version. Like the Homebrew bump, it is a `docs` change, so it adds a patch to the draft but publishes nothing.
+
 - **Another version:** edit the tag in the draft and publish straight away. The next push to `main` redraws the draft and overwrites a hand edit that hasn't been published.
 - **Preview:** run the workflow by hand with `gh workflow run release.yml -f dry_run=true`. It writes the version and notes to the run's summary and leaves the draft alone.
 - **A draft that opens with a warning:** some merged pull requests could not be read. Their type comes from the merge commit, but a `BREAKING CHANGE:` footer in their description is unknown, so the version may be too low. Re-run the workflow (`gh workflow run release.yml`) and check the draft again before you publish.
