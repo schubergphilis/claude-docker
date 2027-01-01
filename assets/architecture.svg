@@ -137,13 +137,11 @@
   <text x="708" y="942" font-size="13" fill="#333">AWS APIs via --aws: ~/.aws config and SSO mounted :ro</text>
   <text x="708" y="958" font-size="13" fill="#5a6270">no sidecar: AWS env keys are forwarded when set</text>
 
-  <!-- Forge and service traffic: one trunk from Config, a bus, a branch per target -->
-  <path d="M570,450 H625" fill="none" stroke="#4a5361" stroke-width="2.5"/>
-  <path d="M625,436 V931" fill="none" stroke="#4a5361" stroke-width="2.5"/>
-  <path d="M625,436 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-  <path d="M625,530 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-  <path d="M625,624 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-  <path d="M625,763 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-  <path d="M625,847 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-  <path d="M625,931 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <!-- Forge and service traffic: one elbow from Config to each target, no shared bus -->
+  <path d="M570,412 H655 V436 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M570,430 H645 V530 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M570,448 H635 V624 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M570,466 H625 V763 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M570,484 H615 V847 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <path d="M570,496 H605 V931 H679" fill="none" stroke="#4a5361" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
 </svg>
