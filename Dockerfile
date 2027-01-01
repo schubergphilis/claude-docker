@@ -106,6 +106,10 @@ RUN ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 && rm -f /usr/bin/pebble
 # dist-upgrade}); `apt=<ver>` trips CIS-DI-0010 (every NAME=value word is
 # FATAL unless on dockle-accept-key, see docker.yml). Only the post-merge
 # publish run executes dockle. The shell strips the quotes, so apt-get sees apt.
+# Every apt/dpkg RUN also deletes the build-time files it writes (dpkg and apt
+# logs, ldconfig's aux-cache, debconf's -old copies) in the same RUN, so no
+# layer carries a file whose content depends on when the build ran. Part of
+# reproducible layers (#182); the timestamp half is the publish action's job.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     "apt" libapt-pkg7.0 libc-bin passwd login.defs \
     ca-certificates curl gnupg \
@@ -134,7 +138,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       unzip \
  && git lfs install --system --skip-repo \
  && git config --system branch.autoSetupMerge false \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && rm -rf /var/log/apt /var/log/dpkg.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old
 # branch.autoSetupMerge=false: a workspace's .git/config is read-only in a
 # session (run.sh stage_git_overlays, #1), so creating a branch from a remote
 # one would print a failed config write for tracking it can't save. System
@@ -150,7 +155,8 @@ RUN install -d -m 0755 /etc/apt/keyrings \
       > /etc/apt/sources.list.d/github-cli.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends gh \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && rm -rf /var/log/apt /var/log/dpkg.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old
 
 # Task (go-task) — the upstream apt instructions are `curl … setup.deb.sh | bash`;
 # that script is inlined here instead (fetch key, write sources.list, install), so
@@ -170,7 +176,8 @@ RUN . /etc/os-release \
       > /etc/apt/sources.list.d/task.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends "task=${TASK_VERSION}" \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && rm -rf /var/log/apt /var/log/dpkg.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old
 
 # GitLab CLI (glab) — version + download URL + sha256 from the generated
 # pins/glab.env. The URL is sourced from the fragment (not rebuilt here), so the
@@ -187,7 +194,8 @@ RUN . /tmp/glab.env; set -e; ARCH=$(dpkg --print-architecture); \
     curl -fsSL "$URL" -o /tmp/glab.deb \
  && echo "${SHA}  /tmp/glab.deb" | sha256sum -c - \
  && apt-get install -y --no-install-recommends /tmp/glab.deb \
- && rm /tmp/glab.deb /tmp/glab.env
+ && rm /tmp/glab.deb /tmp/glab.env \
+ && rm -rf /var/log/apt /var/log/dpkg.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old
 
 # AWS CLI v2 — version + download URL + sha256 from the generated pins/awscli.env.
 # URL sourced from the fragment so the pinned sha256 covers exactly what is
