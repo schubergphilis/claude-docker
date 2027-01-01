@@ -940,6 +940,9 @@ build_info() {
   NPM_CONFIG_GLOBALCONFIG=/elsewhere/npmrc
   set_npm_cooldown
   [ "$NPM_CONFIG_GLOBALCONFIG" = "$NPM_GLOBALCONFIG" ]
+  # Only exported variables reach a child process, so this catches a missing export
+  # that the shell variable above would hide.
+  [ "$(bash -c 'echo "$NPM_CONFIG_GLOBALCONFIG"')" = "$NPM_GLOBALCONFIG" ]
   grep -qx 'min-release-age=1' "$NPM_GLOBALCONFIG"
 }
 
