@@ -8,8 +8,8 @@
 class ClaudeDocker < Formula
   desc "Hardened Docker wrapper for Claude Code"
   homepage "https://github.com/schubergphilis/claude-docker"
-  url "https://github.com/schubergphilis/claude-docker/archive/refs/tags/v2.2.0.tar.gz"
-  sha256 "bd984fa4b8de15b2ae92baa1eb3969ac9be38f41190a222e0c281520932b0555"
+  url "https://github.com/schubergphilis/claude-docker/archive/refs/tags/v2.3.0.tar.gz"
+  sha256 "4e75ee1731509462d3238b9e16505890ba1cb923d767e82be3380e35608e8cb9"
   license "Apache-2.0"
 
   livecheck do
