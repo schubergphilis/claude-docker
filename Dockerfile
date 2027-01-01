@@ -67,8 +67,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # pins/node.env (the same trust model as uv and AWS CLI below): the refresh
 # tooling downloads the tarball, hashes it and soaks the version, so the build
 # fetches exactly the bytes that were hashed. No NodeSource apt repo, key or
-# python3 dependency. The tarball's bundled npm is dropped here, since the
-# pinned npm (pins/npm.env) is installed further down. Headers (include/node)
+# python3 dependency. The tarball's bundled npm is moved out of the copied tree
+# here, since the pinned npm (pins/npm.env) is installed further down, from
+# this stage's /opt/npm-bootstrap. Headers (include/node)
 # stay so native npm modules still build offline.
 FROM base AS node
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
@@ -84,7 +85,8 @@ RUN . /tmp/node.env; set -e; ARCH=$(uname -m); \
  && mkdir -p /opt/node \
  && tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1 \
  && rm -f /tmp/node.tar.xz /tmp/node.env \
- && rm -rf /opt/node/lib/node_modules/npm /opt/node/bin/npm /opt/node/bin/npx \
+ && mv /opt/node/lib/node_modules/npm /opt/npm-bootstrap \
+ && rm -f /opt/node/bin/npm /opt/node/bin/npx \
  && rm -f /opt/node/LICENSE /opt/node/README.md /opt/node/CHANGELOG.md \
  && /opt/node/bin/node --version >/dev/null
 
@@ -359,9 +361,14 @@ COPY --from=tfenv /usr/local/bin/terraform /usr/local/bin/terraform
 # by a newer npm release; pinning it in pins/npm.env lets the weekly refresh bump
 # it with the same soak, signature audit and version check as the CLIs below.
 # Its own layer, ahead of theirs, so an npm bump doesn't rerun the node layers.
+# The tarball's npm was moved out of the copied tree by the node stage, so it
+# is not in any layer here. It is bind-mounted from that stage for this one
+# RUN only, and runs the install through node: the bootstrap is not on PATH
+# and leaves no copy behind.
 COPY pins/npm.env /tmp/npm.env
-RUN . /tmp/npm.env \
- && npm install -g --ignore-scripts "npm@${NPM_VERSION}" \
+RUN --mount=type=bind,from=node,source=/opt/npm-bootstrap,target=/tmp/npm-bootstrap \
+    . /tmp/npm.env \
+ && node /tmp/npm-bootstrap/bin/npm-cli.js install -g --ignore-scripts "npm@${NPM_VERSION}" \
  && npm cache clean --force \
  && rm /tmp/npm.env
 
