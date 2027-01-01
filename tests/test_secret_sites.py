@@ -117,6 +117,12 @@ class SecretsProxied(SecretSitesCase):
         self.assertEqual(sidecar["SECRET_PROXY_JIRA_HEADER"], "Authorization")
         self.assertIn("active for secrets", self.stderr)
 
+    def test_a_key_named_like_a_variable_of_the_build_is_read_from_the_environment(self):
+        # secret_var is a local of the sidecar-building loop in run.sh.
+        (argv, env), (side, side_env) = self.start(
+            CLAUDE_DOCKER_SECRET_X="api.example.com bearer secret_var", secret_var=TOKEN)
+        self.assertEqual(container_env(side, side_env)["SECRET_PROXY_X_VALUE"], f"Bearer {TOKEN}")
+
     def test_the_key_is_in_no_argv_no_agent_env_and_no_staged_file(self):
         (argv, env), (side, side_env) = self.start(**self.JIRA)
         for leak in (TOKEN, BASIC):
@@ -265,6 +271,17 @@ class SecretsRefused(SecretSitesCase):
             ("api.example.com basic EMPTY:K", "user variable that is unset or empty"),
             ("api.example.com basic USER_OK:EMPTY", "key variable that is unset or empty"),
             ("api.example.com basic USER_COLON:K", "contains ':'"),
+        ):
+            with self.subTest(spec=spec):
+                self.assert_refused(words, CLAUDE_DOCKER_SECRET_X=spec)
+
+    def test_a_name_only_run_sh_uses_internally_is_not_a_set_variable(self):
+        # host and keyvar are locals of parse_secret_sites, not environment
+        # variables: a name that matches one of them is unset for --secrets.
+        for spec, words in (
+            ("api.example.com bearer host", "key variable that is unset or empty"),
+            ("api.example.com basic host:K", "user variable that is unset or empty"),
+            ("api.example.com bearer keyvar", "key variable that is unset or empty"),
         ):
             with self.subTest(spec=spec):
                 self.assert_refused(words, CLAUDE_DOCKER_SECRET_X=spec)

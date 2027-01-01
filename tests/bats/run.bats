@@ -3460,8 +3460,9 @@ claude-docker: repo hooks (.git/hooks) are read-only in the container; install o
   [ "$status" -eq 0 ] && [ "$output" = body ]
 }
 
-@test "main: init_shell runs first, before anything reads a host file" {
-  [ "$(declare -f main | sed -n '4p' | tr -d ' ;')" = init_shell ]
+@test "main: the host env snapshot and init_shell run first, before anything reads a host file" {
+  [ "$(declare -f main | sed -n '4p' | tr -d ' ;')" = snapshot_host_env ]
+  [ "$(declare -f main | sed -n '5p' | tr -d ' ;')" = init_shell ]
 }
 
 @test "cat_nofollow: refuses a link at the file or at a directory" {
@@ -4707,6 +4708,7 @@ secrets_setup() {
   SECRET_SCHEMES=(basic header) SECRET_HEADERS=(Authorization X-Api-Key)
   SECRET_VARS=(JIRA_API_TOKEN ACME_KEY) SECRET_USERVARS=(JIRA_EMAIL "")
   export JIRA_API_TOKEN=jira_secret JIRA_EMAIL=me@example.com ACME_KEY='acme$1_secret'
+  snapshot_host_env
   stage="$BATS_TEST_TMPDIR/stage"; mkdir -p "$stage"
   AUTH_PROXY_NETWORK=claude-auth-x AUTH_PROXY_SIDECAR=claude-auth-proxy-x
 }
@@ -4731,6 +4733,7 @@ secrets_setup() {
   export CLAUDE_DOCKER_SECRET_B_2="Two.Example.com:8443 basic U:K2"
   export CLAUDE_DOCKER_SECRET_A="one.example.com:443 bearer K1"
   export CLAUDE_DOCKER_SECRET_C=$'three.example.com\theader=X-Api-Key  K3'
+  snapshot_host_env
   parse_secret_sites
   [ "${SECRET_NAMES[*]}" = "A B_2 C" ]
   [ "${SECRET_HOSTS[*]}" = "one.example.com two.example.com three.example.com" ]
@@ -4793,6 +4796,7 @@ secrets_setup() {
 
 @test "parse_secret_sites: one host takes one secret, and --gh / --api keep theirs" {
   export K=k CLAUDE_DOCKER_SECRET_A="api.example.com bearer K" CLAUDE_DOCKER_SECRET_B="api.example.com:8443 bearer K"
+  snapshot_host_env
   run parse_secret_sites
   [ "$status" -eq 1 ]
   [[ "$output" == *"CLAUDE_DOCKER_SECRET_B names api.example.com, which CLAUDE_DOCKER_SECRET_A already has"* ]]
